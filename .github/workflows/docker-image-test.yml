@@ -543,6 +543,13 @@ jobs:
           POSTGRES_PASSWORD: testpassword
         run: sh tests/editor-pg-cron/check.sh pg_test supatype_admin
 
+      # pg_net's worker sends requests only from the database it was started on. Left at
+      # 'postgres', a pg_cron job's net.http_post in the stack's database was queued and never sent.
+      - name: pg_net's worker serves the stack's database
+        env:
+          POSTGRES_PASSWORD: testpassword
+        run: sh tests/pg-net-database/check.sh pg_test supatype_admin
+
       # A cluster made before the editor could use pg_cron; the migration grants it on the next
       # start. Take the grant away, forget the migration ran, and restart.
       - name: An existing cluster's SQL editor can schedule pg_cron jobs after its next start
