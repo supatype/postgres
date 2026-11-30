@@ -56,26 +56,33 @@ readonly SUPATYPE_CRON_CONF=/etc/postgresql-custom/pg_cron.conf
 # It happens here rather than in a bootstrap script because the setting is PGC_POSTMASTER. Those
 # scripts run against a temporary server that has already read its configuration, so the extension
 # would still be refused on the first boot, which is the only boot that runs them.
+#
+# pg_net is written to the same file for the same reason. Its one background worker sends requests
+# only from the database `pg_net.database_name` names, 'postgres' unless set, and reads it only when
+# it starts. With the default, every net.http_post made in the stack's database, a pg_cron job's
+# included, waited in net.http_request_queue and was never sent.
 supatype_write_cron_database() {
 	local db="${POSTGRES_DB:-postgres}"
 	# A single quote in a database name would end the literal and leave a file Postgres refuses to
 	# start on. Doubling is the escape it expects.
-	local line="cron.database_name = '${db//\'/\'\'}'"
+	local quoted="'${db//\'/\'\'}'"
+	local content
+	content=$(printf '%s\n%s\n%s' \
+		"# Written at container start. Both values follow POSTGRES_DB; edits do not survive." \
+		"cron.database_name = $quoted" \
+		"pg_net.database_name = $quoted")
 
 	# The second pass after the gosu re-exec below runs as `postgres`, which cannot write here and
 	# has nothing to do: the first pass already wrote it.
-	if [ -f "$SUPATYPE_CRON_CONF" ] && grep -qxF "$line" "$SUPATYPE_CRON_CONF"; then
+	if [ -f "$SUPATYPE_CRON_CONF" ] && [ "$(cat "$SUPATYPE_CRON_CONF")" = "$content" ]; then
 		return 0
 	fi
 
 	# 2>/dev/null on the group, not the command: there it comes after the redirect that fails, and
 	# the shell's own "Permission denied" still reaches the log.
-	if ! { printf '%s\n%s\n' \
-		"# Written at container start. The value follows POSTGRES_DB; edits do not survive." \
-		"$line" > "$SUPATYPE_CRON_CONF"; } 2>/dev/null
-	then
-		supatype_warn "could not write $SUPATYPE_CRON_CONF; pg_cron keeps whatever database it is"
-		supatype_warn "already pointed at, and scheduled jobs in '$db' will not run."
+	if ! { printf '%s\n' "$content" > "$SUPATYPE_CRON_CONF"; } 2>/dev/null; then
+		supatype_warn "could not write $SUPATYPE_CRON_CONF; pg_cron and pg_net keep whatever database"
+		supatype_warn "they are already pointed at, and jobs and requests in '$db' will not run."
 	fi
 }
 
