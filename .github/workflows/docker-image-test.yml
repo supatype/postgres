@@ -535,6 +535,36 @@ jobs:
           POSTGRES_PASSWORD: testpassword
         run: sh tests/editor-reassign/check.sh pg_test supatype_admin
 
+      # On Supatype Cloud the SQL editor is the only way into the database, so it has to be able
+      # to schedule a pg_cron job. On a new cluster pg_cron is created after the migrations, so
+      # this also covers the grant in the event trigger that runs when pg_cron is created.
+      - name: The SQL editor schedules pg_cron jobs
+        env:
+          POSTGRES_PASSWORD: testpassword
+        run: sh tests/editor-pg-cron/check.sh pg_test supatype_admin
+
+      # A cluster made before the editor could use pg_cron; the migration grants it on the next
+      # start. Take the grant away, forget the migration ran, and restart.
+      - name: An existing cluster's SQL editor can schedule pg_cron jobs after its next start
+        env:
+          POSTGRES_PASSWORD: testpassword
+        run: |
+          set -euo pipefail
+          docker exec -e PGPASSWORD=testpassword -i pg_v2 \
+            psql -v ON_ERROR_STOP=1 -U supatype_admin -d supatype_admin -tAqc "
+              REVOKE USAGE ON SCHEMA cron FROM supatype_sql_editor;
+              DELETE FROM supatype_migrations.applied
+               WHERE filename = '20261130150000_sql_editor_pg_cron.sql';" > /dev/null
+          if sh tests/editor-pg-cron/check.sh pg_v2 supatype_admin; then
+            echo "FAIL: the check passed with the grant taken away"; exit 1
+          fi
+          docker restart pg_v2 > /dev/null
+          for i in $(seq 1 90); do
+            docker exec pg_v2 pg_isready -h 127.0.0.1 -U supatype_admin -q 2>/dev/null && break
+            sleep 2
+          done
+          sh tests/editor-pg-cron/check.sh pg_v2 supatype_admin
+
       # A cluster made before SQ5 has none of those grants; the migration adds them on the next
       # start. Take them away, forget the migration ran, and restart.
       - name: An existing cluster's SQL editor gets auth and storage rows on its next start
