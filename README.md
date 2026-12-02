@@ -208,7 +208,7 @@ An operator such as CloudNativePG starts `postgres` through its own instance man
 ```bash
 # first boot: roles, schemas, every migration, and the service passwords
 POSTGRES_DB=app POSTGRES_HOST=/controller/run \
-AUTHENTICATOR_PASSWORD=... SUPATYPE_SQL_EDITOR_PASSWORD=... \
+AUTHENTICATOR_PASSWORD=... SUPATYPE_SQL_EDITOR_PASSWORD=... SUPATYPE_MCP_DATA_PASSWORD=... \
   /docker-entrypoint-initdb.d/00-supatype-bootstrap.sh
 
 # every later start, and after every image upgrade
@@ -217,6 +217,7 @@ POSTGRES_DB=app POSTGRES_HOST=/controller/run supatype migrate sync
 
 - `supatype_admin` under `managed.roles` needs `login: true` and `superuser: true`: every migration runs as it, as does the image's own first boot, where it is `POSTGRES_USER`. Set `enableSuperuserAccess: false` as well, so the bootstrap `postgres`, which cannot be demoted, has no password.
 - `POSTGRES_PASSWORD` stays unset: the operator owns `supatype_admin`'s password, and the bootstrap leaves the role as it found it. Set, it would be written over the operator's, and the operator would not put its own back until its Secret next changed.
+- `SUPATYPE_MCP_DATA_PASSWORD` is the password of `supatype_mcp_data`, the login the app MCP's data pool uses. It can become `authenticated` and nothing else (it is not a member of `service_role`, as `authenticator` is). Unset, the role has no password and cannot log in.
 - `AUTHENTICATOR_PASSWORD` is required, since there is no `POSTGRES_PASSWORD` to fall back to. Without it the bootstrap refuses to start, before it has touched the database.
 - The bootstrap runs as the `postgres` OS user and connects as both `postgres` and `supatype_admin` over the socket. The operator's own `pg_hba` rule for the socket is `local all all peer map=local`, so `pg_ident` needs the line `local postgres supatype_admin` (map `local`, OS user `postgres`, role `supatype_admin`) beside the operator's `local postgres postgres`.
 - The image is Debian-based: set `postgresUID` and `postgresGID` to 999.

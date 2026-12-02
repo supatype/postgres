@@ -395,6 +395,28 @@ supatype_write_keyspace_password() {
 	fi
 }
 
+# Give supatype_mcp_data the password SUPATYPE_MCP_DATA_PASSWORD names, on every start of an existing
+# cluster. The role is made by a migration with no password, and the bootstrap script that sets one
+# runs only on first boot, so a cluster that predates the role (or one whose variable arrived later)
+# would otherwise have a login nobody can use, and the app MCP's data pool would stay off with no sign.
+# The same convergence the bootstrap does, every start, so compose up, dev and an operator all agree.
+#
+# The password reaches SQL through psql's getenv command, never the command line or a file, and the
+# session turns statement logging off first (in the server log and in pg_stat_statements): ALTER ROLE
+# ... PASSWORD is DDL, and the image logs DDL verbatim. Not fatal: a failure is a warning, and the
+# data pool stays off.
+supatype_reconcile_mcp_data_password() {
+	[ -n "${SUPATYPE_MCP_DATA_PASSWORD:-}" ] || return 0
+	psql -v ON_ERROR_STOP=1 -U "$SUPATYPE_MIGRATION_ROLE" \
+		-d "${POSTGRES_DB:-${POSTGRES_USER:-postgres}}" --no-password --no-psqlrc -q > /dev/null <<'EOSQL' \
+		|| supatype_warn "could not set supatype_mcp_data's password; the app MCP data pool stays off."
+SET log_statement = 'none'; SET log_min_error_statement = 'panic'; SET pg_stat_statements.track = 'none';
+\getenv pw SUPATYPE_MCP_DATA_PASSWORD
+SELECT format('ALTER ROLE supatype_mcp_data WITH PASSWORD %L', :'pw')
+ WHERE EXISTS (SELECT FROM pg_roles WHERE rolname = 'supatype_mcp_data') \gexec
+EOSQL
+}
+
 supatype_migrate_existing_cluster() {
 	if [ -n "${SUPATYPE_SKIP_MIGRATIONS:-}" ]; then
 		supatype_warn "SUPATYPE_SKIP_MIGRATIONS is set; not checking for unapplied migrations."
@@ -431,6 +453,7 @@ supatype_migrate_existing_cluster() {
 			unset PGHOST POSTGRES_HOST
 			status=0
 			POSTGRES_PORT="$port" supatype migrate sync || status=$?
+			supatype_reconcile_mcp_data_password
 			supatype_setup_keyspace
 			exit "$status"
 		) || rc=$?
