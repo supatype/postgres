@@ -333,7 +333,16 @@ health_checks_sql() {
 		        WHEN to_regprocedure('public.supatype_sql_editor_reassign_owned()') IS NULL THEN false
 		        ELSE has_function_privilege('supatype_sql_editor',
 		               to_regprocedure('public.supatype_sql_editor_reassign_owned()'), 'EXECUTE')
-		   END)
+		   END),
+		  ('20261202120000_mcp_data_login.sql',
+		   'the app MCP data login can become authenticated and nothing else',
+		   EXISTS (SELECT 1 FROM pg_roles r
+		            WHERE r.rolname = 'supatype_mcp_data'
+		              AND r.rolcanlogin AND NOT r.rolsuper AND NOT r.rolbypassrls AND NOT r.rolinherit
+		              AND (SELECT array_agg(g.rolname::text ORDER BY g.rolname)
+		                     FROM pg_auth_members m JOIN pg_roles g ON g.oid = m.roleid
+		                    WHERE m.member = r.oid) = ARRAY['authenticated'])
+		  )
 		) AS t(migration, description, ok)
 	SQL
 }

@@ -78,6 +78,16 @@ if [ -z "$_editor_pw" ]; then
     echo "$0:       password and cannot log in until the host sets one." >&2
 fi
 
+# supatype_mcp_data: the login the app MCP's data pool connects as, from its own variable and nothing
+# else. It can become `authenticated` and nothing more, which is why the pool does not use
+# `authenticator` (a member of service_role). No fallback to another role's password: unset, the role
+# has none and cannot log in, which is the safe default; the host that runs the pool sets it.
+_mcp_data_pw="${SUPATYPE_MCP_DATA_PASSWORD:-}"
+if [ -z "$_mcp_data_pw" ]; then
+    echo "$0: note: SUPATYPE_MCP_DATA_PASSWORD is unset; the app MCP's data login has no password" >&2
+    echo "$0:       and cannot log in until the host sets one." >&2
+fi
+
 # supatype_admin's password, only when one was given (see above). Before the migrations, as
 # postgres: the demote migration takes postgres's superuser away, and with it the right to
 # alter supatype_admin. In the dbmate branch it is also what lets dbmate connect at all.
@@ -174,10 +184,13 @@ fi
 # script sees the environment, and after `20221103090837_revoke_admin.sql` has taken
 # `supatype_admin` back off authenticator -- a login credential should not be handed out
 # while it still inherits superuser.
-export _auth_pw _editor_pw
+export _auth_pw _editor_pw _mcp_data_pw
 set_role_password supatype_admin authenticator _auth_pw
 if [ -n "$_editor_pw" ]; then
     set_role_password supatype_admin supatype_sql_editor _editor_pw
+fi
+if [ -n "$_mcp_data_pw" ]; then
+    set_role_password supatype_admin supatype_mcp_data _mcp_data_pw
 fi
 
 # pg_cron, in this database.

@@ -543,6 +543,35 @@ jobs:
           POSTGRES_PASSWORD: testpassword
         run: sh tests/editor-pg-cron/check.sh pg_test supatype_admin
 
+      # The app MCP's data pool logs in as supatype_mcp_data, which can become authenticated and
+      # nothing else (not service_role, which authenticator is a member of).
+      - name: The app MCP data login can only become authenticated
+        env:
+          POSTGRES_PASSWORD: testpassword
+        run: sh tests/mcp-data-login/check.sh pg_test supatype_admin
+
+      # A cluster made before the login existed gets it on its next start. Drop it, forget the
+      # migration ran, and restart.
+      - name: An existing cluster gets the app MCP data login on its next start
+        env:
+          POSTGRES_PASSWORD: testpassword
+        run: |
+          set -euo pipefail
+          docker exec -e PGPASSWORD=testpassword -i pg_v2 \
+            psql -v ON_ERROR_STOP=1 -U supatype_admin -d supatype_admin -tAqc "
+              DROP ROLE supatype_mcp_data;
+              DELETE FROM supatype_migrations.applied
+               WHERE filename = '20261202120000_mcp_data_login.sql';" > /dev/null
+          if sh tests/mcp-data-login/check.sh pg_v2 supatype_admin; then
+            echo "FAIL: the check passed with the login dropped"; exit 1
+          fi
+          docker restart pg_v2 > /dev/null
+          for i in $(seq 1 90); do
+            docker exec pg_v2 pg_isready -h 127.0.0.1 -U supatype_admin -q 2>/dev/null && break
+            sleep 2
+          done
+          sh tests/mcp-data-login/check.sh pg_v2 supatype_admin
+
       # pg_net's worker sends requests only from the database it was started on. Left at
       # 'postgres', a pg_cron job's net.http_post in the stack's database was queued and never sent.
       - name: pg_net's worker serves the stack's database
