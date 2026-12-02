@@ -42,8 +42,10 @@ jobs:
             -p 5432:5432 \
             supatype-postgres:test
           echo "Waiting for PostgreSQL to be ready..."
-          for i in $(seq 1 30); do
-            if docker exec pg_test pg_isready -U supatype_admin -q 2>/dev/null; then
+          # Over TCP, not the socket: the entrypoint's bootstrap server listens on the socket only, so a
+          # socket check passes while it is still migrating and the steps after run into its shutdown.
+          for i in $(seq 1 60); do
+            if docker exec pg_test pg_isready -h 127.0.0.1 -U supatype_admin -q 2>/dev/null; then
               echo "PostgreSQL ready"
               break
             fi
