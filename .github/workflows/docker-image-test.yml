@@ -574,6 +574,11 @@ jobs:
           done
           sh tests/mcp-data-login/check.sh pg_v2 supatype_admin
 
+      # A volume made before SUPATYPE_MCP_DATA_PASSWORD was given has the role with no password; the
+      # next start with the variable sets it, so compose up, dev and any other runner converge.
+      - name: An existing volume's app MCP data login gets its password on the next start
+        run: sh tests/mcp-data-password/check.sh supatype-postgres:test p3pg-ci
+
       # pg_net's worker sends requests only from the database it was started on. Left at
       # 'postgres', a pg_cron job's net.http_post in the stack's database was queued and never sent.
       - name: pg_net's worker serves the stack's database
