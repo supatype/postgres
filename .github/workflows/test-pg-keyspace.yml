@@ -87,6 +87,12 @@ jobs:
             extensions/pg_keyspace/extension/target
           key: pgks-cargo-${{ runner.os }}-pg${{ matrix.pg }}-${{ hashFiles('extensions/pg_keyspace/**/Cargo.lock') }}
 
+      # pgrx's Spi::get_one* takes an xid even for a plain SELECT. Every call in
+      # lib.rs must be get_one_ro or carry an `xid-ok` reason. Cheap, so first.
+      - name: No unmarked Spi::get_one calls
+        if: needs.changes.outputs.pgks == 'true'
+        run: bash extensions/pg_keyspace/bench/check_spi_get_one.sh
+
       # ---- core unit tests: pure Rust, no Postgres needed --------------------
       - name: Unit tests (core)
         if: needs.changes.outputs.pgks == 'true'
@@ -585,6 +591,17 @@ jobs:
         run: |
           sudo -E env "PATH=$PATH" "PGRX_HOME=$HOME/.pgrx" \
             bash extensions/pg_keyspace/bench/run_rowcache_slot_invalidation.sh
+
+      # A read-only probe must not take an xid. pgrx's Spi::get_one assigns one
+      # even for a plain SELECT, so the invalidation worker's two-second probe
+      # burned an xid and an empty WAL COMMIT record on an idle database forever.
+      # Fails with the get_one_ro conversion reverted.
+      - name: Row-cache probes take no transaction id
+        env:
+          PGKS_BUILD_PROFILE: debug
+        run: |
+          sudo -E env "PATH=$PATH" "PGRX_HOME=$HOME/.pgrx" \
+            bash extensions/pg_keyspace/bench/run_rowcache_idle_xid.sh
 
       # The #130 shape, with real entrants: concurrent registrations into
       # databases that have no catalogue yet, while a pool of workers probes the
