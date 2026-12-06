@@ -51,6 +51,8 @@ wait_ready() { for _ in $(seq 1 60); do Q "SELECT 1" | grep -q "^1$" && return 0
 restart() { stop_pg; sleep 1; start_pg; wait_ready; sleep 2; }
 # The next xid to be assigned. pg_current_snapshot() assigns nothing itself.
 next_xid() { Q "SELECT pg_snapshot_xmax(pg_current_snapshot())"; }
+# How many row-cache invalidation slots exist.
+slot_count() { Q "SELECT count(*) FROM pg_replication_slots WHERE slot_name LIKE 'supacache_rowcache%'"; }
 
 echo "=== build + install ==="
 cd "$EXT_DIR"
@@ -96,11 +98,11 @@ echo "########## 1. an idle database consumes no xids ##########"
 # Wait for the invalidation worker to be draining its slot, so the probe and the
 # per-pass slot_wal_status check are both running, not still starting up.
 for _ in $(seq 1 60); do
-  [ "$(Q "SELECT count(*) FROM pg_replication_slots WHERE slot_name LIKE 'supacache_rowcache%'")" -ge 1 ] 2>/dev/null && break
+  [ "$(slot_count)" -ge 1 ] 2>/dev/null && break
   sleep 1
 done
 chk "the invalidation slot exists, so the worker is draining" "1" \
-    "$(Q "SELECT count(*) FROM pg_replication_slots WHERE slot_name LIKE 'supacache_rowcache%'")"
+    "$(slot_count)"
 sleep 5
 X1=$(next_xid); C1=$(Q "SELECT xact_commit FROM pg_stat_database WHERE datname='postgres'")
 sleep "$WINDOW"

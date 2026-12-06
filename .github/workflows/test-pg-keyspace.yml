@@ -87,6 +87,12 @@ jobs:
             extensions/pg_keyspace/extension/target
           key: pgks-cargo-${{ runner.os }}-pg${{ matrix.pg }}-${{ hashFiles('extensions/pg_keyspace/**/Cargo.lock') }}
 
+      # pgrx's Spi::get_one* takes an xid even for a plain SELECT. Every call in
+      # lib.rs must be get_one_ro or carry an `xid-ok` reason. Cheap, so first.
+      - name: No unmarked Spi::get_one calls
+        if: needs.changes.outputs.pgks == 'true'
+        run: bash extensions/pg_keyspace/bench/check_spi_get_one.sh
+
       # ---- core unit tests: pure Rust, no Postgres needed --------------------
       - name: Unit tests (core)
         if: needs.changes.outputs.pgks == 'true'

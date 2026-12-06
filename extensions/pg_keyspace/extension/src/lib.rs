@@ -977,7 +977,7 @@ const RC_RELAUNCH_US: i64 = 1_000_000;
 /// budget shared with whatever real replication the cluster is already doing.
 fn replication_slots_short() -> Option<String> {
     let cap: i64 = pg_setting(c"max_replication_slots")?.parse().ok()?;
-    let used = get_one_ro::<i64>("SELECT count(*) FROM pg_replication_slots", Vec::new())
+    let used = get_one_ro::<i64>("SELECT count(*) FROM pg_replication_slots")
         .ok()
         .flatten()
         .unwrap_or(0);
@@ -1247,7 +1247,7 @@ fn recorded_workers() -> Option<usize> {
         if !table_exists("supacache.topology") {
             return None;
         }
-        get_one_ro::<i32>("SELECT workers FROM supacache.topology WHERE id = 1", Vec::new())
+        get_one_ro::<i32>("SELECT workers FROM supacache.topology WHERE id = 1")
             .ok()
             .flatten()
             .filter(|n| *n > 0)
@@ -1267,7 +1267,7 @@ fn kv_has_rows() -> bool {
         if !table_exists("supacache.kv") {
             return false;
         }
-        get_one_ro::<bool>("SELECT EXISTS (SELECT 1 FROM supacache.kv)", Vec::new())
+        get_one_ro::<bool>("SELECT EXISTS (SELECT 1 FROM supacache.kv)")
             .ok()
             .flatten()
             .unwrap_or(false)
@@ -3240,7 +3240,7 @@ fn check_load_order() -> Result<(), String> {
 /// True if supacache.kv exists yet (created by the persistence worker).
 fn pg_table_ready() -> bool {
     BackgroundWorker::transaction(|| {
-        get_one_ro::<bool>("SELECT to_regclass('supacache.kv') IS NOT NULL", Vec::new())
+        get_one_ro::<bool>("SELECT to_regclass('supacache.kv') IS NOT NULL")
             .ok()
             .flatten()
             .unwrap_or(false)
@@ -3259,7 +3259,6 @@ fn extension_installed() -> bool {
     BackgroundWorker::transaction(|| {
         get_one_ro::<bool>(
             "SELECT count(*) > 0 FROM pg_extension WHERE extname = 'pg_keyspace'",
-            Vec::new(),
         )
         .ok()
         .flatten()
@@ -3290,13 +3289,11 @@ fn pg_catalogue_upgrade() {
         (
             get_one_ro::<String>(
                 "SELECT extversion FROM pg_extension WHERE extname = 'pg_keyspace'",
-                Vec::new(),
             )
             .ok()
             .flatten(),
             get_one_ro::<String>(
                 "SELECT default_version FROM pg_available_extensions WHERE name = 'pg_keyspace'",
-                Vec::new(),
             )
             .ok()
             .flatten(),
@@ -3348,7 +3345,6 @@ Run ALTER EXTENSION pg_keyspace UPDATE by hand to see the full error.', SQLERRM,
     let now = BackgroundWorker::transaction(|| {
         get_one_ro::<String>(
             "SELECT extversion FROM pg_extension WHERE extname = 'pg_keyspace'",
-            Vec::new(),
         )
         .ok()
         .flatten()
@@ -3374,14 +3370,24 @@ Run ALTER EXTENSION pg_keyspace UPDATE by hand to see the full error.', SQLERRM,
 /// makes the transaction's commit WAL-logged, even for a plain SELECT. A probe
 /// on a timer then writes one empty COMMIT record and burns one xid per
 /// interval for as long as the cluster runs. `client.select()` is the read-only
-/// path and assigns nothing, so every read that has no business writing goes
-/// through here. Anything that writes keeps using the pgrx calls.
-fn get_one_ro<T: FromDatum + IntoDatum>(
+/// path and assigns nothing.
+///
+/// The rule: a read in a background worker, a status or diagnostic function, or
+/// the executor's cache-miss path uses `get_one_ro` / `get_one_ro_args`. A read
+/// whose transaction writes anyway (register, put, unregister, set_credential
+/// and the like) may keep `Spi::get_one*`, since the xid is taken regardless,
+/// but must say so with an `// xid-ok: <reason>` marker, which
+/// `bench/check_spi_get_one.sh` enforces in CI.
+fn get_one_ro<T: FromDatum + IntoDatum>(sql: &str) -> Result<Option<T>, pgrx::spi::Error> {
+    Spi::connect(|client| client.select(sql, Some(1), None)?.first().get_one::<T>())
+}
+
+/// `get_one_ro` for a statement with parameters.
+fn get_one_ro_args<T: FromDatum + IntoDatum>(
     sql: &str,
     args: Vec<(PgOid, Option<pg_sys::Datum>)>,
 ) -> Result<Option<T>, pgrx::spi::Error> {
-    let args = if args.is_empty() { None } else { Some(args) };
-    Spi::connect(|client| client.select(sql, Some(1), args)?.first().get_one::<T>())
+    Spi::connect(|client| client.select(sql, Some(1), Some(args))?.first().get_one::<T>())
 }
 
 /// Whether a relation exists, by name, without naming it in a statement that
@@ -3393,7 +3399,7 @@ fn get_one_ro<T: FromDatum + IntoDatum>(
 /// `CASE WHEN to_regclass(x) IS NULL THEN 0 ELSE (SELECT count(*) FROM x) END`
 /// still errors on a missing `x`, unreachable branch or not.
 fn table_exists(qualified: &str) -> bool {
-    get_one_ro::<bool>(
+    get_one_ro_args::<bool>(
         "SELECT to_regclass($1) IS NOT NULL",
         vec![(PgBuiltInOids::TEXTOID.oid(), qualified.into_datum())],
     )
@@ -3502,7 +3508,6 @@ fn ensure_auth_tables() -> bool {
     let missing = get_one_ro::<bool>(
         "SELECT to_regclass('supacache.resp_credential') IS NULL \
              OR to_regclass('supacache.acl') IS NULL",
-        Vec::new(),
     );
     match missing {
         Ok(Some(false)) => true,
@@ -3538,9 +3543,11 @@ fn store_credential(username: &str, secret: &str, role: &str, tenant: &str) -> b
 
 /// A fresh verifier for `secret`, salted with 128 bits from `gen_random_uuid()`.
 fn credential_verifier(secret: &str) -> Option<String> {
+    // xid-ok: set_credential path, the transaction writes the credential
     let salt = Spi::get_one::<String>("SELECT replace(gen_random_uuid()::text, '-', '')")
         .ok()
         .flatten()?;
+    // xid-ok: set_credential path, the transaction writes the credential
     Spi::get_one_with_args::<String>(
         // convert_to, not `$2::bytea`: the cast reads backslash escapes, so a
         // secret containing `\` hashed as different bytes from the ones a
@@ -3721,7 +3728,6 @@ fn kv_has_supatype_label() -> bool {
              JOIN pg_class c ON c.oid = l.objoid \
              JOIN pg_namespace n ON n.oid = c.relnamespace \
              WHERE l.provider = 'supatype' AND n.nspname = 'supacache'",
-            Vec::new(),
         )
         .ok()
         .flatten()
@@ -3825,7 +3831,7 @@ fn sync_file_credential(password: &str) -> Result<bool, ()> {
         if !ensure_auth_tables() {
             return Err(());
         }
-        let stored = get_one_ro::<String>(
+        let stored = get_one_ro_args::<String>(
             "SELECT secret FROM supacache.resp_credential \
              WHERE username = $1 AND role_name = $2 AND tenant = ''",
             vec![
@@ -4652,7 +4658,6 @@ fn relay_install_fanout(dbname: &str, warned_dblink: &mut bool) -> bool {
     BackgroundWorker::transaction(AssertUnwindSafe(|| {
         let ready = get_one_ro::<bool>(
             "SELECT EXISTS(SELECT 1 FROM pg_namespace WHERE nspname = 'supacache')",
-            Vec::new(),
         )
         .ok()
         .flatten()
@@ -4670,7 +4675,6 @@ fn relay_install_fanout(dbname: &str, warned_dblink: &mut bool) -> bool {
         if !*warned_dblink
             && !get_one_ro::<bool>(
                 "SELECT EXISTS(SELECT 1 FROM pg_extension WHERE extname = 'dblink')",
-                Vec::new(),
             )
             .ok()
             .flatten()
@@ -4735,6 +4739,7 @@ fn relay_to_peers(channel: &[u8], payload: &[u8]) -> Result<u64, ()> {
     let ch = String::from_utf8_lossy(channel).into_owned();
     let payload = payload.to_vec();
     BackgroundWorker::transaction(AssertUnwindSafe(move || {
+        // xid-ok: a relay_fanout call per PUBLISH, not a plain read
         match Spi::get_one_with_args::<i64>(
             "SELECT supacache.relay_fanout($1, $2)",
             vec![
@@ -4839,7 +4844,7 @@ fn ensure_decode_slot(slot: &str) -> Result<(), String> {
     // replication_slot refuses to run once the transaction has been assigned an
     // xid, so the create must be the sole statement of a fresh transaction.
     let exists = BackgroundWorker::transaction(AssertUnwindSafe(|| {
-        get_one_ro::<bool>(
+        get_one_ro_args::<bool>(
             "SELECT EXISTS(SELECT 1 FROM pg_replication_slots WHERE slot_name = $1)",
             vec![(PgBuiltInOids::TEXTOID.oid(), slot.into_datum())],
         )
@@ -5226,7 +5231,7 @@ fn drop_legacy_decode_slot(base: &str, in_use: &str) {
         return;
     }
     let found = BackgroundWorker::transaction(AssertUnwindSafe(|| {
-        get_one_ro::<bool>(
+        get_one_ro_args::<bool>(
             // `database = current_database()` narrows it to the one place the
             // pre-#120 slot could have been created. Without it, every pool
             // worker in every database would try to drop the same slot, and all
@@ -5559,7 +5564,7 @@ fn rcdb_discover() {
         .collect();
     for oid in candidates {
         let still_there = BackgroundWorker::transaction(AssertUnwindSafe(|| {
-            get_one_ro::<bool>(
+            get_one_ro_args::<bool>(
                 "SELECT EXISTS(SELECT 1 FROM pg_database WHERE oid = $1)",
                 vec![(PgBuiltInOids::OIDOID.oid(), pg_sys::Oid::from(oid).into_datum())],
             )
@@ -5614,7 +5619,7 @@ fn rcdb_probe_self() -> i64 {
         if !table_exists("supacache.rowcache_reg") {
             return 0;
         }
-        get_one_ro::<i64>("SELECT count(*) FROM supacache.rowcache_reg", Vec::new())
+        get_one_ro::<i64>("SELECT count(*) FROM supacache.rowcache_reg")
             .ok()
             .flatten()
             .unwrap_or(0)
@@ -5630,7 +5635,7 @@ fn rcdb_probe_self() -> i64 {
 fn slot_wal_status(slot: &str) -> Option<String> {
     use std::panic::AssertUnwindSafe;
     BackgroundWorker::transaction(AssertUnwindSafe(|| {
-        get_one_ro::<String>(
+        get_one_ro_args::<String>(
             "SELECT wal_status::text FROM pg_replication_slots WHERE slot_name = $1",
             vec![(PgBuiltInOids::TEXTOID.oid(), slot.into_datum())],
         )
@@ -5768,7 +5773,7 @@ fn recover_lost_slot(datoid: u32, slot: &str) {
 fn drop_decode_slot(slot: &str) {
     use std::panic::AssertUnwindSafe;
     let exists = BackgroundWorker::transaction(AssertUnwindSafe(|| {
-        get_one_ro::<bool>(
+        get_one_ro_args::<bool>(
             "SELECT EXISTS(SELECT 1 FROM pg_replication_slots \
              WHERE slot_name = $1 AND plugin = 'supacache_keys' AND NOT active \
                AND database = current_database())",
@@ -6304,6 +6309,7 @@ fn record_topology(running: usize) -> Option<(usize, u32)> {
         return None;
     }
     BackgroundWorker::transaction(AssertUnwindSafe(|| {
+        // xid-ok: runs once per start, and the INSERT below writes in the same transaction
         let previous = Spi::get_one::<i32>("SELECT workers FROM supacache.topology WHERE id = 1")
             .ok()
             .flatten();
@@ -7023,7 +7029,7 @@ unsafe fn rowcache_meta_for_attnums(relid: pg_sys::Oid, attnums: &[i16]) -> Opti
         typenames.push(CStr::from_ptr(tn).to_string_lossy().into_owned());
         pg_sys::pfree(tn as *mut c_void);
     }
-    let rel_q = Spi::get_one_with_args::<String>(
+    let rel_q = get_one_ro_args::<String>(
         "SELECT $1::regclass::text",
         vec![(PgBuiltInOids::OIDOID.oid(), relid.into_datum())],
     )
@@ -7128,7 +7134,6 @@ mod supacache {
         let configured = sync_standby_configured();
         let connected = get_one_ro::<i64>(
             "SELECT count(*) FROM pg_stat_replication WHERE sync_state IN ('sync','quorum')",
-            Vec::new(),
         )
         .ok()
         .flatten()
@@ -7261,7 +7266,6 @@ mod supacache {
         }
         let src = get_one_ro::<String>(
             "SELECT source FROM pg_settings WHERE name = 'pg_keyspace.tenant'",
-            Vec::new(),
         )
         .ok()
         .flatten()
@@ -7477,7 +7481,7 @@ mod supacache {
         // worker creates supacache.topology, so a scrape can arrive before it
         // exists, and an erroring stats view reads as an outage (#111).
         let recorded = if table_exists("supacache.topology") {
-            get_one_ro::<i32>("SELECT workers FROM supacache.topology WHERE id = 1", Vec::new())
+            get_one_ro::<i32>("SELECT workers FROM supacache.topology WHERE id = 1")
                 .ok()
                 .flatten()
         } else {
@@ -7919,6 +7923,7 @@ mod supacache {
     /// consider substituting cached rows for `pk = Const` lookups on it.
     #[pg_extern]
     fn rowcache_register(tbl: &str, pk_attnum: i32) -> bool {
+        // xid-ok: register path, the same call writes the registration
         let relid = match Spi::get_one_with_args::<pg_sys::Oid>(
             "SELECT $1::regclass::oid",
             vec![(PgBuiltInOids::TEXTOID.oid(), tbl.into_datum())],
@@ -7936,6 +7941,7 @@ mod supacache {
         // is no sensible single `pk_attnum` for them, so they go through the
         // one-argument `rowcache_register(tbl)`, which takes the key from the
         // catalogue. Any pk type is allowed (int, uuid, text, …).
+        // xid-ok: register path, the same call writes the registration
         let ok_pk = Spi::get_one_with_args::<bool>(
             "SELECT EXISTS (SELECT 1 FROM pg_index i WHERE i.indrelid = $1 \
                AND i.indisprimary AND i.indnkeyatts = 1 AND i.indkey[0] = $2)",
@@ -7963,6 +7969,7 @@ mod supacache {
     /// anything but a single-column key.
     #[pg_extern(name = "rowcache_register")]
     fn rowcache_register_pk(tbl: &str) -> bool {
+        // xid-ok: register path, the same call writes the registration
         let relid = match Spi::get_one_with_args::<pg_sys::Oid>(
             "SELECT $1::regclass::oid",
             vec![(PgBuiltInOids::TEXTOID.oid(), tbl.into_datum())],
@@ -7975,6 +7982,7 @@ mod supacache {
         // (b, a) has indkey [b, a] but attnums [a, b], and the plugin reads its
         // columns out of a bitmapset, which is inherently ascending. Sorting
         // here is what lets neither side describe its ordering to the other.
+        // xid-ok: register path, the same call writes the registration
         let attnums: Vec<i16> = match Spi::get_one_with_args::<Vec<i16>>(
             "SELECT array_agg(k ORDER BY k)::smallint[] \
              FROM pg_index i, unnest(i.indkey[0:i.indnkeyatts-1]) k \
@@ -8021,6 +8029,7 @@ mod supacache {
         //
         // `::text` is load-bearing: current_database() returns `name`, and
         // reading that as a String comes back empty.
+        // xid-ok: register path, the same call writes the registration
         let here = Spi::get_one::<String>("SELECT current_database()::text")
             .ok()
             .flatten()
@@ -8107,7 +8116,7 @@ mod supacache {
     /// if it is not registered.
     #[pg_extern]
     fn rowcache_registration(tbl: &str) -> Vec<String> {
-        let relid = match Spi::get_one_with_args::<pg_sys::Oid>(
+        let relid = match get_one_ro_args::<pg_sys::Oid>(
             "SELECT $1::regclass::oid",
             vec![(PgBuiltInOids::TEXTOID.oid(), tbl.into_datum())],
         ) {
@@ -8128,6 +8137,7 @@ mod supacache {
     /// Drop a relation's registration; the planner stops substituting for it.
     #[pg_extern]
     fn rowcache_unregister(tbl: &str) -> bool {
+        // xid-ok: unregister path, the same call writes
         let relid = match Spi::get_one_with_args::<pg_sys::Oid>(
             "SELECT $1::regclass::oid",
             vec![(PgBuiltInOids::TEXTOID.oid(), tbl.into_datum())],
@@ -8152,6 +8162,7 @@ mod supacache {
         // and one kept for a database nobody caches any more pins WAL for the
         // whole cluster with nothing to show for it. The worker still does the
         // dropping -- this only shortens how long it takes to find out.
+        // xid-ok: unregister path, the same call writes
         let left = Spi::get_one::<i64>("SELECT count(*) FROM supacache.rowcache_reg")
             .ok()
             .flatten()
@@ -8185,6 +8196,7 @@ mod supacache {
     /// inline and the cached row is self-contained (see `fetch_row_and_pk`).
     #[pg_extern]
     fn rowcache_put(tbl: &str, pk: AnyElement) -> bool {
+        // xid-ok: put path, the same call writes the cache entry
         let relid = match Spi::get_one_with_args::<pg_sys::Oid>(
             "SELECT $1::regclass::oid",
             vec![(PgBuiltInOids::TEXTOID.oid(), tbl.into_datum())],
@@ -8229,6 +8241,7 @@ mod supacache {
     /// lookup, exactly as the decode worker's parts are.
     #[pg_extern]
     fn rowcache_put_pk(tbl: &str, pk: Vec<Option<String>>) -> bool {
+        // xid-ok: put path, the same call writes the cache entry
         let relid = match Spi::get_one_with_args::<pg_sys::Oid>(
             "SELECT $1::regclass::oid",
             vec![(PgBuiltInOids::TEXTOID.oid(), tbl.into_datum())],
@@ -8263,7 +8276,7 @@ mod supacache {
     /// same canonical-text parts as `rowcache_put_pk`. NULL when not cached.
     #[pg_extern]
     fn rowcache_cached_pk_has_external(tbl: &str, pk: Vec<Option<String>>) -> Option<bool> {
-        let relid = Spi::get_one_with_args::<pg_sys::Oid>(
+        let relid = get_one_ro_args::<pg_sys::Oid>(
             "SELECT $1::regclass::oid",
             vec![(PgBuiltInOids::TEXTOID.oid(), tbl.into_datum())],
         )
@@ -8293,7 +8306,7 @@ mod supacache {
     /// them inline (see `bench/run_toast.sh`).
     #[pg_extern]
     fn rowcache_cached_has_external(tbl: &str, pk: AnyElement) -> Option<bool> {
-        let relid = Spi::get_one_with_args::<pg_sys::Oid>(
+        let relid = get_one_ro_args::<pg_sys::Oid>(
             "SELECT $1::regclass::oid",
             vec![(PgBuiltInOids::TEXTOID.oid(), tbl.into_datum())],
         )
@@ -8359,7 +8372,7 @@ mod supacache {
                 Some(store::now_micros().saturating_sub(last) / 1000)
             }
         });
-        let datname = get_one_ro::<String>("SELECT current_database()::text", Vec::new())
+        let datname = get_one_ro::<String>("SELECT current_database()::text")
             .ok()
             .flatten()
             .unwrap_or_default();
@@ -8791,7 +8804,6 @@ mod supacache {
         // 32 of. This is the one place the value is shown to a person.
         let keep = get_one_ro::<String>(
             "SELECT current_setting('max_slot_wal_keep_size')",
-            Vec::new(),
         )
         .ok()
         .flatten();
@@ -8862,7 +8874,7 @@ mod supacache {
         // DROP/CREATE EXTENSION -- where it is absent. An erroring stats view
         // reads to a collector as the database being down.
         let registered = if table_exists("supacache.rowcache_reg") {
-            get_one_ro::<i64>("SELECT count(*) FROM supacache.rowcache_reg", Vec::new())
+            get_one_ro::<i64>("SELECT count(*) FROM supacache.rowcache_reg")
                 .ok()
                 .flatten()
                 .unwrap_or(0)
