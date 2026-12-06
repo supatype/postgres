@@ -977,7 +977,7 @@ const RC_RELAUNCH_US: i64 = 1_000_000;
 /// budget shared with whatever real replication the cluster is already doing.
 fn replication_slots_short() -> Option<String> {
     let cap: i64 = pg_setting(c"max_replication_slots")?.parse().ok()?;
-    let used = Spi::get_one::<i64>("SELECT count(*) FROM pg_replication_slots")
+    let used = get_one_ro::<i64>("SELECT count(*) FROM pg_replication_slots", Vec::new())
         .ok()
         .flatten()
         .unwrap_or(0);
@@ -1247,7 +1247,7 @@ fn recorded_workers() -> Option<usize> {
         if !table_exists("supacache.topology") {
             return None;
         }
-        Spi::get_one::<i32>("SELECT workers FROM supacache.topology WHERE id = 1")
+        get_one_ro::<i32>("SELECT workers FROM supacache.topology WHERE id = 1", Vec::new())
             .ok()
             .flatten()
             .filter(|n| *n > 0)
@@ -1267,7 +1267,7 @@ fn kv_has_rows() -> bool {
         if !table_exists("supacache.kv") {
             return false;
         }
-        Spi::get_one::<bool>("SELECT EXISTS (SELECT 1 FROM supacache.kv)")
+        get_one_ro::<bool>("SELECT EXISTS (SELECT 1 FROM supacache.kv)", Vec::new())
             .ok()
             .flatten()
             .unwrap_or(false)
@@ -3240,7 +3240,7 @@ fn check_load_order() -> Result<(), String> {
 /// True if supacache.kv exists yet (created by the persistence worker).
 fn pg_table_ready() -> bool {
     BackgroundWorker::transaction(|| {
-        Spi::get_one::<bool>("SELECT to_regclass('supacache.kv') IS NOT NULL")
+        get_one_ro::<bool>("SELECT to_regclass('supacache.kv') IS NOT NULL", Vec::new())
             .ok()
             .flatten()
             .unwrap_or(false)
@@ -3257,10 +3257,13 @@ fn pg_table_ready() -> bool {
 /// RESP-only (ephemeral) until it is.
 fn extension_installed() -> bool {
     BackgroundWorker::transaction(|| {
-        Spi::get_one::<bool>("SELECT count(*) > 0 FROM pg_extension WHERE extname = 'pg_keyspace'")
-            .ok()
-            .flatten()
-            .unwrap_or(false)
+        get_one_ro::<bool>(
+            "SELECT count(*) > 0 FROM pg_extension WHERE extname = 'pg_keyspace'",
+            Vec::new(),
+        )
+        .ok()
+        .flatten()
+        .unwrap_or(false)
     })
 }
 
@@ -3285,13 +3288,15 @@ fn pg_catalogue_upgrade() {
     // when the repair does not.
     let (installed, available) = match BackgroundWorker::transaction(|| {
         (
-            Spi::get_one::<String>(
+            get_one_ro::<String>(
                 "SELECT extversion FROM pg_extension WHERE extname = 'pg_keyspace'",
+                Vec::new(),
             )
             .ok()
             .flatten(),
-            Spi::get_one::<String>(
+            get_one_ro::<String>(
                 "SELECT default_version FROM pg_available_extensions WHERE name = 'pg_keyspace'",
+                Vec::new(),
             )
             .ok()
             .flatten(),
@@ -3341,10 +3346,13 @@ Run ALTER EXTENSION pg_keyspace UPDATE by hand to see the full error.', SQLERRM,
     // Reported from the catalogue rather than from having asked for it, so the
     // log says what is true and not what was attempted.
     let now = BackgroundWorker::transaction(|| {
-        Spi::get_one::<String>("SELECT extversion FROM pg_extension WHERE extname = 'pg_keyspace'")
-            .ok()
-            .flatten()
-            .unwrap_or_else(|| "unknown".to_string())
+        get_one_ro::<String>(
+            "SELECT extversion FROM pg_extension WHERE extname = 'pg_keyspace'",
+            Vec::new(),
+        )
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| "unknown".to_string())
     });
     if now == available {
         log!("pg_keyspace worker: upgraded the extension catalogue {installed} -> {now}");
@@ -3357,6 +3365,25 @@ Run ALTER EXTENSION pg_keyspace UPDATE by hand to see the full error.', SQLERRM,
     }
 }
 
+/// One value from the first row of a read-only query, WITHOUT taking a
+/// transaction id.
+///
+/// pgrx 0.12's `Spi::get_one` and `Spi::get_one_with_args` run through
+/// `client.update()`, which calls `Spi::mark_mutable()`, which calls
+/// `GetCurrentTransactionId()`. Every such call therefore assigns an xid and
+/// makes the transaction's commit WAL-logged, even for a plain SELECT. A probe
+/// on a timer then writes one empty COMMIT record and burns one xid per
+/// interval for as long as the cluster runs. `client.select()` is the read-only
+/// path and assigns nothing, so every read that has no business writing goes
+/// through here. Anything that writes keeps using the pgrx calls.
+fn get_one_ro<T: FromDatum + IntoDatum>(
+    sql: &str,
+    args: Vec<(PgOid, Option<pg_sys::Datum>)>,
+) -> Result<Option<T>, pgrx::spi::Error> {
+    let args = if args.is_empty() { None } else { Some(args) };
+    Spi::connect(|client| client.select(sql, Some(1), args)?.first().get_one::<T>())
+}
+
 /// Whether a relation exists, by name, without naming it in a statement that
 /// would fail to parse if it does not (#111).
 ///
@@ -3366,7 +3393,7 @@ Run ALTER EXTENSION pg_keyspace UPDATE by hand to see the full error.', SQLERRM,
 /// `CASE WHEN to_regclass(x) IS NULL THEN 0 ELSE (SELECT count(*) FROM x) END`
 /// still errors on a missing `x`, unreachable branch or not.
 fn table_exists(qualified: &str) -> bool {
-    Spi::get_one_with_args::<bool>(
+    get_one_ro::<bool>(
         "SELECT to_regclass($1) IS NOT NULL",
         vec![(PgBuiltInOids::TEXTOID.oid(), qualified.into_datum())],
     )
@@ -3472,9 +3499,10 @@ const ACL_DDL: &str = "CREATE TABLE IF NOT EXISTS supacache.acl (\
 /// to log in with. Only when missing: `CREATE TABLE IF NOT EXISTS` checks the
 /// schema's CREATE privilege even when the table is there.
 fn ensure_auth_tables() -> bool {
-    let missing = Spi::get_one::<bool>(
+    let missing = get_one_ro::<bool>(
         "SELECT to_regclass('supacache.resp_credential') IS NULL \
              OR to_regclass('supacache.acl') IS NULL",
+        Vec::new(),
     );
     match missing {
         Ok(Some(false)) => true,
@@ -3688,11 +3716,12 @@ fn ensure_ttl_partition(client: &mut pgrx::spi::SpiClient, bucket: i64) {
 /// `supacache.*` relation has a `supatype` label.
 fn kv_has_supatype_label() -> bool {
     BackgroundWorker::transaction(|| {
-        Spi::get_one::<i64>(
+        get_one_ro::<i64>(
             "SELECT count(*) FROM pg_seclabel l \
              JOIN pg_class c ON c.oid = l.objoid \
              JOIN pg_namespace n ON n.oid = c.relnamespace \
              WHERE l.provider = 'supatype' AND n.nspname = 'supacache'",
+            Vec::new(),
         )
         .ok()
         .flatten()
@@ -3796,7 +3825,7 @@ fn sync_file_credential(password: &str) -> Result<bool, ()> {
         if !ensure_auth_tables() {
             return Err(());
         }
-        let stored = Spi::get_one_with_args::<String>(
+        let stored = get_one_ro::<String>(
             "SELECT secret FROM supacache.resp_credential \
              WHERE username = $1 AND role_name = $2 AND tenant = ''",
             vec![
@@ -4621,8 +4650,9 @@ fn relay_read_once(
 fn relay_install_fanout(dbname: &str, warned_dblink: &mut bool) -> bool {
     use std::panic::AssertUnwindSafe;
     BackgroundWorker::transaction(AssertUnwindSafe(|| {
-        let ready = Spi::get_one::<bool>(
+        let ready = get_one_ro::<bool>(
             "SELECT EXISTS(SELECT 1 FROM pg_namespace WHERE nspname = 'supacache')",
+            Vec::new(),
         )
         .ok()
         .flatten()
@@ -4638,8 +4668,9 @@ fn relay_install_fanout(dbname: &str, warned_dblink: &mut bool) -> bool {
         // CREATE EXTENSION dblink afterwards needs no restart, because the
         // function body resolves dblink per call.
         if !*warned_dblink
-            && !Spi::get_one::<bool>(
+            && !get_one_ro::<bool>(
                 "SELECT EXISTS(SELECT 1 FROM pg_extension WHERE extname = 'dblink')",
+                Vec::new(),
             )
             .ok()
             .flatten()
@@ -4808,7 +4839,7 @@ fn ensure_decode_slot(slot: &str) -> Result<(), String> {
     // replication_slot refuses to run once the transaction has been assigned an
     // xid, so the create must be the sole statement of a fresh transaction.
     let exists = BackgroundWorker::transaction(AssertUnwindSafe(|| {
-        Spi::get_one_with_args::<bool>(
+        get_one_ro::<bool>(
             "SELECT EXISTS(SELECT 1 FROM pg_replication_slots WHERE slot_name = $1)",
             vec![(PgBuiltInOids::TEXTOID.oid(), slot.into_datum())],
         )
@@ -5195,7 +5226,7 @@ fn drop_legacy_decode_slot(base: &str, in_use: &str) {
         return;
     }
     let found = BackgroundWorker::transaction(AssertUnwindSafe(|| {
-        Spi::get_one_with_args::<bool>(
+        get_one_ro::<bool>(
             // `database = current_database()` narrows it to the one place the
             // pre-#120 slot could have been created. Without it, every pool
             // worker in every database would try to drop the same slot, and all
@@ -5528,7 +5559,7 @@ fn rcdb_discover() {
         .collect();
     for oid in candidates {
         let still_there = BackgroundWorker::transaction(AssertUnwindSafe(|| {
-            Spi::get_one_with_args::<bool>(
+            get_one_ro::<bool>(
                 "SELECT EXISTS(SELECT 1 FROM pg_database WHERE oid = $1)",
                 vec![(PgBuiltInOids::OIDOID.oid(), pg_sys::Oid::from(oid).into_datum())],
             )
@@ -5583,7 +5614,7 @@ fn rcdb_probe_self() -> i64 {
         if !table_exists("supacache.rowcache_reg") {
             return 0;
         }
-        Spi::get_one::<i64>("SELECT count(*) FROM supacache.rowcache_reg")
+        get_one_ro::<i64>("SELECT count(*) FROM supacache.rowcache_reg", Vec::new())
             .ok()
             .flatten()
             .unwrap_or(0)
@@ -5599,7 +5630,7 @@ fn rcdb_probe_self() -> i64 {
 fn slot_wal_status(slot: &str) -> Option<String> {
     use std::panic::AssertUnwindSafe;
     BackgroundWorker::transaction(AssertUnwindSafe(|| {
-        Spi::get_one_with_args::<String>(
+        get_one_ro::<String>(
             "SELECT wal_status::text FROM pg_replication_slots WHERE slot_name = $1",
             vec![(PgBuiltInOids::TEXTOID.oid(), slot.into_datum())],
         )
@@ -5737,7 +5768,7 @@ fn recover_lost_slot(datoid: u32, slot: &str) {
 fn drop_decode_slot(slot: &str) {
     use std::panic::AssertUnwindSafe;
     let exists = BackgroundWorker::transaction(AssertUnwindSafe(|| {
-        Spi::get_one_with_args::<bool>(
+        get_one_ro::<bool>(
             "SELECT EXISTS(SELECT 1 FROM pg_replication_slots \
              WHERE slot_name = $1 AND plugin = 'supacache_keys' AND NOT active \
                AND database = current_database())",
@@ -7095,8 +7126,9 @@ mod supacache {
         let effective = ks_effective_tier();
         let tier = durability::tier_name(effective);
         let configured = sync_standby_configured();
-        let connected = Spi::get_one::<i64>(
+        let connected = get_one_ro::<i64>(
             "SELECT count(*) FROM pg_stat_replication WHERE sync_state IN ('sync','quorum')",
+            Vec::new(),
         )
         .ok()
         .flatten()
@@ -7227,8 +7259,9 @@ mod supacache {
         }) {
             return hit;
         }
-        let src = Spi::get_one::<String>(
+        let src = get_one_ro::<String>(
             "SELECT source FROM pg_settings WHERE name = 'pg_keyspace.tenant'",
+            Vec::new(),
         )
         .ok()
         .flatten()
@@ -7444,7 +7477,7 @@ mod supacache {
         // worker creates supacache.topology, so a scrape can arrive before it
         // exists, and an erroring stats view reads as an outage (#111).
         let recorded = if table_exists("supacache.topology") {
-            Spi::get_one::<i32>("SELECT workers FROM supacache.topology WHERE id = 1")
+            get_one_ro::<i32>("SELECT workers FROM supacache.topology WHERE id = 1", Vec::new())
                 .ok()
                 .flatten()
         } else {
@@ -8326,7 +8359,7 @@ mod supacache {
                 Some(store::now_micros().saturating_sub(last) / 1000)
             }
         });
-        let datname = Spi::get_one::<String>("SELECT current_database()::text")
+        let datname = get_one_ro::<String>("SELECT current_database()::text", Vec::new())
             .ok()
             .flatten()
             .unwrap_or_default();
@@ -8756,9 +8789,12 @@ mod supacache {
         // bare number in the GUC's own unit ("32" for 32MB, "-1" for unbounded),
         // and a column reading "32" tells an operator nothing about what it is
         // 32 of. This is the one place the value is shown to a person.
-        let keep = Spi::get_one::<String>("SELECT current_setting('max_slot_wal_keep_size')")
-            .ok()
-            .flatten();
+        let keep = get_one_ro::<String>(
+            "SELECT current_setting('max_slot_wal_keep_size')",
+            Vec::new(),
+        )
+        .ok()
+        .flatten();
         let found: Vec<_> = Spi::connect(|client| {
             let mut out = Vec::new();
             let t = match client.select(
@@ -8826,7 +8862,7 @@ mod supacache {
         // DROP/CREATE EXTENSION -- where it is absent. An erroring stats view
         // reads to a collector as the database being down.
         let registered = if table_exists("supacache.rowcache_reg") {
-            Spi::get_one::<i64>("SELECT count(*) FROM supacache.rowcache_reg")
+            get_one_ro::<i64>("SELECT count(*) FROM supacache.rowcache_reg", Vec::new())
                 .ok()
                 .flatten()
                 .unwrap_or(0)

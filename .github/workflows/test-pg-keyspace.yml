@@ -586,6 +586,17 @@ jobs:
           sudo -E env "PATH=$PATH" "PGRX_HOME=$HOME/.pgrx" \
             bash extensions/pg_keyspace/bench/run_rowcache_slot_invalidation.sh
 
+      # A read-only probe must not take an xid. pgrx's Spi::get_one assigns one
+      # even for a plain SELECT, so the invalidation worker's two-second probe
+      # burned an xid and an empty WAL COMMIT record on an idle database forever.
+      # Fails with the get_one_ro conversion reverted.
+      - name: Row-cache probes take no transaction id
+        env:
+          PGKS_BUILD_PROFILE: debug
+        run: |
+          sudo -E env "PATH=$PATH" "PGRX_HOME=$HOME/.pgrx" \
+            bash extensions/pg_keyspace/bench/run_rowcache_idle_xid.sh
+
       # The #130 shape, with real entrants: concurrent registrations into
       # databases that have no catalogue yet, while a pool of workers probes the
       # same databases and races to create the same slots.
