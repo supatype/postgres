@@ -66,7 +66,7 @@ fetch() {
 	local dir="${SRC}/$3"
 	[ ! -e "${dir}" ] || die "${dir} already exists; use a fresh BUILD_DIR"
 	git init -q "${dir}"
-	git -C "${dir}" fetch -q --depth 1 "$1" "$2"
+	git_fetch "${dir}" "$1" "$2"
 	git -C "${dir}" checkout -q FETCH_HEAD
 }
 

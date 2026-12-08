@@ -11,6 +11,20 @@ download() {
 	curl -fsSL --retry 5 --retry-delay 10 --retry-all-errors "$1" -o "$2"
 }
 
+# git_fetch <dir> <git-url> <ref>: a shallow fetch of one ref into an initialised repository, retried
+# like download. git has no retry option of its own, and one macOS runner that could not reach
+# github.com for 75 seconds failed a whole release build.
+git_fetch() {
+	local attempt
+	for attempt in 1 2 3 4 5; do
+		git -C "$1" fetch -q --depth 1 "$2" "$3" && return 0
+		[ "${attempt}" -lt 5 ] || break
+		echo "git fetch of $2 failed (attempt ${attempt} of 5); retrying in 10s" >&2
+		sleep 10
+	done
+	die "git fetch of $2 $3 failed after 5 attempts"
+}
+
 # build_pgxs <source-dir> [make-variable=value...]: build an extension through PGXS against
 # $PG_CONFIG with $JOBS parallel jobs, and install it there.
 #
