@@ -177,12 +177,16 @@ jobs:
           retention-days: 7
 
   # -------------------------------------------------------------------- #
-  # Windows: MSYS2/MINGW64. PostgreSQL is built from the same pinned source
+  # Windows: MSYS2/UCRT64. PostgreSQL is built from the same pinned source
   # as the Linux and macOS archives, with the extensions compiled via PGXS,
   # by scripts/build-native-windows.sh (the local build runs the same
   # script). It used to install MSYS2's prebuilt PostgreSQL package, whose
   # libraries drifted from the rolling repository until the archive could
   # not start, and which MSYS2 has since deleted.
+  #
+  # UCRT64, not MINGW64: MSYS2 stopped shipping geos and proj for MINGW64,
+  # which failed the 17.2.20 build. The packages are named with pacboy's
+  # `:p` suffix, so the environment is named once, in `msystem`.
   # -------------------------------------------------------------------- #
   build-windows:
     name: Build PG17 + extensions (windows-amd64)
@@ -196,24 +200,25 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Set up MSYS2 (MINGW64)
+      - name: Set up MSYS2 (UCRT64)
         uses: msys2/setup-msys2@v2
         with:
-          msystem: MINGW64
+          msystem: UCRT64
           update: true
+          pacboy: >-
+            gcc:p
+            binutils:p
+            pkgconf:p
+            icu:p
+            openssl:p
+            zstd:p
+            zlib:p
+            readline:p
+            geos:p
+            proj:p
+            json-c:p
+            libxml2:p
           install: >-
-            mingw-w64-x86_64-gcc
-            mingw-w64-x86_64-binutils
-            mingw-w64-x86_64-pkgconf
-            mingw-w64-x86_64-icu
-            mingw-w64-x86_64-openssl
-            mingw-w64-x86_64-zstd
-            mingw-w64-x86_64-zlib
-            mingw-w64-x86_64-readline
-            mingw-w64-x86_64-geos
-            mingw-w64-x86_64-proj
-            mingw-w64-x86_64-json-c
-            mingw-w64-x86_64-libxml2
             make
             bison
             flex

@@ -172,7 +172,7 @@ build_postgis() {
 # root, beside the server's own share directory. bundle_proj_data <archive-root>.
 bundle_proj_data() {
 	local root=$1 candidate data=""
-	for candidate in /usr/share/proj /usr/local/share/proj /mingw64/share/proj; do
+	for candidate in /usr/share/proj /usr/local/share/proj ${MINGW_PREFIX:+"${MINGW_PREFIX}/share/proj"}; do
 		if [ -f "${candidate}/proj.db" ]; then
 			data=${candidate}
 			break

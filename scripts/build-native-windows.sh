@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# build-native-windows.sh: build the Windows (MINGW64) native archive's contents from source.
+# build-native-windows.sh: build the Windows (UCRT64) native archive's contents from source.
 #
-# Run inside an MSYS2 MINGW64 shell. Used by the build-windows job in
+# Run inside an MSYS2 UCRT64 shell. Used by the build-windows job in
 # .github/workflows/native-archives.yml and by scripts/build-native-windows.ps1, so CI and a local
 # build produce the same tree.
 #
@@ -37,7 +37,7 @@ info() { echo "[build-native-windows] $*"; }
 source "${SCRIPT_DIR}/lib.sh"
 
 [ $# -eq 1 ] || { echo "Usage: $(basename "$0") <staging-dir>" >&2; exit 2; }
-[ "${MSYSTEM:-}" = "MINGW64" ] || die "run this in an MSYS2 MINGW64 shell."
+[ "${MSYSTEM:-}" = "UCRT64" ] || die "run this in an MSYS2 UCRT64 shell."
 
 mkdir -p "$1"
 STAGE="$(cd "$1" && pwd)"
@@ -94,7 +94,7 @@ imported_dlls() {
 	objdump -p "$@" | awk '/^\tDLL Name: / { print tolower($3) }' | sort -u
 }
 
-# Copy into bin/ every MINGW64 DLL the programs and libraries need, and the DLLs those need, until
+# Copy into bin/ every MSYS2 DLL the programs and libraries need, and the DLLs those need, until
 # nothing new turns up. Worked out from the binaries rather than from `ldd`, which reports a
 # missing DLL as "not found" on a line the old filter silently skipped.
 bundle_dlls() {
@@ -104,7 +104,7 @@ bundle_dlls() {
 		added=0
 		for dll in $(imported_dlls "${PREFIX}"/bin/*.exe "${PREFIX}"/bin/*.dll "${PREFIX}"/lib/postgresql/*.dll); do
 			[ -e "${PREFIX}/bin/${dll}" ] && continue
-			found=$(find /mingw64/bin -maxdepth 1 -iname "${dll}" -print -quit)
+			found=$(find "${MINGW_PREFIX}/bin" -maxdepth 1 -iname "${dll}" -print -quit)
 			[ -n "${found}" ] || continue
 			cp "${found}" "${PREFIX}/bin/"
 			echo "  ${dll}"
