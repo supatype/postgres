@@ -55,7 +55,7 @@ PG_CONFIG="${PREFIX}/bin/pg_config"
 build_postgres() {
 	local tarball="${BUILD_DIR}/postgresql-${PG_VERSION}.tar.gz"
 	info "PostgreSQL ${PG_VERSION}: download and verify"
-	curl -fsSL "https://ftp.postgresql.org/pub/source/v${PG_VERSION}/postgresql-${PG_VERSION}.tar.gz" -o "${tarball}"
+	fetch "https://ftp.postgresql.org/pub/source/v${PG_VERSION}/postgresql-${PG_VERSION}.tar.gz" "${tarball}"
 	echo "${PG_SHA256}  ${tarball}" | sha256sum --check
 	tar -xzf "${tarball}" -C "${BUILD_DIR}"
 

@@ -4,6 +4,13 @@
 
 die() { echo "ERROR: $*" >&2; exit 1; }
 
+# fetch <url> <file>: download a source tarball, retrying a transient failure. A release builds
+# five archives from several upstream mirrors, and one 500 from download.osgeo.org failed a whole
+# Windows build, so every download retries (connection errors and 5xx included) before giving up.
+fetch() {
+	curl -fsSL --retry 5 --retry-delay 10 --retry-all-errors "$1" -o "$2"
+}
+
 # build_pgxs <source-dir> [make-variable=value...]: build an extension through PGXS against
 # $PG_CONFIG with $JOBS parallel jobs, and install it there.
 #
