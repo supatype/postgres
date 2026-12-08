@@ -66,7 +66,7 @@ fetch() {
 	local dir="${SRC}/$3"
 	[ ! -e "${dir}" ] || die "${dir} already exists; use a fresh BUILD_DIR"
 	git init -q "${dir}"
-	git -C "${dir}" fetch -q --depth 1 "$1" "$2"
+	git_fetch "${dir}" "$1" "$2"
 	git -C "${dir}" checkout -q FETCH_HEAD
 }
 
@@ -124,7 +124,7 @@ build_pg_net() {
 build_linux_libcurl() {
 	local tarball="${SRC}/curl-${CURL_VERSION}.tar.gz" prefix="${SRC}/curl-install"
 	info "libcurl ${CURL_VERSION}"
-	curl -fsSL "https://curl.se/download/curl-${CURL_VERSION}.tar.gz" -o "${tarball}"
+	download "https://curl.se/download/curl-${CURL_VERSION}.tar.gz" "${tarball}"
 	echo "${CURL_SHA256}  ${tarball}" | sha256sum --check
 	tar -xzf "${tarball}" -C "${SRC}"
 	(
@@ -149,7 +149,7 @@ build_postgis() {
 	local dir="${SRC}/postgis-${POSTGIS_VERSION}" root
 	root=$(cd "$("${PG_CONFIG}" --bindir)/.." && pwd)
 	info "PostGIS ${POSTGIS_VERSION}"
-	curl -fsSL "https://download.osgeo.org/postgis/source/postgis-${POSTGIS_VERSION}.tar.gz" -o "${tarball}"
+	download "https://download.osgeo.org/postgis/source/postgis-${POSTGIS_VERSION}.tar.gz" "${tarball}"
 	echo "${POSTGIS_SHA256}  ${tarball}" | sha256sum --check
 	tar -xzf "${tarball}" -C "${SRC}"
 	(
@@ -172,7 +172,7 @@ build_postgis() {
 # root, beside the server's own share directory. bundle_proj_data <archive-root>.
 bundle_proj_data() {
 	local root=$1 candidate data=""
-	for candidate in /usr/share/proj /usr/local/share/proj /mingw64/share/proj; do
+	for candidate in /usr/share/proj /usr/local/share/proj ${MINGW_PREFIX:+"${MINGW_PREFIX}/share/proj"}; do
 		if [ -f "${candidate}/proj.db" ]; then
 			data=${candidate}
 			break

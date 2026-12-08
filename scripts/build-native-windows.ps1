@@ -46,17 +46,16 @@ if (Test-Path $Stage) {
 }
 New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
 
-# The same packages the CI job installs.
-$Packages = @(
-    "mingw-w64-x86_64-gcc", "mingw-w64-x86_64-binutils", "mingw-w64-x86_64-pkgconf",
-    "mingw-w64-x86_64-icu", "mingw-w64-x86_64-openssl", "mingw-w64-x86_64-zstd",
-    "mingw-w64-x86_64-zlib", "mingw-w64-x86_64-readline",
-    "mingw-w64-x86_64-geos", "mingw-w64-x86_64-proj", "mingw-w64-x86_64-json-c",
-    "mingw-w64-x86_64-libxml2",
-    "make", "bison", "flex", "diffutils", "perl", "git", "curl", "tar"
-) -join " "
+# The same packages the CI job installs. The native ones are named without their environment
+# prefix: bash expands MINGW_PACKAGE_PREFIX from MSYSTEM below, as pacboy's `:p` does in CI.
+$NativePackages = @(
+    "gcc", "binutils", "pkgconf", "icu", "openssl", "zstd", "zlib", "readline",
+    "geos", "proj", "json-c", "libxml2"
+) | ForEach-Object { "`${MINGW_PACKAGE_PREFIX}-$_" }
+$Packages = ($NativePackages + @("make", "bison", "flex", "diffutils", "perl", "git", "curl", "tar")) -join " "
 
-$env:MSYSTEM = "MINGW64"
+# UCRT64, not MINGW64: MSYS2 stopped shipping geos and proj for MINGW64.
+$env:MSYSTEM = "UCRT64"
 $env:CHERE_INVOKING = "1"
 Push-Location $RepoRoot
 # The two bash calls below are judged by their exit code. Under "Stop", Windows PowerShell 5.1
