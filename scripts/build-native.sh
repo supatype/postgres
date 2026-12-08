@@ -191,7 +191,7 @@ fetch_source() {
   info "=== Step 2: Download, verify and extract PostgreSQL ${PG_VERSION} ==="
   mkdir -p "${BUILD_DIR}"
   if [[ ! -f "${PG_TARBALL}" ]]; then
-    fetch "https://ftp.postgresql.org/pub/source/v${PG_VERSION}/postgresql-${PG_VERSION}.tar.gz" "${PG_TARBALL}"
+    download "https://ftp.postgresql.org/pub/source/v${PG_VERSION}/postgresql-${PG_VERSION}.tar.gz" "${PG_TARBALL}"
   else
     info "Tarball already present, skipping download."
   fi

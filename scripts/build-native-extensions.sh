@@ -124,7 +124,7 @@ build_pg_net() {
 build_linux_libcurl() {
 	local tarball="${SRC}/curl-${CURL_VERSION}.tar.gz" prefix="${SRC}/curl-install"
 	info "libcurl ${CURL_VERSION}"
-	fetch "https://curl.se/download/curl-${CURL_VERSION}.tar.gz" "${tarball}"
+	download "https://curl.se/download/curl-${CURL_VERSION}.tar.gz" "${tarball}"
 	echo "${CURL_SHA256}  ${tarball}" | sha256sum --check
 	tar -xzf "${tarball}" -C "${SRC}"
 	(
@@ -149,7 +149,7 @@ build_postgis() {
 	local dir="${SRC}/postgis-${POSTGIS_VERSION}" root
 	root=$(cd "$("${PG_CONFIG}" --bindir)/.." && pwd)
 	info "PostGIS ${POSTGIS_VERSION}"
-	fetch "https://download.osgeo.org/postgis/source/postgis-${POSTGIS_VERSION}.tar.gz" "${tarball}"
+	download "https://download.osgeo.org/postgis/source/postgis-${POSTGIS_VERSION}.tar.gz" "${tarball}"
 	echo "${POSTGIS_SHA256}  ${tarball}" | sha256sum --check
 	tar -xzf "${tarball}" -C "${SRC}"
 	(
