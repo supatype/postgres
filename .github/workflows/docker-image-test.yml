@@ -516,6 +516,13 @@ jobs:
           POSTGRES_PASSWORD: testpassword
         run: sh tests/supatype-schema-access/check.sh pg_test supatype_admin
 
+      # The server keeps its integration tables in schema integrations and cannot create the schema
+      # itself, so the image does, closed to every role but the owner and service_role (USAGE).
+      - name: The integrations schema exists and is closed to the API roles
+        env:
+          POSTGRES_PASSWORD: testpassword
+        run: sh tests/integrations-schema/check.sh pg_test supatype_admin
+
       # SEC-SQL / SQ1a: the SQL editor inherits only the project owner, which carries no
       # predefined-role memberships, so it cannot read pg_authid or monitor and signal others.
       - name: The SQL editor has no superuser-adjacent powers

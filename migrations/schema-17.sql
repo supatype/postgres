@@ -55,6 +55,13 @@ CREATE SCHEMA graphql_public;
 
 
 --
+-- Name: integrations; Type: SCHEMA; Schema: -; Owner: -
+--
+
+CREATE SCHEMA integrations;
+
+
+--
 -- Name: pgbouncer; Type: SCHEMA; Schema: -; Owner: -
 --
 
