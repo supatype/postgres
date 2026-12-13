@@ -1,17 +1,31 @@
-name: Build Native PG17 Archives
+name: Build Native Archives
 
 on:
   push:
     tags:
       - 'v*'
+  # release-please publishes the tag and then calls this workflow in the same
+  # run, so a release needs no PAT. The tag arrives as an input because a
+  # reusable workflow's github.ref_name is the caller's branch, not the tag.
+  workflow_call:
+    inputs:
+      tag:
+        description: The release tag to publish, for example v20.0.0
+        required: true
+        type: string
   workflow_dispatch:
 
 permissions:
   contents: write
 
 env:
-  PG_VERSION: "17.2"
-  PG_SHA256: "51d8cdd6a5220fa8c0a3b12f2d0eeb50fcf5e0bdb7b37904a9cdff5cf1e61c36"
+  # A tag push names its tag here; a reusable call passes it in. One value
+  # decides whether this is a release and which version it publishes.
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+  # The major that `latest`, `latest.json` and the pre-product-line
+  # compatibility alias name. Every major is published; this is the one that
+  # answers a caller asking for no particular major.
+  DEFAULT_PG_MAJOR: "17"
   INSTALL_PREFIX: "/usr/local/supatype-pg"
   # Extension versions are pinned in scripts/build-native-extensions.sh, which every native build
   # runs, so that they match the Dockerfile in one place.
@@ -29,10 +43,16 @@ jobs:
   # secrets: signing between staging and packaging, and notarization.
   # -------------------------------------------------------------------- #
   build:
-    name: Build PG17 (${{ matrix.target }})
+    name: Build PG${{ matrix.pg_major }} (${{ matrix.target }})
     strategy:
       fail-fast: false
       matrix:
+        pg_major: ["17"]
+        target:
+          - linux-amd64
+          - linux-arm64
+          - darwin-arm64
+          - darwin-amd64
         include:
           - target: linux-amd64
             os: ubuntu-22.04
@@ -59,10 +79,20 @@ jobs:
             os: macos-15-intel
             platform: darwin
 
+          # The PostgreSQL source each leg builds. A major is added here once the
+          # extensions compile against it; 18 and 19 are gated on the pgrx upgrade
+          # and a pg_graphql build for those majors.
+          - pg_major: "17"
+            pg_version: "17.2"
+            pg_sha256: "51d8cdd6a5220fa8c0a3b12f2d0eeb50fcf5e0bdb7b37904a9cdff5cf1e61c36"
+
     runs-on: ${{ matrix.os }}
 
     env:
-      ARCHIVE_NAME: supatype-pg-17-${{ matrix.target }}.tar.gz
+      PG_MAJOR: ${{ matrix.pg_major }}
+      PG_VERSION: ${{ matrix.pg_version }}
+      PG_SHA256: ${{ matrix.pg_sha256 }}
+      ARCHIVE_NAME: supatype-pg-${{ matrix.pg_major }}-${{ matrix.target }}.tar.gz
       CCACHE_DIR: ${{ github.workspace }}/.ccache
       CCACHE_BASEDIR: ${{ github.workspace }}
       CCACHE_MAXSIZE: 1G
@@ -171,13 +201,32 @@ jobs:
       # ------------------------------------------------------------------ #
       # Upload artifact for release job
       # ------------------------------------------------------------------ #
+      # CLIs released before the version stopped encoding the PostgreSQL major
+      # derive it from the version (`20.0.0` -> `20`) and so ask the CDN for
+      # `supatype-pg-20-<target>`; without this alias they 404. Publish the
+      # default major's archive under that name too. Once no supported CLI
+      # predates the product line, delete this step and the alias it writes.
+      - name: Collect the files this leg publishes
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp "${ARCHIVE_NAME}" "${ARCHIVE_NAME}.sha256" dist/
+          if [[ "${RELEASE_TAG}" != v* || "${PG_MAJOR}" != "${DEFAULT_PG_MAJOR}" ]]; then exit 0; fi
+          VERSION="${RELEASE_TAG#v}"
+          DERIVED="${VERSION%%.*}"
+          if [[ "${DERIVED}" == "${PG_MAJOR}" ]]; then exit 0; fi
+          ALIAS="supatype-pg-${DERIVED}-${{ matrix.target }}.tar.gz"
+          cp "${ARCHIVE_NAME}" "dist/${ALIAS}"
+          # Keep the hash, rename the file it names: a checksum file is
+          # `<hash>  <name>`, and sed would read the dots in `.tar.gz` as
+          # wildcards.
+          awk -v name="${ALIAS}" '{ print $1 "  " name }' "${ARCHIVE_NAME}.sha256" > "dist/${ALIAS}.sha256"
+
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: supatype-pg-17-${{ matrix.target }}
-          path: |
-            ${{ env.ARCHIVE_NAME }}
-            ${{ env.ARCHIVE_NAME }}.sha256
+          name: supatype-pg-${{ matrix.pg_major }}-${{ matrix.target }}
+          path: dist/*
           retention-days: 7
 
   # -------------------------------------------------------------------- #
@@ -193,8 +242,21 @@ jobs:
   # `:p` suffix, so the environment is named once, in `msystem`.
   # -------------------------------------------------------------------- #
   build-windows:
-    name: Build PG17 + extensions (windows-amd64)
+    name: Build PG${{ matrix.pg_major }} + extensions (windows-amd64)
+    strategy:
+      fail-fast: false
+      matrix:
+        pg_major: ["17"]
+        include:
+          - pg_major: "17"
+            pg_version: "17.2"
+            pg_sha256: "51d8cdd6a5220fa8c0a3b12f2d0eeb50fcf5e0bdb7b37904a9cdff5cf1e61c36"
     runs-on: windows-2022
+
+    env:
+      PG_MAJOR: ${{ matrix.pg_major }}
+      PG_VERSION: ${{ matrix.pg_version }}
+      PG_SHA256: ${{ matrix.pg_sha256 }}
 
     defaults:
       run:
@@ -249,7 +311,7 @@ jobs:
       - name: Create zip archive
         shell: pwsh
         run: |
-          $archiveName = "supatype-pg-17-windows-amd64.zip"
+          $archiveName = "supatype-pg-$env:PG_MAJOR-windows-amd64.zip"
           Compress-Archive -Path "staging\*" -DestinationPath $archiveName
           "ARCHIVE_NAME=$archiveName" | Out-File -Append -Encoding ascii $env:GITHUB_ENV
 
@@ -259,33 +321,57 @@ jobs:
           $hash = (Get-FileHash "$env:ARCHIVE_NAME" -Algorithm SHA256).Hash.ToLower()
           "$hash  $env:ARCHIVE_NAME" | Out-File -Encoding ascii "$env:ARCHIVE_NAME.sha256"
 
+      # The Windows half of the compatibility alias the Linux and macOS legs
+      # write, and for the same reason: a CLI that derives the major from the
+      # version asks for `supatype-pg-20-windows-amd64.zip`.
+      - name: Collect the files this leg publishes
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item -Path $env:ARCHIVE_NAME, "$env:ARCHIVE_NAME.sha256" -Destination dist
+          if (-not $env:RELEASE_TAG.StartsWith('v')) { exit 0 }
+          if ($env:PG_MAJOR -ne $env:DEFAULT_PG_MAJOR) { exit 0 }
+          $version = $env:RELEASE_TAG -replace '^v', ''
+          $derived = $version.Split('.')[0]
+          if ($derived -eq $env:PG_MAJOR) { exit 0 }
+          $aliasName = "supatype-pg-$derived-windows-amd64.zip"
+          $aliasPath = Join-Path dist $aliasName
+          Copy-Item -Path $env:ARCHIVE_NAME -Destination $aliasPath
+          $hash = (Get-FileHash $aliasPath -Algorithm SHA256).Hash.ToLower()
+          "$hash  $aliasName" | Out-File -Encoding ascii (Join-Path dist "$aliasName.sha256")
+
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: supatype-pg-17-windows-amd64
-          path: |
-            ${{ env.ARCHIVE_NAME }}
-            ${{ env.ARCHIVE_NAME }}.sha256
+          name: supatype-pg-${{ matrix.pg_major }}-windows-amd64
+          path: dist/*
           retention-days: 7
 
   # -------------------------------------------------------------------- #
   # pg_keyspace: standalone installable packages (.deb + portable .tar.gz),
   # the way pgrx extensions are normally distributed (cf. pg_graphql). These
-  # target a stock PGDG PostgreSQL 17 (prefix /usr/lib/postgresql/17) so anyone
-  # can `dpkg -i` or untar them onto their own Postgres, separate from the
-  # full-Postgres native archives above. Attached to the same release below.
+  # target a stock PGDG PostgreSQL of one major (prefix /usr/lib/postgresql/<major>)
+  # so anyone can `dpkg -i` or untar them onto their own Postgres, separate from
+  # the full-Postgres native archives above. One package per major, because a
+  # pgrx extension is built against exactly one. Attached to the same release below.
   # -------------------------------------------------------------------- #
   pg-keyspace-package:
-    name: Package pg_keyspace (${{ matrix.arch }})
+    name: Package pg_keyspace PG${{ matrix.pg_major }} (${{ matrix.arch }})
     strategy:
       fail-fast: false
       matrix:
+        pg_major: ["17"]
+        arch:
+          - amd64
+          - arm64
         include:
           - arch: amd64
             os: ubuntu-22.04
           - arch: arm64
             os: ubuntu-22.04-arm
     runs-on: ${{ matrix.os }}
+    env:
+      PG_MAJOR: ${{ matrix.pg_major }}
     steps:
       - uses: actions/checkout@v4
 
@@ -298,32 +384,33 @@ jobs:
           echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" \
             | sudo tee /etc/apt/sources.list.d/pgdg.list
 
-      - name: Install PostgreSQL 17 + build deps
+      - name: Install PostgreSQL ${{ matrix.pg_major }} + build deps
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends \
-            postgresql-17 postgresql-server-dev-17 \
+            postgresql-${PG_MAJOR} postgresql-server-dev-${PG_MAJOR} \
             clang libclang-dev llvm-dev build-essential
 
       - name: Install cargo-pgrx
         run: cargo install cargo-pgrx --version 0.12.9 --locked
 
-      - name: Initialise pgrx against the packaged PG17
-        run: cargo pgrx init --pg17 /usr/lib/postgresql/17/bin/pg_config
+      - name: Initialise pgrx against the packaged PostgreSQL ${{ matrix.pg_major }}
+        run: cargo pgrx init --pg${PG_MAJOR} /usr/lib/postgresql/${PG_MAJOR}/bin/pg_config
 
       - name: Package the extension (.so + .control + .sql)
         working-directory: extensions/pg_keyspace/extension
-        run: cargo pgrx package --pg-config /usr/lib/postgresql/17/bin/pg_config
+        run: cargo pgrx package --pg-config /usr/lib/postgresql/${PG_MAJOR}/bin/pg_config \
+          --no-default-features --features pg${PG_MAJOR}
 
       - name: Build the keys-only decode plugin
         working-directory: extensions/pg_keyspace/plugin
-        run: make PG_CONFIG=/usr/lib/postgresql/17/bin/pg_config
+        run: make PG_CONFIG=/usr/lib/postgresql/${PG_MAJOR}/bin/pg_config
 
       - name: Resolve version
         id: v
         run: |
-          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
-            echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+          if [[ "${RELEASE_TAG}" == v* ]]; then
+            echo "version=${RELEASE_TAG#v}" >> "$GITHUB_OUTPUT"
           else
             echo "version=0.0.0-dev" >> "$GITHUB_OUTPUT"
           fi
@@ -335,15 +422,15 @@ jobs:
           set -eu
           VER="${{ steps.v.outputs.version }}"
           ARCH="${{ matrix.arch }}"
-          PKGLIBDIR="$(/usr/lib/postgresql/17/bin/pg_config --pkglibdir)"
+          PKGLIBDIR="$(/usr/lib/postgresql/${PG_MAJOR}/bin/pg_config --pkglibdir)"
 
           ROOT="$(mktemp -d)"
           # pgrx package tree is already rooted at usr/...
-          cp -a extension/target/release/pg_keyspace-pg17/usr "$ROOT/"
+          cp -a extension/target/release/pg_keyspace-pg${PG_MAJOR}/usr "$ROOT/"
           # add the decode plugin next to the extension .so
           install -Dm755 plugin/supacache_keys.so "$ROOT${PKGLIBDIR}/supacache_keys.so"
 
-          NAME="pg_keyspace-v${VER}-pg17-${ARCH}-linux-gnu"
+          NAME="pg_keyspace-v${VER}-pg${PG_MAJOR}-${ARCH}-linux-gnu"
           tar czf "${GITHUB_WORKSPACE}/${NAME}.tar.gz" -C "$ROOT" usr
 
           mkdir -p "$ROOT/DEBIAN"
@@ -352,7 +439,7 @@ jobs:
           Version: ${VER}
           Architecture: ${ARCH}
           Maintainer: Supatype <nic@titanacademy.io>
-          Depends: postgresql-17
+          Depends: postgresql-${PG_MAJOR}
           Section: database
           Priority: optional
           Homepage: https://github.com/${{ github.repository }}
@@ -366,7 +453,7 @@ jobs:
       - name: Upload package artifact
         uses: actions/upload-artifact@v4
         with:
-          name: pg-keyspace-pkg-${{ matrix.arch }}
+          name: pg-keyspace-pkg-${{ matrix.pg_major }}-${{ matrix.arch }}
           path: |
             ${{ steps.pkg.outputs.name }}.deb
             ${{ steps.pkg.outputs.name }}.tar.gz
@@ -378,8 +465,11 @@ jobs:
   # while keeping multipart enabled for large Postgres archives.
   # -------------------------------------------------------------------- #
   publish-cdn:
-    name: Upload PG17 archives to CDN
+    name: Upload native archives to CDN
     needs: [build, build-windows]
+    # A release comes either from a tag push or from release-please calling this
+    # workflow with the tag it just created.
+    if: github.ref_type == 'tag' || github.event_name == 'workflow_call'
     runs-on: ubuntu-latest
     env:
       AWS_ACCESS_KEY_ID: ${{ secrets.CDN_AWS_ACCESS_KEY_ID }}
@@ -394,16 +484,16 @@ jobs:
       # serving a fresh checksums file beside a stale archive until the year is out.
       - name: Resolve the release version
         run: |
-          if [[ "${GITHUB_REF_TYPE}" != "tag" ]]; then
+          if [[ "${RELEASE_TAG}" != v* ]]; then
             echo "::error::This job publishes immutable release artefacts and must run from a tag."
             exit 1
           fi
-          echo "RELEASE_VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
+          echo "RELEASE_VERSION=${RELEASE_TAG#v}" >> "$GITHUB_ENV"
 
       - name: Download all archives
         uses: actions/download-artifact@v4
         with:
-          pattern: supatype-pg-17-*
+          pattern: supatype-pg-*
           merge-multiple: true
 
       - name: Upload archives to CDN
@@ -459,10 +549,9 @@ jobs:
             done
           }
 
-          for artifact in supatype-pg-17-*; do
-            if [[ -f "${artifact}" ]]; then
-              upload_file "${artifact}" "${BASE}/${artifact}"
-            fi
+          shopt -s nullglob
+          for artifact in supatype-pg-*.tar.gz supatype-pg-*.zip; do
+            upload_file "${artifact}" "${BASE}/${artifact}"
           done
 
   # -------------------------------------------------------------------- #
@@ -471,7 +560,9 @@ jobs:
   release:
     name: Sign, Update CDN & Release
     needs: [publish-cdn, pg-keyspace-package]
-    if: github.ref_type == 'tag'
+    # A release comes either from a tag push or from release-please calling this
+    # workflow with the tag it just created.
+    if: github.ref_type == 'tag' || github.event_name == 'workflow_call'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -482,15 +573,15 @@ jobs:
       AWS_EC2_METADATA_DISABLED: "true"
 
     steps:
-      # The tag is the release, with its leading `v` stripped: `github.ref_name` is `v17.2.3` and
-      # the CDN path is `postgres/v<version>`, so using it raw publishes to `postgres/vv17.2.3`.
+      # The tag is the release, with its leading `v` stripped: `github.ref_name` is `v20.0.0` and
+      # the CDN path is `postgres/v<version>`, so using it raw publishes to `postgres/vv20.0.0`.
       - name: Resolve the release version
-        run: echo "RELEASE_VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
+        run: echo "RELEASE_VERSION=${RELEASE_TAG#v}" >> "$GITHUB_ENV"
 
       - name: Download all artifacts
         uses: actions/download-artifact@v4
         with:
-          pattern: supatype-pg-17-*
+          pattern: supatype-pg-*
           merge-multiple: true
 
       - name: Download pg_keyspace packages
@@ -504,7 +595,9 @@ jobs:
       # attached to the Release below but kept out of this manifest.
       - name: Generate combined checksums.sha256
         run: |
-          sha256sum supatype-pg-17-*.tar.gz supatype-pg-17-*.zip > checksums.sha256
+          # Includes the compatibility alias: the CLI verifies a download against
+          # this manifest by the name it asked for.
+          sha256sum supatype-pg-*.tar.gz supatype-pg-*.zip > checksums.sha256
           cat checksums.sha256
 
       - name: Install minisign
@@ -519,7 +612,7 @@ jobs:
           echo "$MINISIGN_PASSWORD" | minisign \
             -S -s /tmp/minisign.key \
             -m checksums.sha256 \
-            -t "supatype postgres releases ${{ github.ref_name }}"
+            -t "supatype postgres releases ${RELEASE_TAG}"
           rm -f /tmp/minisign.key
 
       - name: Upload checksums + signature to CDN
@@ -568,6 +661,13 @@ jobs:
           upload_file checksums.sha256 "${BASE}/checksums.sha256"
           upload_file checksums.sha256.minisig "${BASE}/checksums.sha256.minisig"
 
+          # What `pin.sh` reads to spell this release's postgres image tag
+          # (`17-20.0.0`). One release builds every major, and this names the
+          # default one: the leg `latest` and `latest.json` point at.
+          printf '{"version":"%s","pg_major":"%s"}\n' \
+            "${RELEASE_VERSION}" "${DEFAULT_PG_MAJOR}" > release.json
+          upload_file release.json "${BASE}/release.json"
+
       - name: Update postgres/latest.json
         run: |
           set -euo pipefail
@@ -585,8 +685,12 @@ jobs:
 
           # `.com`, not `.io`: the CLI builds its own URL today, so this field is documentation,
           # and documentation pointing at a host we do not serve is worse than none.
-          printf '{"version":"%s","date":"%s","checksums_url":"https://releases.supatype.com/postgres/v%s/checksums.sha256"}\n' \
-            "${RELEASE_VERSION}" "$(date -u +%Y-%m-%d)" "${RELEASE_VERSION}" > latest.json
+          #
+          # `pg_major` is the field a CLI needs to name the right archive: the version no longer
+          # encodes it. A CLI older than that field ignores it, and the compatibility alias is
+          # what keeps those working.
+          printf '{"version":"%s","pg_major":"%s","date":"%s","checksums_url":"https://releases.supatype.com/postgres/v%s/checksums.sha256"}\n' \
+            "${RELEASE_VERSION}" "${DEFAULT_PG_MAJOR}" "$(date -u +%Y-%m-%d)" "${RELEASE_VERSION}" > latest.json
 
           for attempt in 1 2 3 4 5; do
             if aws s3 cp latest.json \
@@ -612,14 +716,15 @@ jobs:
       - name: Attach to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ github.ref_name }}
+          # The tag release-please just created, or the tag a human pushed.
+          tag_name: ${{ inputs.tag || github.ref_name }}
           generate_release_notes: false
           files: |
-            supatype-pg-17-*.tar.gz
-            supatype-pg-17-*.tar.gz.sha256
-            supatype-pg-17-*.zip
-            supatype-pg-17-*.zip.sha256
+            supatype-pg-*.tar.gz
+            supatype-pg-*.tar.gz.sha256
+            supatype-pg-*.zip
+            supatype-pg-*.zip.sha256
             checksums.sha256
             checksums.sha256.minisig
-            pg_keyspace-v*-pg17-*-linux-gnu.deb
-            pg_keyspace-v*-pg17-*-linux-gnu.tar.gz
+            pg_keyspace-v*-pg*-*-linux-gnu.deb
+            pg_keyspace-v*-pg*-*-linux-gnu.tar.gz

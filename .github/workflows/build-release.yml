@@ -8,22 +8,41 @@ on:
       - release/*
     tags:
       - 'v*'
+  # release-please publishes the tag and then calls this workflow in the same
+  # run, so a release needs no PAT and no second trigger to notice it.
+  workflow_call:
+    inputs:
+      tag:
+        description: The release tag to publish, for example v20.0.0
+        required: true
+        type: string
   workflow_dispatch:
 
 permissions:
   contents: read
 
+env:
+  # A tag push names its tag here; a reusable call passes it in. Either way one
+  # value decides whether this is a release and what version it publishes.
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+  # The image the release publishes. A release builds one image per PostgreSQL
+  # major, tagged <major>-<version>, so `17-20.0.0` is the 17 leg of 20.0.0.
+  PG_MAJORS: "17"
+  # The leg `latest` names. It follows the major most users run.
+  DEFAULT_PG_MAJOR: "17"
+
 jobs:
   build:
-    name: Build (${{ matrix.arch }})
+    name: Build (${{ matrix.pg_major }}, ${{ matrix.arch.arch }})
     strategy:
       matrix:
-        include:
+        pg_major: ["17"]
+        arch:
           - arch: amd64
             runner: ubuntu-latest
           - arch: arm64
             runner: ubuntu-24.04-arm
-    runs-on: ${{ matrix.runner }}
+    runs-on: ${{ matrix.arch.runner }}
     timeout-minutes: 30
     steps:
       - name: Checkout
@@ -39,16 +58,18 @@ jobs:
         id: tags
         run: |
           IMAGE="supatype/postgres"
-          if [[ "${{ github.ref_type }}" == "tag" ]]; then
-            VERSION="${{ github.ref_name }}"
-            VERSION="${VERSION#v}"   # strip leading 'v'
-            # A release tag owns the versioned image; the rolling 17-latest/latest
-            # pointers are re-pointed to it in the merge job.
-            echo "tags=${IMAGE}:${VERSION}-${{ matrix.arch }}" >> $GITHUB_OUTPUT
+          PG_MAJOR="${{ matrix.pg_major }}"
+          ARCH="${{ matrix.arch.arch }}"
+          if [[ "${RELEASE_TAG}" == v* ]]; then
+            VERSION="${RELEASE_TAG#v}"   # strip leading 'v'
+            # A release tag owns the versioned image for its major; the rolling
+            # <major>-latest and latest pointers are re-pointed to it in the
+            # merge job.
+            echo "tags=${IMAGE}:${PG_MAJOR}-${VERSION}-${ARCH}" >> $GITHUB_OUTPUT
           else
-            # A branch build (develop) publishes only its own branch tag — never
-            # 17-latest/latest, so those track releases, not the dev branch.
-            echo "tags=${IMAGE}:develop-${{ matrix.arch }}" >> $GITHUB_OUTPUT
+            # A branch build (develop) publishes only its own branch tag for its
+            # major: never <major>-latest or latest, so those track releases.
+            echo "tags=${IMAGE}:develop-${PG_MAJOR}-${ARCH}" >> $GITHUB_OUTPUT
           fi
 
       - name: Set up Docker Buildx
@@ -61,9 +82,11 @@ jobs:
           file: Dockerfile
           push: true
           tags: ${{ steps.tags.outputs.tags }}
-          platforms: linux/${{ matrix.arch }}
-          cache-from: type=gha,scope=${{ github.ref_name }}-${{ matrix.arch }}
-          cache-to: type=gha,mode=max,scope=${{ github.ref_name }}-${{ matrix.arch }}
+          platforms: linux/${{ matrix.arch.arch }}
+          build-args: |
+            PG_MAJOR=${{ matrix.pg_major }}
+          cache-from: type=gha,scope=${{ github.ref_name }}-${{ matrix.pg_major }}-${{ matrix.arch.arch }}
+          cache-to: type=gha,mode=max,scope=${{ github.ref_name }}-${{ matrix.pg_major }}-${{ matrix.arch.arch }}
 
   merge:
     name: Merge multi-arch manifest
@@ -83,27 +106,38 @@ jobs:
         run: |
           IMAGE="supatype/postgres"
 
-          if [[ "${{ github.ref_type }}" == "tag" ]]; then
-            VERSION="${{ github.ref_name }}"
-            VERSION="${VERSION#v}"
+          if [[ "${RELEASE_TAG}" == v* ]]; then
+            VERSION="${RELEASE_TAG#v}"
 
-            # The immutable versioned image.
-            docker buildx imagetools create -t ${IMAGE}:${VERSION} \
-              ${IMAGE}:${VERSION}-amd64 \
-              ${IMAGE}:${VERSION}-arm64
+            for PG_MAJOR in ${PG_MAJORS}; do
+              # The immutable versioned image for this major.
+              docker buildx imagetools create -t ${IMAGE}:${PG_MAJOR}-${VERSION} \
+                ${IMAGE}:${PG_MAJOR}-${VERSION}-amd64 \
+                ${IMAGE}:${PG_MAJOR}-${VERSION}-arm64
 
-            # Rolling PG17 pointer + flat alias, re-pointed to THIS release.
-            # Only tag builds move these, so latest/17-latest always name a
-            # published release rather than the develop head.
-            docker buildx imagetools create -t ${IMAGE}:17-latest \
-              ${IMAGE}:${VERSION}-amd64 \
-              ${IMAGE}:${VERSION}-arm64
+              # This major's rolling pointer, re-pointed to THIS release. Only
+              # tag builds move it, so it always names a published release
+              # rather than the develop head.
+              docker buildx imagetools create -t ${IMAGE}:${PG_MAJOR}-latest \
+                ${IMAGE}:${PG_MAJOR}-${VERSION}-amd64 \
+                ${IMAGE}:${PG_MAJOR}-${VERSION}-arm64
+            done
+
+            # The flat alias names the default major's leg.
             docker buildx imagetools create -t ${IMAGE}:latest \
-              ${IMAGE}:${VERSION}-amd64 \
-              ${IMAGE}:${VERSION}-arm64
+              ${IMAGE}:${DEFAULT_PG_MAJOR}-${VERSION}-amd64 \
+              ${IMAGE}:${DEFAULT_PG_MAJOR}-${VERSION}-arm64
           else
-            # Branch build (develop): stitch only the branch's own multi-arch tag.
+            # Branch build (develop): stitch only the branch's own multi-arch
+            # tag, per major.
+            for PG_MAJOR in ${PG_MAJORS}; do
+              docker buildx imagetools create -t ${IMAGE}:develop-${PG_MAJOR} \
+                ${IMAGE}:develop-${PG_MAJOR}-amd64 \
+                ${IMAGE}:develop-${PG_MAJOR}-arm64
+            done
+
+            # `develop` without a major keeps naming the default major's build.
             docker buildx imagetools create -t ${IMAGE}:develop \
-              ${IMAGE}:develop-amd64 \
-              ${IMAGE}:develop-arm64
+              ${IMAGE}:develop-${DEFAULT_PG_MAJOR}-amd64 \
+              ${IMAGE}:develop-${DEFAULT_PG_MAJOR}-arm64
           fi

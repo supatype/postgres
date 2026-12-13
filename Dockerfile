@@ -1,13 +1,23 @@
 # ---------------------------------------------------------------------------
 # pg_keyspace builder: compiles the pgrx extension + the keys-only decode
 # plugin from in-repo source (extensions/pg_keyspace/) against PGDG
-# PostgreSQL 17. Building here (rather than pulling a pre-published .deb) keeps
-# the final image self-contained: it needs no prior GitHub release, and the
-# same Dockerfile produces a working image on both amd64 and arm64 (the release
-# pipeline builds each arch on a native runner). Only the built artifacts are
-# copied into the runtime image below; the Rust toolchain never lands there.
+# PostgreSQL.
+#
+# Every PostgreSQL version below comes from PG_MAJOR. One release builds one
+# image per major, so `supatype/postgres:17-20.0.0` is the 17 leg of release
+# 20.0.0 and `18-20.0.0` would be its 18 leg. Building here (rather than
+# pulling a pre-published .deb) keeps the final image self-contained: it needs
+# no prior GitHub release, and the same Dockerfile produces a working image on
+# both amd64 and arm64 (the release pipeline builds each arch on a native
+# runner). Only the built artifacts are copied into the runtime image below;
+# the Rust toolchain never lands there.
 # ---------------------------------------------------------------------------
-FROM postgres:17-bookworm AS pgks-builder
+ARG PG_MAJOR=17
+FROM postgres:${PG_MAJOR}-bookworm AS pgks-builder
+
+# Redeclared after FROM: an ARG before the first FROM is only in scope for FROM
+# lines, and every stage that names a PostgreSQL package needs it again.
+ARG PG_MAJOR
 
 ARG PGRX_VERSION=0.12.9
 ENV CARGO_HOME=/usr/local/cargo \
@@ -22,34 +32,39 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
   && echo "deb [signed-by=/usr/share/keyrings/pgdg.gpg] https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" \
      > /etc/apt/sources.list.d/pgdg.list \
   && apt-get update && apt-get install -y --no-install-recommends \
-     postgresql-server-dev-17 \
+     postgresql-server-dev-${PG_MAJOR} \
   && rm -rf /var/lib/apt/lists/*
 
 # Rust toolchain + cargo-pgrx pinned to the extension's pgrx version.
 RUN curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable \
   && cargo install cargo-pgrx --version "${PGRX_VERSION}" --locked
 
-# Point pgrx at the image's already-installed PG17 rather than compiling one.
-RUN cargo pgrx init --pg17 /usr/lib/postgresql/17/bin/pg_config
+# Point pgrx at the image's already-installed PostgreSQL rather than compiling one.
+RUN cargo pgrx init --pg${PG_MAJOR} /usr/lib/postgresql/${PG_MAJOR}/bin/pg_config
 
 COPY extensions/pg_keyspace/ /src/pg_keyspace/
 
 # Extension (.so + .control + .sql): pgrx packages into a usr/ tree rooted at
-# the pg_config prefix (usr/lib/postgresql/17/lib + usr/share/postgresql/17/...).
+# the pg_config prefix (usr/lib/postgresql/<major>/lib + usr/share/postgresql/<major>/...).
+# The pgrx feature is named explicitly: it defaults to pg16, so a leg that did
+# not set it would build against the wrong major while everything else said 17.
 RUN cd /src/pg_keyspace/extension \
-  && cargo pgrx package --pg-config /usr/lib/postgresql/17/bin/pg_config \
+  && cargo pgrx package --pg-config /usr/lib/postgresql/${PG_MAJOR}/bin/pg_config \
+       --no-default-features --features pg${PG_MAJOR} \
   && mkdir -p /out \
-  && cp -a target/release/pg_keyspace-pg17/usr /out/
+  && cp -a target/release/pg_keyspace-pg${PG_MAJOR}/usr /out/
 
 # Keys-only logical-decode plugin (Mode B row cache), beside the extension .so.
 RUN cd /src/pg_keyspace/plugin \
-  && make PG_CONFIG=/usr/lib/postgresql/17/bin/pg_config \
-  && install -Dm755 supacache_keys.so /out/usr/lib/postgresql/17/lib/supacache_keys.so
+  && make PG_CONFIG=/usr/lib/postgresql/${PG_MAJOR}/bin/pg_config \
+  && install -Dm755 supacache_keys.so /out/usr/lib/postgresql/${PG_MAJOR}/lib/supacache_keys.so
 
 # ---------------------------------------------------------------------------
 # Runtime image
 # ---------------------------------------------------------------------------
-FROM postgres:17-bookworm
+FROM postgres:${PG_MAJOR}-bookworm
+
+ARG PG_MAJOR
 
 # The repository's licence, shipped in the image and declared on it (the PostgreSQL License).
 LABEL org.opencontainers.image.licenses="PostgreSQL"
@@ -70,8 +85,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     pkg-config \
     libssl-dev \
     libcurl4-openssl-dev \
-    postgresql-server-dev-17 \
-    postgresql-17-postgis-3 \
+    postgresql-server-dev-${PG_MAJOR} \
+    postgresql-${PG_MAJOR}-postgis-3 \
   && rm -rf /var/lib/apt/lists/*
 
 # pgvector, wal2json, pg_cron, pg_safeupdate, pg_plan_filter, pgjwt and pg_net, built by the script
@@ -81,12 +96,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # were unpinned. PostGIS stays PGDG's package above, which carries raster.
 COPY scripts/build-native-extensions.sh scripts/lib.sh /tmp/native-build/
 RUN BUILD_DIR=/tmp/native-build/work \
-    bash /tmp/native-build/build-native-extensions.sh /usr/lib/postgresql/17/bin/pg_config image \
+    bash /tmp/native-build/build-native-extensions.sh /usr/lib/postgresql/${PG_MAJOR}/bin/pg_config image \
   && rm -rf /tmp/native-build
 
-# pg_graphql: pre-built deb (Rust/pgrx, too slow to compile in CI)
+# pg_graphql: pre-built deb (Rust/pgrx, too slow to compile in CI). Upstream
+# publishes one per major, so each leg takes its own.
 RUN ARCH=$(dpkg --print-architecture) \
-  && curl -fsSL "https://github.com/supabase/pg_graphql/releases/download/v${PG_GRAPHQL_VERSION}/pg_graphql-v${PG_GRAPHQL_VERSION}-pg17-${ARCH}-linux-gnu.deb" \
+  && curl -fsSL "https://github.com/supabase/pg_graphql/releases/download/v${PG_GRAPHQL_VERSION}/pg_graphql-v${PG_GRAPHQL_VERSION}-pg${PG_MAJOR}-${ARCH}-linux-gnu.deb" \
      -o /tmp/pg_graphql.deb \
   && dpkg -i /tmp/pg_graphql.deb && rm /tmp/pg_graphql.deb
 
@@ -107,7 +123,7 @@ COPY extensions/supatype_mask/ /tmp/supatype_mask/
 RUN cd /tmp/supatype_mask && make clean && make && make install && rm -rf /tmp/supatype_mask
 
 # Remove build tools
-RUN apt-get purge -y build-essential git postgresql-server-dev-17 pkg-config libssl-dev libcurl4-openssl-dev \
+RUN apt-get purge -y build-essential git postgresql-server-dev-${PG_MAJOR} pkg-config libssl-dev libcurl4-openssl-dev \
   && apt-get autoremove -y && rm -rf /var/lib/apt/lists/*
 
 # PostgreSQL config

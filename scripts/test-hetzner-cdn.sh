@@ -10,7 +10,6 @@
 #   CDN_ENDPOINT   (default: https://nbg1.your-objectstorage.com)
 #   CDN_BUCKET     (default: supatype-releases)
 #   CDN_AWS_REGION (default: eu-central-1)
-#   PG_VERSION     (default: 17.2)
 #
 #   ./scripts/test-hetzner-cdn.sh --cleanup   # remove the test object after upload
 
@@ -20,7 +19,6 @@ AWS_PROFILE="${AWS_PROFILE:-supatype}"
 CDN_ENDPOINT="${CDN_ENDPOINT:-https://nbg1.your-objectstorage.com}"
 CDN_BUCKET="${CDN_BUCKET:-supatype-releases}"
 CDN_AWS_REGION="${CDN_AWS_REGION:-eu-central-1}"
-PG_VERSION="${PG_VERSION:-17.2}"
 CLEANUP="false"
 
 while [[ $# -gt 0 ]]; do
@@ -67,7 +65,10 @@ aws configure set s3.addressing_style path --profile "${AWS_PROFILE}" >/dev/null
 aws configure set s3.signature_version s3v4 --profile "${AWS_PROFILE}" >/dev/null
 
 TEST_FILE="$(mktemp /tmp/supatype-cdn-test.XXXXXX.txt)"
-TEST_KEY="postgres/v${PG_VERSION}/ci-connectivity-test-$(date -u +%Y%m%dT%H%M%SZ).txt"
+# Beside the release directories, never inside one: `postgres/v<version>/` is a
+# published release whose objects are uploaded immutable, and a connectivity
+# test has no business writing there.
+TEST_KEY="postgres/ci-connectivity/$(date -u +%Y%m%dT%H%M%SZ).txt"
 DEST="s3://${CDN_BUCKET}/${TEST_KEY}"
 
 {

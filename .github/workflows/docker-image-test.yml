@@ -14,9 +14,16 @@ permissions:
 
 jobs:
   test:
-    name: Build and test Docker image
+    name: Build and test Docker image (PG${{ matrix.pg_major }})
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        # One image is published per major, so each leg is tested, not just built.
+        pg_major: ["17"]
+    env:
+      PG_MAJOR: ${{ matrix.pg_major }}
     steps:
       - name: Checkout
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -31,8 +38,10 @@ jobs:
           file: Dockerfile
           load: true
           tags: supatype-postgres:test
-          cache-from: type=gha,scope=test
-          cache-to: type=gha,mode=max,scope=test
+          build-args: |
+            PG_MAJOR=${{ matrix.pg_major }}
+          cache-from: type=gha,scope=test-${{ matrix.pg_major }}
+          cache-to: type=gha,mode=max,scope=test-${{ matrix.pg_major }}
 
       - name: Start container
         run: |
@@ -173,12 +182,12 @@ jobs:
           # `postgres` is oid 10, so run the migration file against one. The
           # stock image also gives `postgres` a password, which the migration
           # must call out.
-          docker run -d --name pg_bootstrap -e POSTGRES_PASSWORD=testpassword postgres:17-bookworm
+          docker run -d --name pg_bootstrap -e POSTGRES_PASSWORD=testpassword postgres:${PG_MAJOR}-bookworm
           # -h 127.0.0.1: the stock entrypoint's init-phase server listens on its
           # socket only, so TCP answering means the real server is up.
           for i in $(seq 1 30); do
             docker exec pg_bootstrap pg_isready -h 127.0.0.1 -U postgres -q 2>/dev/null && break
-            [ "$i" -lt 30 ] || { echo "FAIL: postgres:17-bookworm never came up"; docker logs pg_bootstrap; exit 1; }
+            [ "$i" -lt 30 ] || { echo "FAIL: postgres:${PG_MAJOR}-bookworm never came up"; docker logs pg_bootstrap; exit 1; }
             sleep 2
           done
           docker exec pg_bootstrap psql -U postgres -d postgres -v ON_ERROR_STOP=1 \
