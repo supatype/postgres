@@ -85,7 +85,11 @@ jobs:
           hash=$(sed -n '/^# pins: begin$/,/^# pins: end$/p' scripts/build-native-extensions.sh | shasum -a 256 | cut -c1-16)
           echo "hash=${hash}" >> "$GITHUB_OUTPUT"
 
+      # Not on darwin-amd64: Homebrew no longer has an Intel bottle for ccache, so installing it
+      # compiled Python, z3 and LLVM from source and held the v17.2.22 build for over two hours.
+      # That target builds without a compiler cache instead.
       - name: Restore the compiler cache
+        if: matrix.target != 'darwin-amd64'
         uses: actions/cache@v4
         with:
           path: .ccache
@@ -96,7 +100,7 @@ jobs:
             ccache-${{ matrix.target }}-
 
       - name: Build PostgreSQL ${{ env.PG_VERSION }} and extensions
-        run: bash scripts/build-native.sh --target "${{ matrix.target }}" --ccache --stage-only
+        run: bash scripts/build-native.sh --target "${{ matrix.target }}" ${{ matrix.target != 'darwin-amd64' && '--ccache' || '' }} --stage-only
 
       # ------------------------------------------------------------------ #
       # macOS: Developer ID + notarization (Phase 10.6 B7; same secrets as server-release)
