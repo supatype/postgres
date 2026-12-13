@@ -60,6 +60,15 @@ jobs:
             echo "pgks=false" >> "$GITHUB_OUTPUT"
           fi
 
+      # Runs here, and in the pg_topics workflow, because this job runs on every PR. The cases it
+      # catches are silent ones: a crate version that stopped matching default_version, and a fix to
+      # a published extension reusing the version that is already published, which apt would treat
+      # as the package the user already has.
+      - name: Extension versions
+        env:
+          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+        run: bash scripts/check-extension-versions.sh --base "${BASE}"
+
   # Job 1 (highest priority): fast, self-contained. Rust unit tests need no
   # Postgres; the extension build catches compile breaks in the pgrx crate.
   unit-and-build:

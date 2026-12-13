@@ -55,7 +55,47 @@ Default superuser is `supatype_admin` (set via `POSTGRES_USER`).
 | [pg_guard](extensions/pg_guard/) | Role and extension privilege enforcement (bundled) |
 | [pg_keyspace](extensions/pg_keyspace/) | RESP (Redis/Valkey-compatible) keyspace in shared memory + PostgREST row cache (bundled, opt-in) |
 | [supatype_mask](extensions/supatype_mask/) | Per-column read masking and write rejection, enforced in the planner (bundled) |
-| [pg_topics](extensions/pg_topics/) | A table as a Kafka topic for stock Kafka clients (source only: not built into the image yet) |
+| [pg_topics](extensions/pg_topics/) | A table as a Kafka topic for stock Kafka clients (not in the image: shipped as a standalone package) |
+
+### Installing an extension on your own PostgreSQL
+
+Every release publishes `pg_keyspace` and `pg_topics` as a `.deb` and as a portable tarball, on the [releases page](https://github.com/supatype/postgres/releases), so they can go onto a stock PostgreSQL without the image:
+
+```bash
+curl -LO https://github.com/supatype/postgres/releases/download/v20.0.0/pg_keyspace-0.6.0-pg17-amd64-linux-gnu.deb
+sudo dpkg -i pg_keyspace-0.6.0-pg17-amd64-linux-gnu.deb
+
+# pg_keyspace and pg_topics are background workers: the server has to preload them before they
+# can be created. Append to whatever shared_preload_libraries already holds, then restart.
+psql -d postgres -c "ALTER SYSTEM SET shared_preload_libraries = 'pg_keyspace'"
+sudo systemctl restart postgresql
+
+psql -d postgres -c 'CREATE EXTENSION pg_keyspace'
+```
+
+or, without dpkg, unpack the tarball at `/`:
+
+```bash
+sudo tar xzf pg_keyspace-0.6.0-pg17-amd64-linux-gnu.tar.gz -C /
+```
+
+The file name and the package version carry two different things:
+
+- The **version** is the extension's own (`0.6.0`, from `default_version` in its `.control`). It moves when the extension moves, not when the product does.
+- The **package name** carries the PostgreSQL major (`pg-keyspace-17`), so a machine running 17 and 18 side by side can install both, and `Depends: postgresql-17` makes `apt` refuse it against the wrong server.
+
+A package installed over the old `pg-keyspace` (the name the first releases used) replaces it rather than colliding with it: `dpkg -i` takes over its files and removes it, which is what the `Replaces` and `Conflicts` fields are for.
+
+A local build goes through the same script CI runs, so a package built here is the published package:
+
+```bash
+# in extensions/pg_keyspace/extension
+cargo pgrx package --pg-config /usr/lib/postgresql/17/bin/pg_config --no-default-features --features pg17
+# in extensions/pg_keyspace/plugin, when the extension has one
+make PG_CONFIG=/usr/lib/postgresql/17/bin/pg_config
+# from the repository root
+scripts/package-extension.sh pg_keyspace 17 amd64 dist
+```
 
 ### Auto-loaded libraries
 
@@ -254,6 +294,9 @@ scripts/
   build-native.sh               Linux and macOS archive build, run by CI and locally
   build-native-windows.sh       Windows archive build, run in MSYS2 by CI and by build-native-windows.ps1
   build-native-extensions.sh    The upstream extensions every native archive carries, and their pins
+  package-extension.sh          Standalone .deb and .tar.gz for an extension, run by CI and locally
+  bump-extension-version.sh     Writes default_version and the crate version together
+  check-extension-versions.sh   Fails when the two disagree, or when shipped source did not move it
   lib.sh                        Helpers the native build scripts share
   linux-postgres-wrapper.sh     bin/postgres in the Linux archives: points OpenSSL at the host's CA bundle
 tests/
@@ -270,9 +313,9 @@ tests/
 | `release.yml` | Push to `develop` | Opens the release PR from the conventional commits since the last release, and when it merges creates the tag, the GitHub Release, and runs the two publishing workflows below in the same run |
 | `build-release.yml` | The tag `release.yml` creates, or a tag pushed by hand; push to `main`/`develop`/`release/*` | Builds the multi-arch image per PostgreSQL major and publishes `<major>-<version>`, `<major>-latest` and `latest` |
 | `docker-image-test.yml` | PRs, push to `develop` | Builds every PostgreSQL leg's image, verifies extensions load, that migrations apply on both a fresh volume and an existing one, and that `doctor --fix` repairs a migration that never took effect |
-| `native-archives.yml` | The tag `release.yml` creates, or a tag pushed by hand | Builds native archives for all platforms and majors, uploads them plus `latest.json` to the CDN, and attaches them to the GitHub Release |
+| `native-archives.yml` | The tag `release.yml` creates, or a tag pushed by hand | Builds native archives for all platforms and majors, the standalone extension packages, uploads the archives plus `latest.json` to the CDN, and attaches everything to the GitHub Release |
 | `test-pg-guard.yml` | PRs touching `extensions/pg_guard/**` | Runs pg_guard regression suite |
-| `test-pg-keyspace.yml` | All PRs, push to `main`/`develop` | Unit tests, RESP conformance against a real redis, macOS/kqueue build, and durability + fault injection inside PostgreSQL. No `paths:` filter: two of its checks are required on `develop`, and GitHub never queues a workflow whose path filter misses, so the filtering lives in a `changes` job every other job keys off |
+| `test-pg-keyspace.yml` | All PRs, push to `main`/`develop` | Unit tests, RESP conformance against a real redis, macOS/kqueue build, and durability + fault injection inside PostgreSQL, plus the extension version checks. No `paths:` filter: two of its checks are required on `develop`, and GitHub never queues a workflow whose path filter misses, so the filtering lives in a `changes` job every other job keys off |
 | `test-supatype-mask.yml` | PRs touching `extensions/supatype_mask/**` | Runs the masking regression suite |
 
 ---
