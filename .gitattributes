@@ -23,3 +23,7 @@ Dockerfile text eol=lf
 # output does not contain, so the suite fails on Windows before it tests anything.
 extensions/*/test/sql/*.sql text eol=lf
 extensions/*/test/expected/*.out text eol=lf
+
+# release-please reads this file as a version and writes it back, and a trailing CR is not part of
+# a version. Extensionless, so no rule above reaches it.
+version.txt text eol=lf
