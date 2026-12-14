@@ -2,7 +2,7 @@ use pgrx::datum::Interval;
 use pgrx::prelude::*;
 use pgrx::spi::{self, quote_qualified_identifier};
 
-use crate::{as_owner, queue_owner, read_one, text_arg, topic_worker};
+use crate::{arg, as_owner, queue_owner, read_one, text_arg, topic_worker};
 
 #[pg_extern]
 #[search_path(pg_catalog, pg_temp)]
@@ -17,18 +17,21 @@ fn stamp(schema_name: &str, topic: &str, max_rows: i32, skip_locked: bool) -> sp
             || Spi::get_one_with_args::<bool>(
                 "SELECT EXISTS (SELECT FROM topic.topic_band_position
                                 WHERE schema_name = $1 AND topic = $2 AND band = 0 FOR NO KEY UPDATE SKIP LOCKED)",
-                names(),
+                &names(),
             )? == Some(true))
     };
     let owner = queue_owner("topic.stamp_topic", schema_name, topic)?;
     let queue = quote_qualified_identifier(schema_name, topic);
     let beat = |backlog: Option<Interval>| {
-        let mut args = names();
-        args.push((PgBuiltInOids::INTERVALOID.oid(), backlog.into_datum()));
+        let args = || {
+            let mut args = names();
+            args.push(arg(backlog, PgBuiltInOids::INTERVALOID.oid()));
+            args
+        };
         let stale = read_one::<bool>(
             "SELECT backlog_age IS DISTINCT FROM $3 OR stamped_at < clock_timestamp() - interval '1 second'
              FROM topic.topic_config WHERE schema_name = $1 AND topic = $2",
-            args.clone(),
+            args(),
         )?;
         if stale != Some(true) || !taken()? {
             return Ok(());
@@ -39,7 +42,7 @@ fn stamp(schema_name: &str, topic: &str, max_rows: i32, skip_locked: bool) -> sp
                  stamped_at = CASE WHEN stamped_at < clock_timestamp() - interval '1 second'
                                    THEN clock_timestamp() ELSE stamped_at END
              WHERE schema_name = $1 AND topic = $2",
-            Some(args),
+            &args(),
         )
     };
     let pending = as_owner(owner, || {
@@ -60,14 +63,14 @@ fn stamp(schema_name: &str, topic: &str, max_rows: i32, skip_locked: bool) -> sp
     Spi::run_with_args(
         "SELECT topic.raise_synchronous_commit(min_durability) FROM topic.topic_config
          WHERE schema_name = $1 AND topic = $2",
-        Some(names()),
+        &names(),
     )?;
     let level = plain_plans();
     let (next, stamped_by) = Spi::get_two_with_args::<Vec<i64>, Vec<Option<String>>>(
         "SELECT array_agg(next_offset ORDER BY band), array_agg(stamped_by ORDER BY band)
          FROM (SELECT band, next_offset, stamped_by FROM topic.topic_band_position
                WHERE schema_name = $1 AND topic = $2 FOR NO KEY UPDATE) b",
-        names(),
+        &names(),
     )?;
     let node = Spi::get_one::<String>(
         "SELECT s.system_identifier || '/'
@@ -103,9 +106,9 @@ fn stamp(schema_name: &str, topic: &str, max_rows: i32, skip_locked: bool) -> sp
                               AND count(DISTINCT log_offset) = count(*) AS exact
                        FROM stamped GROUP BY band) c"
             ),
-            vec![
-                (PgBuiltInOids::INT4OID.oid(), max_rows.into_datum()),
-                (PgBuiltInOids::INT8ARRAYOID.oid(), next.into_datum()),
+            &[
+                arg(max_rows, PgBuiltInOids::INT4OID.oid()),
+                arg(next, PgBuiltInOids::INT8ARRAYOID.oid()),
             ],
         )?;
         if exact != Some(true) {
@@ -135,21 +138,21 @@ fn stamp(schema_name: &str, topic: &str, max_rows: i32, skip_locked: bool) -> sp
     let total: i64 = counts.iter().sum();
     let mut args = names();
     args.push(text_arg(&node));
-    args.push((PgBuiltInOids::INT2ARRAYOID.oid(), bands.into_datum()));
-    args.push((PgBuiltInOids::INT8ARRAYOID.oid(), counts.into_datum()));
+    args.push(arg(bands, PgBuiltInOids::INT2ARRAYOID.oid()));
+    args.push(arg(counts, PgBuiltInOids::INT8ARRAYOID.oid()));
     Spi::run_with_args(
         "UPDATE topic.topic_band_position p
          SET next_offset = p.next_offset + u.k, stamped_by = $3
          FROM unnest($4::smallint[], $5::bigint[]) u(band, k)
          WHERE p.schema_name = $1 AND p.topic = $2 AND p.band = u.band",
-        Some(args),
+        &args,
     )?;
     beat(backlog)?;
 
     if total > 0 && !skip_locked {
         Spi::run_with_args(
             "SELECT pg_catalog.pg_notify('pg_topics_stamped', $1 || '.' || $2)",
-            Some(names()),
+            &names(),
         )?;
     }
     unsafe { pg_sys::AtEOXact_GUC(true, level) };
@@ -174,7 +177,7 @@ fn plain_plans() -> i32 {
                 pg_sys::GucSource::PGC_S_SESSION,
                 pg_sys::GucAction::GUC_ACTION_SAVE,
                 true,
-                pg_sys::ERROR as i32,
+                pg_sys::ERROR,
                 false,
             )
         };
@@ -188,7 +191,7 @@ fn stamp_locked(schema_name: &str, topic: &str) -> spi::Result<i32> {
 
 #[no_mangle]
 #[pg_guard]
-pub extern "C" fn pg_topics_stamper_main(_arg: pg_sys::Datum) {
+pub extern "C-unwind" fn pg_topics_stamper_main(_arg: pg_sys::Datum) {
     topic_worker(
         "stamper",
         "min_durability <> 'replicated'",
@@ -199,7 +202,7 @@ pub extern "C" fn pg_topics_stamper_main(_arg: pg_sys::Datum) {
 
 #[no_mangle]
 #[pg_guard]
-pub extern "C" fn pg_topics_replicated_stamper_main(_arg: pg_sys::Datum) {
+pub extern "C-unwind" fn pg_topics_replicated_stamper_main(_arg: pg_sys::Datum) {
     topic_worker(
         "replicated stamper",
         "min_durability = 'replicated'",

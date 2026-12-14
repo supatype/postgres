@@ -19,7 +19,7 @@ FROM postgres:${PG_MAJOR}-bookworm AS pgks-builder
 # lines, and every stage that names a PostgreSQL package needs it again.
 ARG PG_MAJOR
 
-ARG PGRX_VERSION=0.12.9
+ARG PGRX_VERSION=0.20.1
 ENV CARGO_HOME=/usr/local/cargo \
     RUSTUP_HOME=/usr/local/rustup \
     PATH=/usr/local/cargo/bin:$PATH

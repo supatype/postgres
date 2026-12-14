@@ -15,10 +15,11 @@
 
 use core::ffi::c_void;
 use pgrx::bgworkers::{BackgroundWorker, BackgroundWorkerBuilder, SignalWakeFlags};
+use pgrx::datum::DatumWithOid;
 use pgrx::guc::{GucContext, GucFlags, GucRegistry, GucSetting};
 use pgrx::prelude::*;
 use pgrx::{AnyElement, FromDatum, IntoDatum, PgBuiltInOids, PgOid};
-use std::ffi::CStr;
+use std::ffi::{CStr, CString};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicPtr, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::sync::OnceLock;
@@ -27,24 +28,20 @@ use std::time::Duration;
 pgrx::pg_module_magic!();
 
 // ---- shared core (identical to the standalone core crate) ----------------
-#[path = "../../core/src/crc16.rs"]
-mod crc16;
-#[path = "../../core/src/shmem.rs"]
-mod shmem;
-#[path = "../../core/src/store.rs"]
-mod store;
-#[path = "../../core/src/resp.rs"]
-mod resp;
+#[path = "../../core/src/aggr.rs"]
+mod aggr;
+#[path = "../../core/src/arity.rs"]
+mod arity;
 #[path = "../../core/src/batcher.rs"]
 mod batcher;
+#[path = "../../core/src/bitmap.rs"]
+mod bitmap;
+#[path = "../../core/src/crc16.rs"]
+mod crc16;
 #[path = "../../core/src/durability.rs"]
 mod durability;
 #[path = "../../core/src/expiry.rs"]
 mod expiry;
-#[path = "../../core/src/ring.rs"]
-mod ring;
-#[path = "../../core/src/rowcache_key.rs"]
-mod rowcache_key;
 #[path = "../../core/src/prob.rs"]
 mod prob;
 #[path = "../../core/src/pubsub.rs"]
@@ -53,16 +50,20 @@ mod pubsub;
 mod pubsub_shm;
 #[path = "../../core/src/repl.rs"]
 mod repl;
-#[path = "../../core/src/aggr.rs"]
-mod aggr;
-#[path = "../../core/src/arity.rs"]
-mod arity;
-#[path = "../../core/src/bitmap.rs"]
-mod bitmap;
-#[path = "../../core/src/share.rs"]
-mod share;
+#[path = "../../core/src/resp.rs"]
+mod resp;
+#[path = "../../core/src/ring.rs"]
+mod ring;
+#[path = "../../core/src/rowcache_key.rs"]
+mod rowcache_key;
 #[path = "../../core/src/server.rs"]
 mod server;
+#[path = "../../core/src/share.rs"]
+mod share;
+#[path = "../../core/src/shmem.rs"]
+mod shmem;
+#[path = "../../core/src/store.rs"]
+mod store;
 
 use batcher::Tier;
 use durability::Policy;
@@ -131,18 +132,18 @@ static GUC_VAL_BYTES: GucSetting<i32> = GucSetting::<i32>::new(512);
 // the server will buffer for a value that may be refused anyway.
 static GUC_MAX_VALUE_BYTES: GucSetting<i32> =
     GucSetting::<i32>::new(server::DEFAULT_MAX_VALUE_BYTES);
-static GUC_DURABILITY: GucSetting<Option<&'static CStr>> =
-    GucSetting::<Option<&'static CStr>>::new(Some(c"ephemeral"));
+static GUC_DURABILITY: GucSetting<Option<CString>> =
+    GucSetting::<Option<CString>>::new(Some(c"ephemeral"));
 // Per-key durability (#164): `prefix=tier` pairs overriding GUC_DURABILITY for
 // the keys under each prefix. Empty means one tier for the whole keyspace,
 // which is every cluster that existed before this setting did.
-static GUC_DURABILITY_OVERRIDES: GucSetting<Option<&'static CStr>> =
-    GucSetting::<Option<&'static CStr>>::new(None);
+static GUC_DURABILITY_OVERRIDES: GucSetting<Option<CString>> =
+    GucSetting::<Option<CString>>::new(None);
 // How a persisted key finds its way back into a segment at startup. See
 // `Addressing` and `pg_recover`. Defaults to `slot`, which is the behaviour
 // every existing cluster has, so this changes nothing until it is set.
-static GUC_RECOVERY_ADDRESSING: GucSetting<Option<&'static CStr>> =
-    GucSetting::<Option<&'static CStr>>::new(Some(c"slot"));
+static GUC_RECOVERY_ADDRESSING: GucSetting<Option<CString>> =
+    GucSetting::<Option<CString>>::new(Some(c"slot"));
 // Owner addressing places a recovered key at `owner % workers`, which only
 // agrees with what a client sharding `hash(key) % workers` looks for when the
 // new worker count divides the old one. Anything else is refused at startup
@@ -151,8 +152,8 @@ static GUC_ALLOW_OWNER_RESIZE: GucSetting<bool> = GucSetting::<bool>::new(false)
 static GUC_COMMIT_WINDOW_US: GucSetting<i32> = GucSetting::<i32>::new(500);
 // persistence: which database holds supacache.kv, and how often the worker
 // flushes staged writes to it in one batched transaction.
-static GUC_DATABASE: GucSetting<Option<&'static CStr>> =
-    GucSetting::<Option<&'static CStr>>::new(Some(c"postgres"));
+static GUC_DATABASE: GucSetting<Option<CString>> =
+    GucSetting::<Option<CString>>::new(Some(c"postgres"));
 static GUC_PERSIST_WINDOW_MS: GucSetting<i32> = GucSetting::<i32>::new(10);
 static GUC_RING_MB: GucSetting<i32> = GucSetting::<i32>::new(64);
 static GUC_PUBSUB_ROUTES: GucSetting<i32> = GucSetting::<i32>::new(4096);
@@ -196,10 +197,8 @@ static GUC_AUTO_UPGRADE: GucSetting<bool> = GucSetting::<bool>::new(true);
 /// RESP connection is wrapped in TLS, so the AUTH password and values are
 /// encrypted in transit. Empty (default) = plaintext (put TLS termination in
 /// front, or set these).
-static GUC_TLS_CERT: GucSetting<Option<&'static CStr>> =
-    GucSetting::<Option<&'static CStr>>::new(None);
-static GUC_TLS_KEY: GucSetting<Option<&'static CStr>> =
-    GucSetting::<Option<&'static CStr>>::new(None);
+static GUC_TLS_CERT: GucSetting<Option<CString>> = GucSetting::<Option<CString>>::new(None);
+static GUC_TLS_KEY: GucSetting<Option<CString>> = GucSetting::<Option<CString>>::new(None);
 
 /// Reuse the cluster's own TLS material for the RESP port instead of a
 /// second, separately-managed cert. Off by default, and deliberately so:
@@ -219,13 +218,12 @@ static GUC_TLS_USE_PG_CERT: GucSetting<bool> = GucSetting::<bool>::new(false);
 /// Deliberately unset by default: a persisted multi-worker cluster refuses to
 /// start without it rather than publishing an address that may only resolve on
 /// the server host.
-static GUC_ANNOUNCE_HOST: GucSetting<Option<&'static CStr>> =
-    GucSetting::<Option<&'static CStr>>::new(None);
+static GUC_ANNOUNCE_HOST: GucSetting<Option<CString>> = GucSetting::<Option<CString>>::new(None);
 /// The IPv4 address every RESP slot worker binds. It was hard-coded to 0.0.0.0,
 /// so the keyspace answered on every interface the host has, whatever
 /// `listen_addresses` said about Postgres itself (0.9.2 release test).
-static GUC_LISTEN_ADDRESS: GucSetting<Option<&'static CStr>> =
-    GucSetting::<Option<&'static CStr>>::new(Some(c"0.0.0.0"));
+static GUC_LISTEN_ADDRESS: GucSetting<Option<CString>> =
+    GucSetting::<Option<CString>>::new(Some(c"0.0.0.0"));
 /// Require RESP AUTH even when `supacache.resp_credential` is empty. Without
 /// it a fresh start serves every client until a credential is loaded; with it
 /// that window refuses everything instead (fail closed).
@@ -233,11 +231,10 @@ static GUC_REQUIRE_AUTH: GucSetting<bool> = GucSetting::<bool>::new(false);
 /// A file holding the password of the RESP user `supatype` (role
 /// `service_role`). The extension reads it itself, so whatever starts Postgres
 /// (the image, the native CLI) passes a path and never the password.
-static GUC_PASSWORD_FILE: GucSetting<Option<&'static CStr>> =
-    GucSetting::<Option<&'static CStr>>::new(None);
+static GUC_PASSWORD_FILE: GucSetting<Option<CString>> = GucSetting::<Option<CString>>::new(None);
 static GUC_ROWCACHE_DECODE: GucSetting<bool> = GucSetting::<bool>::new(false);
-static GUC_ROWCACHE_SLOT: GucSetting<Option<&'static CStr>> =
-    GucSetting::<Option<&'static CStr>>::new(Some(c"supacache_rowcache"));
+static GUC_ROWCACHE_SLOT: GucSetting<Option<CString>> =
+    GucSetting::<Option<CString>>::new(Some(c"supacache_rowcache"));
 static GUC_ROWCACHE_DECODE_MS: GucSetting<i32> = GucSetting::<i32>::new(200);
 /// When on, the invalidation worker REFILLS a changed hot key with the current
 /// row (re-read via SPI, raw bytes) instead of only dropping it, so a hot key
@@ -278,8 +275,7 @@ static GUC_TENANT_OPS_PER_SEC: GucSetting<i32> = GucSetting::<i32>::new(0);
 /// `Suset` alone is not quite the whole boundary -- `GRANT SET ON PARAMETER`
 /// (PG15+) can hand the right to `SET` it to any role -- so `publish()` also
 /// checks where the value came from. See `tenant_scope()`.
-static GUC_TENANT: GucSetting<Option<&'static CStr>> =
-    GucSetting::<Option<&'static CStr>>::new(None);
+static GUC_TENANT: GucSetting<Option<CString>> = GucSetting::<Option<CString>>::new(None);
 
 /// Channels whose messages are relayed to the peers in `supacache.peer`, as a
 /// comma-separated glob list. Empty (the default) relays nothing.
@@ -292,15 +288,12 @@ static GUC_TENANT: GucSetting<Option<&'static CStr>> =
 /// need to cross an instance boundary -- cache invalidation, session
 /// revocation -- are few and low-rate, and naming them keeps the fan-out bill
 /// proportional to the value.
-static GUC_RELAY_CHANNELS: GucSetting<Option<&'static CStr>> =
-    GucSetting::<Option<&'static CStr>>::new(None);
+static GUC_RELAY_CHANNELS: GucSetting<Option<CString>> = GucSetting::<Option<CString>>::new(None);
 /// RESP credential the relay subscribes with, when the cluster requires AUTH.
 /// What it may relay is bounded by this credential's scope, which is the point:
 /// a tenant-scoped role relays only that tenant's channels.
-static GUC_RELAY_USER: GucSetting<Option<&'static CStr>> =
-    GucSetting::<Option<&'static CStr>>::new(None);
-static GUC_RELAY_SECRET: GucSetting<Option<&'static CStr>> =
-    GucSetting::<Option<&'static CStr>>::new(None);
+static GUC_RELAY_USER: GucSetting<Option<CString>> = GucSetting::<Option<CString>>::new(None);
+static GUC_RELAY_SECRET: GucSetting<Option<CString>> = GucSetting::<Option<CString>>::new(None);
 
 /// KV store config for the Mode B row cache: keys are (relid,pk) 12-byte tuples,
 /// values are raw heap-tuple bytes.
@@ -489,7 +482,7 @@ use rowcache_key::{
 /// one database's rows to another (#117).
 #[inline]
 fn rc_db() -> u32 {
-    unsafe { pg_sys::MyDatabaseId.as_u32() }
+    unsafe { pg_sys::MyDatabaseId.to_u32() }
 }
 
 fn rc_key(relid: u32, pk: &[u8]) -> Vec<u8> {
@@ -666,7 +659,8 @@ fn health_stale_us() -> i64 {
 
 fn health_beat(i: usize) {
     if let Some(sl) = health_slot(i) {
-        sl.last_seen_us.store(store::now_micros(), Ordering::Release);
+        sl.last_seen_us
+            .store(store::now_micros(), Ordering::Release);
     }
 }
 
@@ -1057,12 +1051,24 @@ fn health_watchdog() {
 
 fn health_relaunch(i: usize, nworkers: usize) {
     let (name, func, arg) = if i < nworkers {
-        (format!("pg_keyspace: RESP slot worker {i}"), "pg_keyspace_worker_main", i as i32)
+        (
+            format!("pg_keyspace: RESP slot worker {i}"),
+            "pg_keyspace_worker_main",
+            i as i32,
+        )
     } else if i < health_expiry_slot() {
         let sh = i - nworkers;
-        (format!("pg_keyspace: persistence worker {sh}"), "pg_keyspace_persist_main", sh as i32)
+        (
+            format!("pg_keyspace: persistence worker {sh}"),
+            "pg_keyspace_persist_main",
+            sh as i32,
+        )
     } else if i == health_expiry_slot() {
-        ("pg_keyspace: expiry worker".to_string(), "pg_keyspace_expiry_main", 0)
+        (
+            "pg_keyspace: expiry worker".to_string(),
+            "pg_keyspace_expiry_main",
+            0,
+        )
     } else {
         // A pool member (#120). The argument is the POOL INDEX, never a
         // database: a background worker has to choose its database before it
@@ -1077,7 +1083,10 @@ fn health_relaunch(i: usize, nworkers: usize) {
             k as i32,
         )
     };
-    log!("pg_keyspace watchdog: '{name}' has not beaten in {}s; relaunching it", GUC_WATCHDOG_SECS.get());
+    log!(
+        "pg_keyspace watchdog: '{name}' has not beaten in {}s; relaunching it",
+        GUC_WATCHDOG_SECS.get()
+    );
     let built = BackgroundWorkerBuilder::new(&name)
         .set_library("pg_keyspace")
         .set_function(func)
@@ -1106,8 +1115,8 @@ fn ring_total_bytes() -> usize {
     ring_count() * ring_stride()
 }
 
-static mut PREV_SHMEM_REQUEST_HOOK: Option<unsafe extern "C" fn()> = None;
-static mut PREV_SHMEM_STARTUP_HOOK: Option<unsafe extern "C" fn()> = None;
+static mut PREV_SHMEM_REQUEST_HOOK: Option<unsafe extern "C-unwind" fn()> = None;
+static mut PREV_SHMEM_STARTUP_HOOK: Option<unsafe extern "C-unwind" fn()> = None;
 
 fn ks_config() -> Config {
     let keys = GUC_KEYS.get().max(1024) as u32;
@@ -1177,7 +1186,11 @@ fn ks_effective_tier() -> Tier {
 /// in practice. Bounded, because the grouping is for a human to read and an
 /// unbounded key would make one row per key.
 fn group_prefix(key: &[u8]) -> String {
-    let end = key.iter().position(|&b| b == b':').map(|i| i + 1).unwrap_or(key.len());
+    let end = key
+        .iter()
+        .position(|&b| b == b':')
+        .map(|i| i + 1)
+        .unwrap_or(key.len());
     let end = end.min(64);
     if end == 0 {
         return "(no prefix)".to_string();
@@ -1212,7 +1225,10 @@ fn owners_for(w: usize, nworkers: usize) -> Vec<i32> {
     if nworkers == 0 {
         return vec![w as i32];
     }
-    (0..MAX_WORKERS).filter(|o| o % nworkers == w).map(|o| o as i32).collect()
+    (0..MAX_WORKERS)
+        .filter(|o| o % nworkers == w)
+        .map(|o| o as i32)
+        .collect()
 }
 
 /// Whether moving from `was` workers to `now` keeps every key where a client
@@ -1421,10 +1437,9 @@ enum TlsChoice {
 
 /// A string setting's value, trimmed, or None when it is unset or blank: the
 /// reading every path-, host- and name-valued setting here wants.
-fn guc_str(g: &GucSetting<Option<&'static CStr>>) -> Option<String> {
+fn guc_str(g: &GucSetting<Option<CString>>) -> Option<String> {
     g.get()
-        .and_then(|c| c.to_str().ok())
-        .map(|s| s.trim().to_string())
+        .and_then(|c| c.to_str().ok().map(|s| s.trim().to_string()))
         .filter(|s| !s.is_empty())
 }
 
@@ -1479,10 +1494,7 @@ fn tls_choice() -> TlsChoice {
                 .to_string(),
         );
     }
-    match (
-        pg_setting(c"ssl_cert_file"),
-        pg_setting(c"ssl_key_file"),
-    ) {
+    match (pg_setting(c"ssl_cert_file"), pg_setting(c"ssl_key_file")) {
         (Some(cert), Some(key)) => TlsChoice::Serve {
             cert: resolve_in_datadir(&cert),
             key: resolve_in_datadir(&key),
@@ -1567,15 +1579,15 @@ fn store_view_for_key(key: &[u8]) -> Option<Store> {
 // ---- extension init ------------------------------------------------------
 
 #[pg_guard]
-pub extern "C" fn _PG_init() {
+pub extern "C-unwind" fn _PG_init() {
     if unsafe { !pg_sys::process_shared_preload_libraries_in_progress } {
         error!("pg_keyspace must be loaded via shared_preload_libraries");
     }
 
     GucRegistry::define_int_guc(
-        "pg_keyspace.port",
-        "TCP port the RESP slot worker listens on",
-        "Cluster clients connect here; stock RESP2.",
+        c"pg_keyspace.port",
+        c"TCP port the RESP slot worker listens on",
+        c"Cluster clients connect here; stock RESP2.",
         &GUC_PORT,
         1,
         65535,
@@ -1583,9 +1595,9 @@ pub extern "C" fn _PG_init() {
         GucFlags::empty(),
     );
     GucRegistry::define_int_guc(
-        "pg_keyspace.keys",
-        "Keyspace capacity (entries) for the shared-memory segment",
-        "Sizes the hash table, entry arena and slab arena at startup.",
+        c"pg_keyspace.keys",
+        c"Keyspace capacity (entries) for the shared-memory segment",
+        c"Sizes the hash table, entry arena and slab arena at startup.",
         &GUC_KEYS,
         1024,
         1_000_000_000,
@@ -1593,9 +1605,9 @@ pub extern "C" fn _PG_init() {
         GucFlags::empty(),
     );
     GucRegistry::define_int_guc(
-        "pg_keyspace.workers",
-        "Number of shared-nothing RESP slot workers",
-        "Each worker owns its own shared-memory segment and listens on \
+        c"pg_keyspace.workers",
+        c"Number of shared-nothing RESP slot workers",
+        c"Each worker owns its own shared-memory segment and listens on \
          pg_keyspace.port + its index; clients shard keys across the ports \
          (Redis-Cluster style). Aggregate throughput scales ~linearly. Scale-out \
          composes with every durability tier: a persisted tier with >1 worker \
@@ -1610,9 +1622,9 @@ pub extern "C" fn _PG_init() {
         GucFlags::empty(),
     );
     GucRegistry::define_int_guc(
-        "pg_keyspace.val_bytes",
-        "Average value size used to size the slab arena",
-        "",
+        c"pg_keyspace.val_bytes",
+        c"Average value size used to size the slab arena",
+        c"",
         &GUC_VAL_BYTES,
         1,
         1_000_000,
@@ -1620,9 +1632,9 @@ pub extern "C" fn _PG_init() {
         GucFlags::empty(),
     );
     GucRegistry::define_int_guc(
-        "pg_keyspace.max_value_bytes",
-        "Largest value (bulk string) accepted from a RESP client",
-        "Equivalent to Valkey/Redis proto-max-bulk-len. A value still has to fit          the keyspace arena to be stored; one that does not is refused with the          standard OOM error rather than acknowledged.",
+        c"pg_keyspace.max_value_bytes",
+        c"Largest value (bulk string) accepted from a RESP client",
+        c"Equivalent to Valkey/Redis proto-max-bulk-len. A value still has to fit          the keyspace arena to be stored; one that does not is refused with the          standard OOM error rather than acknowledged.",
         &GUC_MAX_VALUE_BYTES,
         1024,
         i32::MAX,
@@ -1630,9 +1642,9 @@ pub extern "C" fn _PG_init() {
         GucFlags::empty(),
     );
     GucRegistry::define_int_guc(
-        "pg_keyspace.commit_window_us",
-        "Commit-batching window in microseconds for logged durability tiers",
-        "One fsync is amortised across all writes staged within a window.",
+        c"pg_keyspace.commit_window_us",
+        c"Commit-batching window in microseconds for logged durability tiers",
+        c"One fsync is amortised across all writes staged within a window.",
         &GUC_COMMIT_WINDOW_US,
         0,
         1_000_000,
@@ -1640,17 +1652,17 @@ pub extern "C" fn _PG_init() {
         GucFlags::empty(),
     );
     GucRegistry::define_string_guc(
-        "pg_keyspace.durability",
-        "Durability tier for RESP writes: ephemeral|relaxed|durable|replicated",
-        "ephemeral keeps writes shmem-only; non-ephemeral persists to supacache.kv.",
+        c"pg_keyspace.durability",
+        c"Durability tier for RESP writes: ephemeral|relaxed|durable|replicated",
+        c"ephemeral keeps writes shmem-only; non-ephemeral persists to supacache.kv.",
         &GUC_DURABILITY,
         GucContext::Postmaster,
         GucFlags::empty(),
     );
     GucRegistry::define_string_guc(
-        "pg_keyspace.durability_overrides",
-        "Per-key durability: comma-separated prefix=tier overriding pg_keyspace.durability",
-        "Each entry is 'prefix=tier', e.g. 'acme:=durable, metrics:=relaxed'. A key is \
+        c"pg_keyspace.durability_overrides",
+        c"Per-key durability: comma-separated prefix=tier overriding pg_keyspace.durability",
+        c"Each entry is 'prefix=tier', e.g. 'acme:=durable, metrics:=relaxed'. A key is \
          written at the tier of the longest prefix that matches it, and at \
          pg_keyspace.durability if none does, so one instance can hold a durable prefix \
          beside an ephemeral cache instead of putting every cache write through the WAL \
@@ -1665,9 +1677,9 @@ pub extern "C" fn _PG_init() {
         GucFlags::empty(),
     );
     GucRegistry::define_string_guc(
-        "pg_keyspace.recovery_addressing",
-        "How persisted keys return to a segment at startup: slot|owner",
-        "slot (default) recovers each worker's CRC16 slot range, which is why a \
+        c"pg_keyspace.recovery_addressing",
+        c"How persisted keys return to a segment at startup: slot|owner",
+        c"slot (default) recovers each worker's CRC16 slot range, which is why a \
          persisted tier with workers > 1 enforces slot routing and needs a \
          cluster-aware client. owner recovers what this worker itself wrote \
          (owner % workers), so no redirect is issued and a standalone client \
@@ -1678,9 +1690,9 @@ pub extern "C" fn _PG_init() {
         GucFlags::empty(),
     );
     GucRegistry::define_bool_guc(
-        "pg_keyspace.allow_owner_resize",
-        "Permit a worker-count change that moves keys away from where a client will look",
-        "Only meaningful with pg_keyspace.recovery_addressing = 'owner'. Recovery places a key \
+        c"pg_keyspace.allow_owner_resize",
+        c"Permit a worker-count change that moves keys away from where a client will look",
+        c"Only meaningful with pg_keyspace.recovery_addressing = 'owner'. Recovery places a key \
          at owner % workers, and a client that shards hash(key) % workers finds it there only \
          when the new count divides the old one -- so 4 -> 2 is safe and 2 -> 4, 4 -> 3 and \
          every other change is not: the key is still there, on a worker the client will not \
@@ -1693,17 +1705,17 @@ pub extern "C" fn _PG_init() {
         GucFlags::empty(),
     );
     GucRegistry::define_string_guc(
-        "pg_keyspace.database",
-        "Database that holds the supacache.kv backing tables",
-        "",
+        c"pg_keyspace.database",
+        c"Database that holds the supacache.kv backing tables",
+        c"",
         &GUC_DATABASE,
         GucContext::Postmaster,
         GucFlags::empty(),
     );
     GucRegistry::define_int_guc(
-        "pg_keyspace.persist_window_ms",
-        "How often the persistence worker drains the ring when idle, in ms",
-        "Under load it drains continuously; this only bounds idle latency.",
+        c"pg_keyspace.persist_window_ms",
+        c"How often the persistence worker drains the ring when idle, in ms",
+        c"Under load it drains continuously; this only bounds idle latency.",
         &GUC_PERSIST_WINDOW_MS,
         1,
         60_000,
@@ -1711,9 +1723,9 @@ pub extern "C" fn _PG_init() {
         GucFlags::empty(),
     );
     GucRegistry::define_int_guc(
-        "pg_keyspace.watchdog_secs",
-        "Relaunch a pg_keyspace worker whose heartbeat is this old, 0 to disable",
-        "pg_terminate_backend deregisters a background worker permanently rather          than restarting it, so without this persistence stops until the cluster does.",
+        c"pg_keyspace.watchdog_secs",
+        c"Relaunch a pg_keyspace worker whose heartbeat is this old, 0 to disable",
+        c"pg_terminate_backend deregisters a background worker permanently rather          than restarting it, so without this persistence stops until the cluster does.",
         &GUC_WATCHDOG_SECS,
         0,
         3600,
@@ -1721,9 +1733,9 @@ pub extern "C" fn _PG_init() {
         GucFlags::empty(),
     );
     GucRegistry::define_int_guc(
-        "pg_keyspace.pubsub_routes",
-        "Distinct pub/sub channels and patterns the shared routing table holds",
-        "Subscriptions beyond this are refused and counted in pubsub_stats().",
+        c"pg_keyspace.pubsub_routes",
+        c"Distinct pub/sub channels and patterns the shared routing table holds",
+        c"Subscriptions beyond this are refused and counted in pubsub_stats().",
         &GUC_PUBSUB_ROUTES,
         16,
         1_048_576,
@@ -1731,9 +1743,9 @@ pub extern "C" fn _PG_init() {
         GucFlags::empty(),
     );
     GucRegistry::define_int_guc(
-        "pg_keyspace.pubsub_buffer_mb",
-        "Undelivered pub/sub one subscriber may hold before it is disconnected (0 = no limit)",
-        "A subscriber that stops reading has its messages buffered by the worker, \
+        c"pg_keyspace.pubsub_buffer_mb",
+        c"Undelivered pub/sub one subscriber may hold before it is disconnected (0 = no limit)",
+        c"A subscriber that stops reading has its messages buffered by the worker, \
          and nothing else bounds that: pg_keyspace.max_held_reply_bytes applies on \
          the dispatch path, so it only ever fires for a connection that is SENDING \
          commands, and a pure subscriber sends none. Measured before this limit \
@@ -1752,9 +1764,9 @@ pub extern "C" fn _PG_init() {
         GucFlags::empty(),
     );
     GucRegistry::define_int_guc(
-        "pg_keyspace.pubsub_ring_kb",
-        "Queue per ordered worker pair for cross-worker pub/sub, in KB",
-        "A publish to a worker whose queue is full is dropped and counted.",
+        c"pg_keyspace.pubsub_ring_kb",
+        c"Queue per ordered worker pair for cross-worker pub/sub, in KB",
+        c"A publish to a worker whose queue is full is dropped and counted.",
         &GUC_PUBSUB_RING_KB,
         4,
         65_536,
@@ -1762,9 +1774,9 @@ pub extern "C" fn _PG_init() {
         GucFlags::empty(),
     );
     GucRegistry::define_int_guc(
-        "pg_keyspace.ring_mb",
-        "Size of each RESP->persistence ring buffer, in MB",
-        "Absorbs write bursts so the RESP path never blocks on persistence.",
+        c"pg_keyspace.ring_mb",
+        c"Size of each RESP->persistence ring buffer, in MB",
+        c"Absorbs write bursts so the RESP path never blocks on persistence.",
         &GUC_RING_MB,
         1,
         4096,
@@ -1772,9 +1784,9 @@ pub extern "C" fn _PG_init() {
         GucFlags::empty(),
     );
     GucRegistry::define_int_guc(
-        "pg_keyspace.persist_workers",
-        "Number of persistence workers (and rings) draining writes in parallel",
-        "Writes are sharded by key slot; more workers scale durable throughput.",
+        c"pg_keyspace.persist_workers",
+        c"Number of persistence workers (and rings) draining writes in parallel",
+        c"Writes are sharded by key slot; more workers scale durable throughput.",
         &GUC_PERSIST_WORKERS,
         1,
         16,
@@ -1782,9 +1794,9 @@ pub extern "C" fn _PG_init() {
         GucFlags::empty(),
     );
     GucRegistry::define_int_guc(
-        "pg_keyspace.ttl_bucket_secs",
-        "Width of a TTL time-bucket partition, in seconds",
-        "Keys with a TTL persist into supacache.kv_ttl, range-partitioned by expiry bucket.",
+        c"pg_keyspace.ttl_bucket_secs",
+        c"Width of a TTL time-bucket partition, in seconds",
+        c"Keys with a TTL persist into supacache.kv_ttl, range-partitioned by expiry bucket.",
         &GUC_TTL_BUCKET_SECS,
         1,
         86_400,
@@ -1792,9 +1804,9 @@ pub extern "C" fn _PG_init() {
         GucFlags::empty(),
     );
     GucRegistry::define_int_guc(
-        "pg_keyspace.ttl_sweep_secs",
-        "How often the expiry worker drops fully-past TTL partitions, in seconds",
-        "",
+        c"pg_keyspace.ttl_sweep_secs",
+        c"How often the expiry worker drops fully-past TTL partitions, in seconds",
+        c"",
         &GUC_TTL_SWEEP_SECS,
         1,
         3_600,
@@ -1802,9 +1814,9 @@ pub extern "C" fn _PG_init() {
         GucFlags::empty(),
     );
     GucRegistry::define_string_guc(
-        "pg_keyspace.cluster_announce_host",
-        "Host advertised in MOVED redirects and CLUSTER topology replies",
-        "Slot workers bind pg_keyspace.listen_address (0.0.0.0 by default), so a \
+        c"pg_keyspace.cluster_announce_host",
+        c"Host advertised in MOVED redirects and CLUSTER topology replies",
+        c"Slot workers bind pg_keyspace.listen_address (0.0.0.0 by default), so a \
          redirect or slot map must name an address the client can reach. Required \
          when a persisted tier runs with workers > 1; set it to the hostname or IP \
          your clients connect to (e.g. 127.0.0.1 for a purely local deployment).",
@@ -1813,9 +1825,9 @@ pub extern "C" fn _PG_init() {
         GucFlags::empty(),
     );
     GucRegistry::define_string_guc(
-        "pg_keyspace.listen_address",
-        "IPv4 address the RESP slot workers listen on",
-        "Every slot worker binds this address, on pg_keyspace.port + its index. \
+        c"pg_keyspace.listen_address",
+        c"IPv4 address the RESP slot workers listen on",
+        c"Every slot worker binds this address, on pg_keyspace.port + its index. \
          0.0.0.0 (the default) is every interface; 127.0.0.1 keeps the keyspace \
          local to the host. A single IPv4 dotted quad only: a hostname, an IPv6 \
          address or a list is refused and the worker does not serve, rather than \
@@ -1825,9 +1837,9 @@ pub extern "C" fn _PG_init() {
         GucFlags::empty(),
     );
     GucRegistry::define_bool_guc(
-        "pg_keyspace.require_auth",
-        "Require RESP AUTH even when no credential is configured",
-        "Off (the default) keeps local no-auth mode while supacache.resp_credential \
+        c"pg_keyspace.require_auth",
+        c"Require RESP AUTH even when no credential is configured",
+        c"Off (the default) keeps local no-auth mode while supacache.resp_credential \
          is empty. On, every command but AUTH, HELLO, QUIT and RESET is refused with \
          NOAUTH until a credential is loaded and a client logs in with it, so a \
          fresh start fails closed instead of serving everyone. Reloadable, like the \
@@ -1837,9 +1849,9 @@ pub extern "C" fn _PG_init() {
         GucFlags::empty(),
     );
     GucRegistry::define_string_guc(
-        "pg_keyspace.password_file",
-        "File holding the password of the RESP user supatype",
-        "Empty (the default) leaves credentials to supacache.set_credential. Set, \
+        c"pg_keyspace.password_file",
+        c"File holding the password of the RESP user supatype",
+        c"Empty (the default) leaves credentials to supacache.set_credential. Set, \
          the RESP user supatype (role service_role, no tenant) has the password the \
          file holds, less one trailing newline, and AUTH is required from the first \
          connection, as with require_auth. The file is read again on every reload, \
@@ -1851,9 +1863,9 @@ pub extern "C" fn _PG_init() {
         GucFlags::empty(),
     );
     GucRegistry::define_int_guc(
-        "pg_keyspace.rowcache_mb",
-        "Size of the Mode B row-cache shared-memory segment, in MB",
-        "Holds raw heap-tuple bytes keyed by (relid, pk); read by the planner-hook custom scan.",
+        c"pg_keyspace.rowcache_mb",
+        c"Size of the Mode B row-cache shared-memory segment, in MB",
+        c"Holds raw heap-tuple bytes keyed by (relid, pk); read by the planner-hook custom scan.",
         &GUC_ROWCACHE_MB,
         1,
         4096,
@@ -1862,26 +1874,26 @@ pub extern "C" fn _PG_init() {
     );
 
     GucRegistry::define_string_guc(
-        "pg_keyspace.tls_cert_file",
-        "PEM certificate file for RESP TLS; set with tls_key_file to enable TLS",
-        "When both cert and key are set, the RESP port serves TLS so the AUTH password \
+        c"pg_keyspace.tls_cert_file",
+        c"PEM certificate file for RESP TLS; set with tls_key_file to enable TLS",
+        c"When both cert and key are set, the RESP port serves TLS so the AUTH password \
          is encrypted on the wire. Empty = plaintext.",
         &GUC_TLS_CERT,
         GucContext::Postmaster,
         GucFlags::empty(),
     );
     GucRegistry::define_string_guc(
-        "pg_keyspace.tls_key_file",
-        "PEM private-key file for RESP TLS; set with tls_cert_file to enable TLS",
-        "",
+        c"pg_keyspace.tls_key_file",
+        c"PEM private-key file for RESP TLS; set with tls_cert_file to enable TLS",
+        c"",
         &GUC_TLS_KEY,
         GucContext::Postmaster,
         GucFlags::empty(),
     );
     GucRegistry::define_bool_guc(
-        "pg_keyspace.tls_use_postgres_cert",
-        "Serve RESP TLS with the cluster's own ssl_cert_file/ssl_key_file",
-        "Off (default): the RESP port is plaintext unless pg_keyspace.tls_cert_file and \
+        c"pg_keyspace.tls_use_postgres_cert",
+        c"Serve RESP TLS with the cluster's own ssl_cert_file/ssl_key_file",
+        c"Off (default): the RESP port is plaintext unless pg_keyspace.tls_cert_file and \
          tls_key_file are set. On: with those unset, inherit the certificate Postgres \
          already serves libpq with, so there is no second cert to supply or rotate. \
          Requires ssl = on. Left off by default because enabling TLS implicitly would \
@@ -1891,9 +1903,9 @@ pub extern "C" fn _PG_init() {
         GucFlags::empty(),
     );
     GucRegistry::define_bool_guc(
-        "pg_keyspace.auto_upgrade",
-        "Bring the extension's SQL catalogue up to the running library at worker start",
-        "On (default): worker 0 runs ALTER EXTENSION pg_keyspace UPDATE when it finds the \
+        c"pg_keyspace.auto_upgrade",
+        c"Bring the extension's SQL catalogue up to the running library at worker start",
+        c"On (default): worker 0 runs ALTER EXTENSION pg_keyspace UPDATE when it finds the \
          installed extension older than the library's default_version. Postgres runs an \
          extension's SQL only at CREATE EXTENSION, so a cluster that takes a newer \
          pg_keyspace.so otherwise keeps the catalogue it was created with: functions and \
@@ -1908,9 +1920,9 @@ pub extern "C" fn _PG_init() {
         GucFlags::empty(),
     );
     GucRegistry::define_bool_guc(
-        "pg_keyspace.require_mask",
-        "Require supatype_mask to be loaded (and outermost) before serving",
-        "Off (default): pg_keyspace runs standalone, no supatype_mask dependency. \
+        c"pg_keyspace.require_mask",
+        c"Require supatype_mask to be loaded (and outermost) before serving",
+        c"Off (default): pg_keyspace runs standalone, no supatype_mask dependency. \
          On: fail closed unless mask is loaded and outermost (the Supatype platform \
          sets this). When mask is present its order is checked either way.",
         &GUC_REQUIRE_MASK,
@@ -1918,26 +1930,26 @@ pub extern "C" fn _PG_init() {
         GucFlags::empty(),
     );
     GucRegistry::define_bool_guc(
-        "pg_keyspace.rowcache_decode",
-        "Enable the keys-only Mode B invalidation worker",
-        "Consumes a logical replication slot (plugin supacache_keys) and drops changed \
+        c"pg_keyspace.rowcache_decode",
+        c"Enable the keys-only Mode B invalidation worker",
+        c"Consumes a logical replication slot (plugin supacache_keys) and drops changed \
          rows from the row cache. Requires wal_level=logical; holds a replication slot.",
         &GUC_ROWCACHE_DECODE,
         GucContext::Postmaster,
         GucFlags::empty(),
     );
     GucRegistry::define_string_guc(
-        "pg_keyspace.rowcache_slot",
-        "Replication slot name for the Mode B invalidation worker",
-        "Created on demand with the keys-only supacache_keys output plugin.",
+        c"pg_keyspace.rowcache_slot",
+        c"Replication slot name for the Mode B invalidation worker",
+        c"Created on demand with the keys-only supacache_keys output plugin.",
         &GUC_ROWCACHE_SLOT,
         GucContext::Postmaster,
         GucFlags::empty(),
     );
     GucRegistry::define_int_guc(
-        "pg_keyspace.rowcache_decode_ms",
-        "How often the Mode B invalidation worker drains the slot, in ms",
-        "",
+        c"pg_keyspace.rowcache_decode_ms",
+        c"How often the Mode B invalidation worker drains the slot, in ms",
+        c"",
         &GUC_ROWCACHE_DECODE_MS,
         10,
         60_000,
@@ -1945,9 +1957,9 @@ pub extern "C" fn _PG_init() {
         GucFlags::empty(),
     );
     GucRegistry::define_int_guc(
-        "pg_keyspace.rowcache_partitions",
-        "How many partitions the Mode B row-cache segment is carved into",
-        "Also the number of writer locks it has: row-cache writers take one \
+        c"pg_keyspace.rowcache_partitions",
+        c"How many partitions the Mode B row-cache segment is carved into",
+        c"Also the number of writer locks it has: row-cache writers take one \
          exclusive LWLock per partition, so two backends writing different \
          partitions never wait on each other. It matters because the writers \
          are ordinary BACKENDS -- rowcache_put, registration, and above all \
@@ -1964,9 +1976,9 @@ pub extern "C" fn _PG_init() {
         GucFlags::empty(),
     );
     GucRegistry::define_int_guc(
-        "pg_keyspace.rowcache_invalidation_workers",
-        "Size of the bounded pool of Mode B invalidation workers",
-        "The row cache serves every database that has registrations, and each \
+        c"pg_keyspace.rowcache_invalidation_workers",
+        c"Size of the bounded pool of Mode B invalidation workers",
+        c"The row cache serves every database that has registrations, and each \
          one needs its own logical replication slot, because a slot only ever \
          decodes changes from the database it was created in. This bounds how \
          many are drained AT ONCE: worker count is something you set, not a \
@@ -1986,9 +1998,9 @@ pub extern "C" fn _PG_init() {
         GucFlags::empty(),
     );
     GucRegistry::define_int_guc(
-        "pg_keyspace.rowcache_lease_ms",
-        "How long a pooled invalidation worker holds one database before handing it on",
-        "Only has an effect when there are more participating databases than \
+        c"pg_keyspace.rowcache_lease_ms",
+        c"How long a pooled invalidation worker holds one database before handing it on",
+        c"Only has an effect when there are more participating databases than \
          `rowcache_invalidation_workers`, because otherwise nothing is waiting \
          for a turn and a worker keeps its database indefinitely. Shorter means \
          a fairer cycle and more worker restarts; longer means fewer restarts \
@@ -2000,9 +2012,9 @@ pub extern "C" fn _PG_init() {
         GucFlags::empty(),
     );
     GucRegistry::define_int_guc(
-        "pg_keyspace.rowcache_max_databases",
-        "How many databases the row cache can serve at once",
-        "Sizes the shared directory that records which databases have row-cache \
+        c"pg_keyspace.rowcache_max_databases",
+        c"How many databases the row cache can serve at once",
+        c"Sizes the shared directory that records which databases have row-cache \
          registrations and how current each one is. A database that cannot be \
          recorded cannot be served, so registration is REFUSED rather than \
          accepted into a cache nothing would invalidate -- the failure this \
@@ -2014,9 +2026,9 @@ pub extern "C" fn _PG_init() {
         GucFlags::empty(),
     );
     GucRegistry::define_int_guc(
-        "pg_keyspace.tenant_ops_per_sec",
-        "Commands per second one tenant may issue (0 = no limit)",
-        "Bounds how much of a worker's event loop one tenant can ask for. The \
+        c"pg_keyspace.tenant_ops_per_sec",
+        c"Commands per second one tenant may issue (0 = no limit)",
+        c"Bounds how much of a worker's event loop one tenant can ask for. The \
          ring share bounds persistence and scoped eviction bounds cache memory, \
          but neither sees a tenant issuing only reads: it stages no ring records \
          and evicts nothing, and can still saturate the loop. A tenant may burst \
@@ -2031,9 +2043,9 @@ pub extern "C" fn _PG_init() {
         GucFlags::empty(),
     );
     GucRegistry::define_bool_guc(
-        "pg_keyspace.tenant_scoped_eviction",
-        "Evict a tenant's own cold keys before another tenant's",
-        "On (default) makes the cache's CLOCK sweep prefer a victim under the \
+        c"pg_keyspace.tenant_scoped_eviction",
+        c"Evict a tenant's own cold keys before another tenant's",
+        c"On (default) makes the cache's CLOCK sweep prefer a victim under the \
          same `{tenant}:` prefix as the key being inserted, so a cold-key flood \
          from one tenant recycles its own space instead of evicting everyone \
          else's working set. It is a preference, not a budget: a tenant with \
@@ -2045,9 +2057,9 @@ pub extern "C" fn _PG_init() {
         GucFlags::empty(),
     );
     GucRegistry::define_int_guc(
-        "pg_keyspace.tenant_arena_pct",
-        "Cap any one tenant at this percentage of a partition's cache entries",
-        "0 (default) = no budget: tenant_scoped_eviction still stops a flood from \
+        c"pg_keyspace.tenant_arena_pct",
+        c"Cap any one tenant at this percentage of a partition's cache entries",
+        c"0 (default) = no budget: tenant_scoped_eviction still stops a flood from \
          evicting other tenants, but nothing caps the share one tenant may hold. \
          Above 0, a tenant over its share is evicted from first, whoever is \
          inserting. A preference protects you from a flood; a budget also reclaims \
@@ -2059,9 +2071,9 @@ pub extern "C" fn _PG_init() {
         GucFlags::empty(),
     );
     GucRegistry::define_bool_guc(
-        "pg_keyspace.tenant_ring_share",
-        "Give each tenant a share of the persistence ring rather than first come, first served",
-        "On (default) caps how many ring bytes one tenant may have in flight at \
+        c"pg_keyspace.tenant_ring_share",
+        c"Give each tenant a share of the persistence ring rather than first come, first served",
+        c"On (default) caps how many ring bytes one tenant may have in flight at \
          once, to capacity/active-tenants, once a ring is more than half full. A \
          tenant over its share waits for its own records to drain instead of \
          taking space other tenants' writes need; below half full, and for \
@@ -2074,9 +2086,9 @@ pub extern "C" fn _PG_init() {
         GucFlags::empty(),
     );
     GucRegistry::define_string_guc(
-        "pg_keyspace.relay_channels",
-        "Channels relayed to the peers in supacache.peer (comma-separated globs)",
-        "Empty (the default) relays nothing, and cross-instance pub/sub is off. \
+        c"pg_keyspace.relay_channels",
+        c"Channels relayed to the peers in supacache.peer (comma-separated globs)",
+        c"Empty (the default) relays nothing, and cross-instance pub/sub is off. \
          A channel matching one of these globs is additionally delivered to every \
          enabled row of supacache.peer, by a background worker over libpq -- so \
          no WAL, no new protocol, and Postgres's own authentication, TLS and \
@@ -2091,9 +2103,9 @@ pub extern "C" fn _PG_init() {
         GucFlags::empty(),
     );
     GucRegistry::define_string_guc(
-        "pg_keyspace.relay_user",
-        "RESP username the relay subscribes with (empty = no AUTH)",
-        "Needed only where the cluster requires AUTH. What the relay may forward \
+        c"pg_keyspace.relay_user",
+        c"RESP username the relay subscribes with (empty = no AUTH)",
+        c"Needed only where the cluster requires AUTH. What the relay may forward \
          is bounded by this credential's scope, which is deliberate: give it an \
          exempt service role to relay every tenant's channels, or a \
          tenant-scoped one to relay only that tenant's. The relay is a RESP \
@@ -2104,17 +2116,17 @@ pub extern "C" fn _PG_init() {
         GucFlags::empty(),
     );
     GucRegistry::define_string_guc(
-        "pg_keyspace.relay_secret",
-        "Secret for pg_keyspace.relay_user",
-        "Superuser-visible only. Set it in postgresql.conf alongside relay_user.",
+        c"pg_keyspace.relay_secret",
+        c"Secret for pg_keyspace.relay_user",
+        c"Superuser-visible only. Set it in postgresql.conf alongside relay_user.",
         &GUC_RELAY_SECRET,
         GucContext::Sighup,
         GucFlags::SUPERUSER_ONLY,
     );
     GucRegistry::define_string_guc(
-        "pg_keyspace.tenant",
-        "Tenant a SQL backend acts as, scoping supacache.publish() to {tenant}:",
-        "Unset (default) leaves supacache.publish() superuser-only, as it was \
+        c"pg_keyspace.tenant",
+        c"Tenant a SQL backend acts as, scoping supacache.publish() to {tenant}:",
+        c"Unset (default) leaves supacache.publish() superuser-only, as it was \
          before this setting existed. Set, a non-superuser may publish, and the \
          channel name is forced to `{tenant}:{channel}` -- the same prefix a RESP \
          connection's credential forces, so a subscriber authenticated as that \
@@ -2129,9 +2141,9 @@ pub extern "C" fn _PG_init() {
         GucFlags::empty(),
     );
     GucRegistry::define_bool_guc(
-        "pg_keyspace.rowcache_readthrough",
-        "Populate the row cache on a miss instead of requiring rowcache_put",
-        "Off (default) caches only what rowcache_put places, and a pk lookup for an \
+        c"pg_keyspace.rowcache_readthrough",
+        c"Populate the row cache on a miss instead of requiring rowcache_put",
+        c"Off (default) caches only what rowcache_put places, and a pk lookup for an \
          uncached row takes the ordinary index path. On, a registered table's pk \
          lookups are served by the row cache whether or not the row is cached yet, \
          and a miss reads the row and stores it. That removes the manual warming \
@@ -2143,9 +2155,9 @@ pub extern "C" fn _PG_init() {
         GucFlags::empty(),
     );
     GucRegistry::define_bool_guc(
-        "pg_keyspace.rowcache_refill",
-        "Refill a changed hot key with the current row instead of only dropping it",
-        "Off (default) is drop-only; the next read repopulates lazily. Deleted rows \
+        c"pg_keyspace.rowcache_refill",
+        c"Refill a changed hot key with the current row instead of only dropping it",
+        c"Off (default) is drop-only; the next read repopulates lazily. Deleted rows \
          are always dropped, never refilled.",
         &GUC_ROWCACHE_REFILL,
         GucContext::Postmaster,
@@ -2249,15 +2261,13 @@ pub extern "C" fn _PG_init() {
     }
     if GUC_ROWCACHE_DECODE.get() {
         for k in 0..rowcache_pool_size() {
-            BackgroundWorkerBuilder::new(&format!(
-                "pg_keyspace: rowcache invalidation worker {k}"
-            ))
-            .set_library("pg_keyspace")
-            .set_function("pg_keyspace_invalidation_main")
-            .set_argument((k as i32).into_datum())
-            .set_restart_time(Some(Duration::from_secs(1)))
-            .enable_spi_access()
-            .load();
+            BackgroundWorkerBuilder::new(&format!("pg_keyspace: rowcache invalidation worker {k}"))
+                .set_library("pg_keyspace")
+                .set_function("pg_keyspace_invalidation_main")
+                .set_argument((k as i32).into_datum())
+                .set_restart_time(Some(Duration::from_secs(1)))
+                .enable_spi_access()
+                .load();
         }
         // One slot per participating database, and a slot holds WAL until it is
         // consumed. With one database that risk was singular and visible; with
@@ -2300,7 +2310,7 @@ pub extern "C" fn _PG_init() {
 }
 
 #[pg_guard]
-extern "C" fn ks_shmem_request() {
+extern "C-unwind" fn ks_shmem_request() {
     unsafe {
         if let Some(prev) = PREV_SHMEM_REQUEST_HOOK {
             prev();
@@ -2326,7 +2336,7 @@ extern "C" fn ks_shmem_request() {
 }
 
 #[pg_guard]
-extern "C" fn ks_shmem_startup() {
+extern "C-unwind" fn ks_shmem_startup() {
     unsafe {
         if let Some(prev) = PREV_SHMEM_STARTUP_HOOK {
             prev();
@@ -2378,7 +2388,8 @@ extern "C" fn ks_shmem_startup() {
         let rc_cfg = rowcache_config();
         let rc_bytes = rc_cfg.total_bytes();
         let mut rc_found = false;
-        let rcptr = pg_sys::ShmemInitStruct(ROWCACHE_NAME.as_ptr(), rc_bytes, &mut rc_found) as *mut u8;
+        let rcptr =
+            pg_sys::ShmemInitStruct(ROWCACHE_NAME.as_ptr(), rc_bytes, &mut rc_found) as *mut u8;
         if !rcptr.is_null() {
             if rc_found {
                 if let Err(why) = Store::check_header(rcptr, &rc_cfg) {
@@ -2405,7 +2416,8 @@ extern "C" fn ks_shmem_startup() {
         // database is in here its cache is not served at all.
         let db_bytes = rcdb_bytes();
         let mut db_found = false;
-        let dbptr = pg_sys::ShmemInitStruct(RC_DB_NAME.as_ptr(), db_bytes, &mut db_found) as *mut u8;
+        let dbptr =
+            pg_sys::ShmemInitStruct(RC_DB_NAME.as_ptr(), db_bytes, &mut db_found) as *mut u8;
         if !dbptr.is_null() {
             if !db_found {
                 std::ptr::write_bytes(dbptr, 0, db_bytes);
@@ -2414,11 +2426,17 @@ extern "C" fn ks_shmem_startup() {
         }
         let db_tranche = pg_sys::GetNamedLWLockTranche(RC_DB_LOCK_NAME.as_ptr());
         if !db_tranche.is_null() {
-            RC_DB_LOCK.store(std::ptr::addr_of_mut!((*db_tranche).lock), Ordering::Release);
+            RC_DB_LOCK.store(
+                std::ptr::addr_of_mut!((*db_tranche).lock),
+                Ordering::Release,
+            );
         }
         let ps_tranche = pg_sys::GetNamedLWLockTranche(PS_EXT_LOCK_NAME.as_ptr());
         if !ps_tranche.is_null() {
-            PS_EXT_LOCK.store(std::ptr::addr_of_mut!((*ps_tranche).lock), Ordering::Release);
+            PS_EXT_LOCK.store(
+                std::ptr::addr_of_mut!((*ps_tranche).lock),
+                Ordering::Release,
+            );
         }
         // The TTL clock anchor (#110), shared so every process agrees.
         //
@@ -2460,7 +2478,8 @@ extern "C" fn ks_shmem_startup() {
         // postmaster, and its wake descriptors are what every worker inherits.
         let ps_bytes = pubsub_bytes();
         let mut ps_found = false;
-        let psptr = pg_sys::ShmemInitStruct(PUBSUB_NAME.as_ptr(), ps_bytes, &mut ps_found) as *mut u8;
+        let psptr =
+            pg_sys::ShmemInitStruct(PUBSUB_NAME.as_ptr(), ps_bytes, &mut ps_found) as *mut u8;
         if !psptr.is_null() {
             if !ps_found {
                 let bus = pubsub::Bus::new_shared(
@@ -2506,7 +2525,7 @@ fn resp_connect_host() -> String {
 
 #[no_mangle]
 #[pg_guard]
-pub extern "C" fn pg_keyspace_worker_main(arg: pg_sys::Datum) {
+pub extern "C-unwind" fn pg_keyspace_worker_main(arg: pg_sys::Datum) {
     BackgroundWorker::attach_signal_handlers(SignalWakeFlags::SIGTERM | SignalWakeFlags::SIGHUP);
     // Which shared-nothing slot worker this is: its segment is seg_base_for(w),
     // its RESP port is pg_keyspace.port + w.
@@ -2549,8 +2568,7 @@ pub extern "C" fn pg_keyspace_worker_main(arg: pg_sys::Datum) {
 
     let port = GUC_PORT.get() as u16 + w as u16;
     let addr = listen_address();
-    let mut worker = match server::Worker::new(store.clone(), None, Tier::Ephemeral, &addr, port)
-    {
+    let mut worker = match server::Worker::new(store.clone(), None, Tier::Ephemeral, &addr, port) {
         Ok(w) => w,
         Err(e) => {
             log!("pg_keyspace worker: cannot listen on {addr}:{port}: {e}");
@@ -2585,8 +2603,10 @@ pub extern "C" fn pg_keyspace_worker_main(arg: pg_sys::Datum) {
                 log!("pg_keyspace worker: RESP TLS enabled (cert '{cert}' from {from})");
             }
             Err(e) => {
-                log!("pg_keyspace worker: REFUSING to start: TLS requested but cert/key \
-                      failed to load ({e}); fix {from}");
+                log!(
+                    "pg_keyspace worker: REFUSING to start: TLS requested but cert/key \
+                      failed to load ({e}); fix {from}"
+                );
                 while !BackgroundWorker::sigterm_received() {
                     std::thread::sleep(Duration::from_secs(1));
                 }
@@ -2870,8 +2890,9 @@ pub extern "C" fn pg_keyspace_worker_main(arg: pg_sys::Datum) {
                 // here without an announce host.
                 let host = announce_host.clone().unwrap_or_default();
                 let base = GUC_PORT.get() as u16;
-                let endpoints: Vec<String> =
-                    (0..nworkers).map(|i| format!("{host}:{}", base + i as u16)).collect();
+                let endpoints: Vec<String> = (0..nworkers)
+                    .map(|i| format!("{host}:{}", base + i as u16))
+                    .collect();
                 worker.set_slot_routing(w, nworkers, endpoints);
                 let (lo, hi) = crc16::slot_range(w, nworkers);
                 log!(
@@ -2968,7 +2989,7 @@ pub extern "C" fn pg_keyspace_worker_main(arg: pg_sys::Datum) {
 /// RESP worker's event loop is never blocked by Postgres.
 #[no_mangle]
 #[pg_guard]
-pub extern "C" fn pg_keyspace_persist_main(arg: pg_sys::Datum) {
+pub extern "C-unwind" fn pg_keyspace_persist_main(arg: pg_sys::Datum) {
     BackgroundWorker::attach_signal_handlers(SignalWakeFlags::SIGTERM | SignalWakeFlags::SIGHUP);
     let idx = unsafe { i32::from_datum(arg, false) }.unwrap_or(0).max(0) as usize;
     let dbname = ks_database();
@@ -3028,7 +3049,7 @@ pub extern "C" fn pg_keyspace_persist_main(arg: pg_sys::Datum) {
     let sync_commit: &'static str = match ks_effective_tier() {
         Tier::Durable => "on",
         Tier::Replicated => "remote_apply", // needs a synchronous standby
-        _ => "off",                          // relaxed: RESP already acked
+        _ => "off",                         // relaxed: RESP already acked
     };
     let replicated = matches!(ks_effective_tier(), Tier::Replicated);
     log!(
@@ -3257,12 +3278,10 @@ fn pg_table_ready() -> bool {
 /// RESP-only (ephemeral) until it is.
 fn extension_installed() -> bool {
     BackgroundWorker::transaction(|| {
-        get_one_ro::<bool>(
-            "SELECT count(*) > 0 FROM pg_extension WHERE extname = 'pg_keyspace'",
-        )
-        .ok()
-        .flatten()
-        .unwrap_or(false)
+        get_one_ro::<bool>("SELECT count(*) > 0 FROM pg_extension WHERE extname = 'pg_keyspace'")
+            .ok()
+            .flatten()
+            .unwrap_or(false)
     })
 }
 
@@ -3343,12 +3362,10 @@ Run ALTER EXTENSION pg_keyspace UPDATE by hand to see the full error.', SQLERRM,
     // Reported from the catalogue rather than from having asked for it, so the
     // log says what is true and not what was attempted.
     let now = BackgroundWorker::transaction(|| {
-        get_one_ro::<String>(
-            "SELECT extversion FROM pg_extension WHERE extname = 'pg_keyspace'",
-        )
-        .ok()
-        .flatten()
-        .unwrap_or_else(|| "unknown".to_string())
+        get_one_ro::<String>("SELECT extversion FROM pg_extension WHERE extname = 'pg_keyspace'")
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| "unknown".to_string())
     });
     if now == available {
         log!("pg_keyspace worker: upgraded the extension catalogue {installed} -> {now}");
@@ -3379,15 +3396,23 @@ Run ALTER EXTENSION pg_keyspace UPDATE by hand to see the full error.', SQLERRM,
 /// but must say so with an `// xid-ok: <reason>` marker, which
 /// `bench/check_spi_get_one.sh` enforces in CI.
 fn get_one_ro<T: FromDatum + IntoDatum>(sql: &str) -> Result<Option<T>, pgrx::spi::Error> {
-    Spi::connect(|client| client.select(sql, Some(1), None)?.first().get_one::<T>())
+    Spi::connect(|client| client.select(sql, Some(1), &[])?.first().get_one::<T>())
 }
 
 /// `get_one_ro` for a statement with parameters.
 fn get_one_ro_args<T: FromDatum + IntoDatum>(
     sql: &str,
-    args: Vec<(PgOid, Option<pg_sys::Datum>)>,
+    args: Vec<DatumWithOid<'static>>,
 ) -> Result<Option<T>, pgrx::spi::Error> {
-    Spi::connect(|client| client.select(sql, Some(1), Some(args))?.first().get_one::<T>())
+    Spi::connect(|client| client.select(sql, Some(1), &args)?.first().get_one::<T>())
+}
+
+/// An SPI argument: a value converted to a datum with the OID of the SQL parameter it binds to.
+fn arg<T: IntoDatum>(value: T, oid: PgOid) -> DatumWithOid<'static> {
+    // SAFETY: the same pair pgrx's own `From<T: IntoDatum> for DatumWithOid` builds. It is written
+    // out here because the SQL fixes the parameter's type and that is not always the default OID
+    // for the Rust type (`Oid` for a column OID, for one).
+    unsafe { DatumWithOid::new(value, oid.value()) }
 }
 
 /// Whether a relation exists, by name, without naming it in a statement that
@@ -3401,7 +3426,7 @@ fn get_one_ro_args<T: FromDatum + IntoDatum>(
 fn table_exists(qualified: &str) -> bool {
     get_one_ro_args::<bool>(
         "SELECT to_regclass($1) IS NOT NULL",
-        vec![(PgBuiltInOids::TEXTOID.oid(), qualified.into_datum())],
+        vec![arg(qualified, PgBuiltInOids::TEXTOID.oid())],
     )
     .ok()
     .flatten()
@@ -3531,12 +3556,12 @@ fn store_credential(username: &str, secret: &str, role: &str, tenant: &str) -> b
          VALUES ($1, $2, $3, $4) \
          ON CONFLICT (username) DO UPDATE SET \
            secret = EXCLUDED.secret, role_name = EXCLUDED.role_name, tenant = EXCLUDED.tenant",
-        Some(vec![
-            (PgBuiltInOids::TEXTOID.oid(), username.into_datum()),
-            (PgBuiltInOids::TEXTOID.oid(), stored.into_datum()),
-            (PgBuiltInOids::TEXTOID.oid(), role.into_datum()),
-            (PgBuiltInOids::TEXTOID.oid(), tenant.into_datum()),
-        ]),
+        &[
+            arg(username, PgBuiltInOids::TEXTOID.oid()),
+            arg(stored, PgBuiltInOids::TEXTOID.oid()),
+            arg(role, PgBuiltInOids::TEXTOID.oid()),
+            arg(tenant, PgBuiltInOids::TEXTOID.oid()),
+        ],
     )
     .is_ok()
 }
@@ -3549,14 +3574,14 @@ fn credential_verifier(secret: &str) -> Option<String> {
         .flatten()?;
     // xid-ok: set_credential path, the transaction writes the credential
     Spi::get_one_with_args::<String>(
-        // convert_to, not `$2::bytea`: the cast reads backslash escapes, so a
+        // convert_to, &not `$2::bytea`: the cast reads backslash escapes, so a
         // secret containing `\` hashed as different bytes from the ones a
         // client sends, and that credential could never log in.
         "SELECT 'sha256$' || $1 || '$' || \
          encode(sha256(decode($1,'hex') || convert_to($2, 'UTF8')), 'hex')",
-        vec![
-            (PgBuiltInOids::TEXTOID.oid(), salt.into_datum()),
-            (PgBuiltInOids::TEXTOID.oid(), secret.into_datum()),
+        &[
+            arg(salt, PgBuiltInOids::TEXTOID.oid()),
+            arg(secret, PgBuiltInOids::TEXTOID.oid()),
         ],
     )
     .ok()
@@ -3650,8 +3675,7 @@ fn pg_ensure_schema() {
         // rather than on the GUC, because the addressing mode is a restart away
         // and an unindexed recovery scan is how that restart becomes an outage.
         let _ = Spi::run("CREATE INDEX IF NOT EXISTS kv_owner_idx ON supacache.kv (owner)");
-        let _ =
-            Spi::run("CREATE INDEX IF NOT EXISTS kv_ttl_owner_idx ON supacache.kv_ttl (owner)");
+        let _ = Spi::run("CREATE INDEX IF NOT EXISTS kv_ttl_owner_idx ON supacache.kv_ttl (owner)");
         // #111: two of the stats functions read these tables over SPI, and SPI
         // inside a function runs as the CALLER -- the view owner's privileges
         // do not reach down into it. Without these grants,
@@ -3665,9 +3689,8 @@ fn pg_ensure_schema() {
         // relations are row-cached, and the worker count the keyspace was last
         // persisted under.
         let _ = Spi::run("GRANT USAGE ON SCHEMA supacache TO pg_monitor");
-        let _ = Spi::run(
-            "GRANT SELECT ON supacache.topology, supacache.rowcache_reg TO pg_monitor",
-        );
+        let _ =
+            Spi::run("GRANT SELECT ON supacache.topology, supacache.rowcache_reg TO pg_monitor");
     });
 }
 
@@ -3713,7 +3736,7 @@ fn ensure_ttl_partition(client: &mut pgrx::spi::SpiClient, bucket: i64) {
             bucket + 1
         ),
         None,
-        None,
+        &[],
     );
 }
 
@@ -3749,7 +3772,7 @@ fn load_auth_config() -> Option<AuthConfig> {
             let t = client.select(
                 "SELECT username, secret, role_name, tenant FROM supacache.resp_credential",
                 None,
-                None,
+                &[],
             )?;
             for row in t {
                 let u: String = row.get::<String>(1)?.unwrap_or_default();
@@ -3757,13 +3780,20 @@ fn load_auth_config() -> Option<AuthConfig> {
                 let r: String = row.get::<String>(3)?.unwrap_or_default();
                 let tn: String = row.get::<String>(4)?.unwrap_or_default();
                 if !u.is_empty() {
-                    creds.insert(u, Cred { secret: s, role: r, tenant: tn });
+                    creds.insert(
+                        u,
+                        Cred {
+                            secret: s,
+                            role: r,
+                            tenant: tn,
+                        },
+                    );
                 }
             }
             let t = client.select(
                 "SELECT role_name, prefix, can_read, can_write FROM supacache.acl",
                 None,
-                None,
+                &[],
             )?;
             for row in t {
                 let r: String = row.get::<String>(1)?.unwrap_or_default();
@@ -3813,7 +3843,9 @@ fn file_password() -> Option<(String, Result<String, String>)> {
         .map_err(|e| format!("cannot be read ({e})"));
     let password = read.and_then(|n| {
         if n as u64 > PASSWORD_FILE_MAX {
-            Err(format!("is larger than {PASSWORD_FILE_MAX} bytes, so it is not a password"))
+            Err(format!(
+                "is larger than {PASSWORD_FILE_MAX} bytes, so it is not a password"
+            ))
         } else {
             server::password_from_file(&bytes)
         }
@@ -3835,8 +3867,8 @@ fn sync_file_credential(password: &str) -> Result<bool, ()> {
             "SELECT secret FROM supacache.resp_credential \
              WHERE username = $1 AND role_name = $2 AND tenant = ''",
             vec![
-                (PgBuiltInOids::TEXTOID.oid(), server::FILE_CRED_USER.into_datum()),
-                (PgBuiltInOids::TEXTOID.oid(), server::FILE_CRED_ROLE.into_datum()),
+                arg(server::FILE_CRED_USER, PgBuiltInOids::TEXTOID.oid()),
+                arg(server::FILE_CRED_ROLE, PgBuiltInOids::TEXTOID.oid()),
             ],
         )
         .ok()
@@ -3878,7 +3910,9 @@ fn worker_auth_config(w: usize, ext_ready: bool) -> Option<AuthConfig> {
              '{user}' is refused until the file holds a password and the configuration is reloaded"
         ),
         Ok(pw) if w == 0 && ext_ready => match sync_file_credential(pw) {
-            Ok(true) => log!("pg_keyspace worker: RESP user '{user}' set from pg_keyspace.password_file"),
+            Ok(true) => {
+                log!("pg_keyspace worker: RESP user '{user}' set from pg_keyspace.password_file")
+            }
             Ok(false) => {}
             Err(()) => log!(
                 "pg_keyspace worker: could not record the RESP user '{user}' in \
@@ -4004,24 +4038,24 @@ fn pg_recover(store: &Store, w: usize, nworkers: usize) -> i64 {
                 client.try_open_cursor(
                     "SELECT key, val, expires_at, kind::text FROM supacache.kv \
                      WHERE owner = ANY($1::int[])",
-                    Some(vec![(
+                    &[arg(
+                        owners_for(w, nworkers),
                         PgOid::BuiltIn(PgBuiltInOids::INT4ARRAYOID),
-                        owners_for(w, nworkers).into_datum(),
-                    )]),
+                    )],
                 )?
             } else if sharded {
                 client.try_open_cursor(
                     "SELECT key, val, expires_at, kind::text FROM supacache.kv \
                      WHERE slot >= $1 AND slot < $2",
-                    Some(vec![
-                        (PgOid::BuiltIn(PgBuiltInOids::INT4OID), (lo as i32).into_datum()),
-                        (PgOid::BuiltIn(PgBuiltInOids::INT4OID), (hi as i32).into_datum()),
-                    ]),
+                    &[
+                        arg(lo as i32, PgOid::BuiltIn(PgBuiltInOids::INT4OID)),
+                        arg(hi as i32, PgOid::BuiltIn(PgBuiltInOids::INT4OID)),
+                    ],
                 )?
             } else {
                 client.try_open_cursor(
                     "SELECT key, val, expires_at, kind::text FROM supacache.kv",
-                    None,
+                    &[],
                 )?
             };
             loop {
@@ -4066,13 +4100,13 @@ fn pg_recover(store: &Store, w: usize, nworkers: usize) -> i64 {
                      FROM supacache.kv_ttl \
                      WHERE expires_at > $1 AND owner = ANY($2::int[]) \
                      ORDER BY key, expires_at DESC",
-                    Some(vec![
-                        (PgOid::BuiltIn(PgBuiltInOids::INT8OID), now.into_datum()),
-                        (
+                    &[
+                        arg(now, PgOid::BuiltIn(PgBuiltInOids::INT8OID)),
+                        arg(
+                            owners_for(w, nworkers),
                             PgOid::BuiltIn(PgBuiltInOids::INT4ARRAYOID),
-                            owners_for(w, nworkers).into_datum(),
                         ),
-                    ]),
+                    ],
                 )?
             } else if sharded {
                 client.try_open_cursor(
@@ -4080,21 +4114,18 @@ fn pg_recover(store: &Store, w: usize, nworkers: usize) -> i64 {
                      FROM supacache.kv_ttl \
                      WHERE expires_at > $1 AND slot >= $2 AND slot < $3 \
                      ORDER BY key, expires_at DESC",
-                    Some(vec![
-                        (PgOid::BuiltIn(PgBuiltInOids::INT8OID), now.into_datum()),
-                        (PgOid::BuiltIn(PgBuiltInOids::INT4OID), (lo as i32).into_datum()),
-                        (PgOid::BuiltIn(PgBuiltInOids::INT4OID), (hi as i32).into_datum()),
-                    ]),
+                    &[
+                        arg(now, PgOid::BuiltIn(PgBuiltInOids::INT8OID)),
+                        arg(lo as i32, PgOid::BuiltIn(PgBuiltInOids::INT4OID)),
+                        arg(hi as i32, PgOid::BuiltIn(PgBuiltInOids::INT4OID)),
+                    ],
                 )?
             } else {
                 client.try_open_cursor(
                     "SELECT DISTINCT ON (key) key, val, expires_at, kind::text \
                      FROM supacache.kv_ttl \
                      WHERE expires_at > $1 ORDER BY key, expires_at DESC",
-                    Some(vec![(
-                        PgOid::BuiltIn(PgBuiltInOids::INT8OID),
-                        now.into_datum(),
-                    )]),
+                    &[arg(now, PgOid::BuiltIn(PgBuiltInOids::INT8OID))],
                 )?
             };
             loop {
@@ -4233,7 +4264,7 @@ fn bulk_upsert(
     let clear_from_kv = tkeys.clone();
 
     BackgroundWorker::transaction(move || {
-        Spi::connect(|mut client| {
+        Spi::connect_mut(|mut client| {
             // Durability tier: relaxed=off (async, RESP already acked),
             // durable=on (fsync), replicated=remote_apply (needs a standby).
             //
@@ -4244,15 +4275,15 @@ fn bulk_upsert(
             client.update(
                 &format!("SET LOCAL synchronous_commit = '{sync_commit}'"),
                 None,
-                None,
+                &[],
             )?;
             if !keys.is_empty() {
-                let args: Vec<(PgOid, Option<pg_sys::Datum>)> = vec![
-                    (PgOid::BuiltIn(PgBuiltInOids::BYTEAARRAYOID), keys.into_datum()),
-                    (PgOid::BuiltIn(PgBuiltInOids::INT4ARRAYOID), slots.into_datum()),
-                    (PgOid::BuiltIn(PgBuiltInOids::BYTEAARRAYOID), vals.into_datum()),
-                    (PgOid::BuiltIn(PgBuiltInOids::TEXTARRAYOID), kinds.into_datum()),
-                    (PgOid::BuiltIn(PgBuiltInOids::INT4ARRAYOID), owners.into_datum()),
+                let args: Vec<DatumWithOid<'static>> = vec![
+                    arg(keys, PgOid::BuiltIn(PgBuiltInOids::BYTEAARRAYOID)),
+                    arg(slots, PgOid::BuiltIn(PgBuiltInOids::INT4ARRAYOID)),
+                    arg(vals, PgOid::BuiltIn(PgBuiltInOids::BYTEAARRAYOID)),
+                    arg(kinds, PgOid::BuiltIn(PgBuiltInOids::TEXTARRAYOID)),
+                    arg(owners, PgOid::BuiltIn(PgBuiltInOids::INT4ARRAYOID)),
                 ];
                 client.update(
                     "INSERT INTO supacache.kv (tenant,key,slot,owner,kind,val,expires_at,version) \
@@ -4263,21 +4294,21 @@ fn bulk_upsert(
                      val=EXCLUDED.val, kind=EXCLUDED.kind, expires_at=0, slot=EXCLUDED.slot, \
                      owner=EXCLUDED.owner, version=supacache.kv.version+1",
                     None,
-                    Some(args),
+                    &args,
                 )?;
             }
             if !tkeys.is_empty() {
                 for b in &buckets_seen {
                     ensure_ttl_partition(&mut client, *b);
                 }
-                let args: Vec<(PgOid, Option<pg_sys::Datum>)> = vec![
-                    (PgOid::BuiltIn(PgBuiltInOids::BYTEAARRAYOID), tkeys.into_datum()),
-                    (PgOid::BuiltIn(PgBuiltInOids::INT4ARRAYOID), tslots.into_datum()),
-                    (PgOid::BuiltIn(PgBuiltInOids::TEXTARRAYOID), tkinds.into_datum()),
-                    (PgOid::BuiltIn(PgBuiltInOids::BYTEAARRAYOID), tvals.into_datum()),
-                    (PgOid::BuiltIn(PgBuiltInOids::INT8ARRAYOID), texps.into_datum()),
-                    (PgOid::BuiltIn(PgBuiltInOids::INT8ARRAYOID), tbuckets.into_datum()),
-                    (PgOid::BuiltIn(PgBuiltInOids::INT4ARRAYOID), towners.into_datum()),
+                let args: Vec<DatumWithOid<'static>> = vec![
+                    arg(tkeys, PgOid::BuiltIn(PgBuiltInOids::BYTEAARRAYOID)),
+                    arg(tslots, PgOid::BuiltIn(PgBuiltInOids::INT4ARRAYOID)),
+                    arg(tkinds, PgOid::BuiltIn(PgBuiltInOids::TEXTARRAYOID)),
+                    arg(tvals, PgOid::BuiltIn(PgBuiltInOids::BYTEAARRAYOID)),
+                    arg(texps, PgOid::BuiltIn(PgBuiltInOids::INT8ARRAYOID)),
+                    arg(tbuckets, PgOid::BuiltIn(PgBuiltInOids::INT8ARRAYOID)),
+                    arg(towners, PgOid::BuiltIn(PgBuiltInOids::INT4ARRAYOID)),
                 ];
                 client.update(
                     "INSERT INTO supacache.kv_ttl (tenant,key,slot,owner,kind,val,expires_at,bucket) \
@@ -4288,7 +4319,7 @@ fn bulk_upsert(
                      kind=EXCLUDED.kind, val=EXCLUDED.val, expires_at=EXCLUDED.expires_at, \
                      slot=EXCLUDED.slot, owner=EXCLUDED.owner",
                     None,
-                    Some(args),
+                    &args,
                 )?;
             }
             // Cross-table cleanup so each key sits in exactly one table for its
@@ -4297,36 +4328,34 @@ fn bulk_upsert(
                 client.update(
                     "DELETE FROM supacache.kv_ttl WHERE tenant='' AND key = ANY($1::bytea[])",
                     None,
-                    Some(vec![(
+                    &[arg(
+                        clear_from_ttl,
                         PgOid::BuiltIn(PgBuiltInOids::BYTEAARRAYOID),
-                        clear_from_ttl.into_datum(),
-                    )]),
+                    )],
                 )?;
             }
             if !clear_from_kv.is_empty() {
                 client.update(
                     "DELETE FROM supacache.kv WHERE tenant='' AND key = ANY($1::bytea[])",
                     None,
-                    Some(vec![(
+                    &[arg(
+                        clear_from_kv,
                         PgOid::BuiltIn(PgBuiltInOids::BYTEAARRAYOID),
-                        clear_from_kv.into_datum(),
-                    )]),
+                    )],
                 )?;
             }
             if !del_keys.is_empty() {
-                let args: Vec<(PgOid, Option<pg_sys::Datum>)> = vec![(
-                    PgOid::BuiltIn(PgBuiltInOids::BYTEAARRAYOID),
-                    del_keys.into_datum(),
-                )];
+                let args: Vec<DatumWithOid<'static>> =
+                    vec![arg(del_keys, PgOid::BuiltIn(PgBuiltInOids::BYTEAARRAYOID))];
                 client.update(
                     "DELETE FROM supacache.kv WHERE tenant='' AND key = ANY($1::bytea[])",
                     None,
-                    Some(args.clone()),
+                    &args,
                 )?;
                 client.update(
                     "DELETE FROM supacache.kv_ttl WHERE tenant='' AND key = ANY($1::bytea[])",
                     None,
-                    Some(args),
+                    &args,
                 )?;
             }
             Ok::<(), pgrx::spi::Error>(())
@@ -4380,7 +4409,7 @@ fn resp_cmd(parts: &[&[u8]]) -> Vec<u8> {
 /// blip would be worse than the problem.
 #[no_mangle]
 #[pg_guard]
-pub extern "C" fn pg_keyspace_relay_main(_arg: pg_sys::Datum) {
+pub extern "C-unwind" fn pg_keyspace_relay_main(_arg: pg_sys::Datum) {
     BackgroundWorker::attach_signal_handlers(SignalWakeFlags::SIGTERM | SignalWakeFlags::SIGHUP);
     let dbname = ks_database();
     BackgroundWorker::connect_worker_to_spi(Some(&dbname), None);
@@ -4439,7 +4468,10 @@ pub extern "C" fn pg_keyspace_relay_main(_arg: pg_sys::Datum) {
                 continue;
             }
             buf.clear();
-            log!("pg_keyspace relay: subscribed to {} pattern(s)", patterns.len());
+            log!(
+                "pg_keyspace relay: subscribed to {} pattern(s)",
+                patterns.len()
+            );
         }
         // One read, then whatever complete frames it completed. A timeout is the
         // idle case and keeps the connection; only EOF or an error drops it, and
@@ -4450,7 +4482,9 @@ pub extern "C" fn pg_keyspace_relay_main(_arg: pg_sys::Datum) {
             // drop, and a relay that reconnected in a loop wrote thousands of
             // lines a second into the server log -- the defect made worse by
             // its own reporting.
-            if last_drop_log.is_none_or(|t: std::time::Instant| t.elapsed() >= Duration::from_secs(60)) {
+            if last_drop_log
+                .is_none_or(|t: std::time::Instant| t.elapsed() >= Duration::from_secs(60))
+            {
                 log!("pg_keyspace relay: subscription dropped, reconnecting");
                 last_drop_log = Some(std::time::Instant::now());
             }
@@ -4475,7 +4509,8 @@ fn relay_connect(patterns: &[String]) -> Option<std::net::TcpStream> {
     use std::io::Write;
     let port = GUC_PORT.get() as u16;
     let sock = std::net::TcpStream::connect((resp_connect_host(), port)).ok()?;
-    sock.set_read_timeout(Some(Duration::from_millis(500))).ok()?;
+    sock.set_read_timeout(Some(Duration::from_millis(500)))
+        .ok()?;
     let mut w = &sock;
     if let Some(u) = guc_str(&GUC_RELAY_USER) {
         // Read raw, not through guc_str: spaces at either end are part of a secret.
@@ -4483,7 +4518,8 @@ fn relay_connect(patterns: &[String]) -> Option<std::net::TcpStream> {
             .get()
             .and_then(|c| c.to_str().ok().map(String::from))
             .unwrap_or_default();
-        w.write_all(&resp_cmd(&[b"AUTH", u.as_bytes(), secret.as_bytes()])).ok()?;
+        w.write_all(&resp_cmd(&[b"AUTH", u.as_bytes(), secret.as_bytes()]))
+            .ok()?;
     }
     let mut cmd: Vec<&[u8]> = vec![b"PSUBSCRIBE"];
     for p in patterns {
@@ -4550,7 +4586,10 @@ fn relay_frame(buf: &[u8], depth: u8) -> RelayFrame {
                     }
                 }
             }
-            RelayFrame::Done { consumed: pos, args: out }
+            RelayFrame::Done {
+                consumed: pos,
+                args: out,
+            }
         }
         b'$' | b'=' => {
             let Ok(len) = std::str::from_utf8(head).unwrap_or("x").parse::<i64>() else {
@@ -4558,7 +4597,10 @@ fn relay_frame(buf: &[u8], depth: u8) -> RelayFrame {
             };
             if len < 0 {
                 // A null bulk string: a whole frame carrying no value.
-                return RelayFrame::Done { consumed: after, args: Vec::new() };
+                return RelayFrame::Done {
+                    consumed: after,
+                    args: Vec::new(),
+                };
             }
             if len > RELAY_MAX_BULK {
                 return RelayFrame::Bad;
@@ -4567,13 +4609,17 @@ fn relay_frame(buf: &[u8], depth: u8) -> RelayFrame {
             if end + 2 > buf.len() {
                 return RelayFrame::Need;
             }
-            RelayFrame::Done { consumed: end + 2, args: vec![buf[after..end].to_vec()] }
+            RelayFrame::Done {
+                consumed: end + 2,
+                args: vec![buf[after..end].to_vec()],
+            }
         }
         // Simple string, error, integer, double, boolean, big number, null.
         // Whole frames that carry nothing the relay forwards.
-        b'+' | b'-' | b':' | b',' | b'#' | b'(' | b'_' => {
-            RelayFrame::Done { consumed: after, args: Vec::new() }
-        }
+        b'+' | b'-' | b':' | b',' | b'#' | b'(' | b'_' => RelayFrame::Done {
+            consumed: after,
+            args: Vec::new(),
+        },
         _ => RelayFrame::Bad,
     }
 }
@@ -4607,7 +4653,7 @@ fn relay_read_once(
                     | std::io::ErrorKind::Interrupted
             ) =>
         {
-            return true // idle; keep the subscription
+            return true; // idle; keep the subscription
         }
         Err(_) => return false,
     }
@@ -4742,9 +4788,9 @@ fn relay_to_peers(channel: &[u8], payload: &[u8]) -> Result<u64, ()> {
         // xid-ok: a relay_fanout call per PUBLISH, not a plain read
         match Spi::get_one_with_args::<i64>(
             "SELECT supacache.relay_fanout($1, $2)",
-            vec![
-                (PgBuiltInOids::TEXTOID.oid(), ch.into_datum()),
-                (PgBuiltInOids::BYTEAOID.oid(), payload.into_datum()),
+            &[
+                arg(ch, PgBuiltInOids::TEXTOID.oid()),
+                arg(payload, PgBuiltInOids::BYTEAOID.oid()),
             ],
         ) {
             Ok(Some(n)) => Ok(n.max(0) as u64),
@@ -4759,7 +4805,7 @@ fn relay_to_peers(channel: &[u8], payload: &[u8]) -> Result<u64, ()> {
 /// DELETE, no vacuum churn. Shmem expiry stays lazy-on-read.
 #[no_mangle]
 #[pg_guard]
-pub extern "C" fn pg_keyspace_expiry_main(_arg: pg_sys::Datum) {
+pub extern "C-unwind" fn pg_keyspace_expiry_main(_arg: pg_sys::Datum) {
     BackgroundWorker::attach_signal_handlers(SignalWakeFlags::SIGTERM | SignalWakeFlags::SIGHUP);
     let dbname = ks_database();
     BackgroundWorker::connect_worker_to_spi(Some(&dbname), None);
@@ -4846,7 +4892,7 @@ fn ensure_decode_slot(slot: &str) -> Result<(), String> {
     let exists = BackgroundWorker::transaction(AssertUnwindSafe(|| {
         get_one_ro_args::<bool>(
             "SELECT EXISTS(SELECT 1 FROM pg_replication_slots WHERE slot_name = $1)",
-            vec![(PgBuiltInOids::TEXTOID.oid(), slot.into_datum())],
+            vec![arg(slot, PgBuiltInOids::TEXTOID.oid())],
         )
         .ok()
         .flatten()
@@ -4915,16 +4961,16 @@ fn ensure_decode_slot(slot: &str) -> Result<(), String> {
             client.select(
                 "SELECT pg_advisory_xact_lock($1, $2)",
                 None,
-                Some(vec![
-                    (PgBuiltInOids::INT4OID.oid(), SLOT_ADVISORY_NS.into_datum()),
-                    (PgBuiltInOids::INT4OID.oid(), SLOT_ADVISORY_KEY.into_datum()),
-                ]),
+                &[
+                    arg(SLOT_ADVISORY_NS, PgBuiltInOids::INT4OID.oid()),
+                    arg(SLOT_ADVISORY_KEY, PgBuiltInOids::INT4OID.oid()),
+                ],
             )?;
             let taken = client
                 .select(
                     "SELECT EXISTS(SELECT 1 FROM pg_replication_slots WHERE slot_name = $1)",
                     None,
-                    Some(vec![(PgBuiltInOids::TEXTOID.oid(), slot.into_datum())]),
+                    &[arg(slot, PgBuiltInOids::TEXTOID.oid())],
                 )?
                 .first()
                 .get::<bool>(1)
@@ -4939,7 +4985,7 @@ fn ensure_decode_slot(slot: &str) -> Result<(), String> {
                     "SELECT (SELECT count(*) FROM pg_replication_slots) \
                           < current_setting('max_replication_slots')::int",
                     None,
-                    None,
+                    &[],
                 )?
                 .first()
                 .get::<bool>(1)
@@ -4956,7 +5002,7 @@ fn ensure_decode_slot(slot: &str) -> Result<(), String> {
             client.select(
                 "SELECT pg_create_logical_replication_slot($1, 'supacache_keys')",
                 None,
-                Some(vec![(PgBuiltInOids::TEXTOID.oid(), slot.into_datum())]),
+                &[arg(slot, PgBuiltInOids::TEXTOID.oid())],
             )?;
             Ok(Ok(()))
         });
@@ -5084,7 +5130,7 @@ fn drain_invalidations(slot: &str) -> Drain {
                 "SELECT confirmed_flush_lsn::text, restart_lsn::text, \
                  pg_current_wal_lsn()::text FROM pg_replication_slots WHERE slot_name = $1",
                 None,
-                Some(vec![(PgBuiltInOids::TEXTOID.oid(), slot.into_datum())]),
+                &[arg(slot, PgBuiltInOids::TEXTOID.oid())],
             )?;
             let mut out = None;
             for row in t {
@@ -5097,9 +5143,10 @@ fn drain_invalidations(slot: &str) -> Drain {
         .ok()
         .flatten()
     }));
-    let (from, current) = match window.as_ref().and_then(|(c, n)| {
-        lsn_parse(c).zip(lsn_parse(n))
-    }) {
+    let (from, current) = match window
+        .as_ref()
+        .and_then(|(c, n)| lsn_parse(c).zip(lsn_parse(n)))
+    {
         Some(v) => v,
         // No slot row, or an LSN that did not parse: nothing safe to advance
         // to, so do nothing this pass rather than guess.
@@ -5117,10 +5164,10 @@ fn drain_invalidations(slot: &str) -> Drain {
             let t = client.select(
                 "SELECT data FROM pg_logical_slot_peek_changes($1, $2::pg_lsn, NULL)",
                 None,
-                Some(vec![
-                    (PgBuiltInOids::TEXTOID.oid(), slot.into_datum()),
-                    (PgBuiltInOids::TEXTOID.oid(), target_text.clone().into_datum()),
-                ]),
+                &[
+                    arg(slot, PgBuiltInOids::TEXTOID.oid()),
+                    arg(target_text.clone(), PgBuiltInOids::TEXTOID.oid()),
+                ],
             )?;
             for row in t {
                 let data: String = row.get::<String>(1)?.unwrap_or_default();
@@ -5195,10 +5242,10 @@ fn advance_decode_slot(slot: &str, upto: &str) {
                 .select(
                     "SELECT pg_replication_slot_advance($1, $2::pg_lsn)",
                     None,
-                    Some(vec![
-                        (PgBuiltInOids::TEXTOID.oid(), slot.into_datum()),
-                        (PgBuiltInOids::TEXTOID.oid(), upto.into_datum()),
-                    ]),
+                    &[
+                        arg(slot, PgBuiltInOids::TEXTOID.oid()),
+                        arg(upto, PgBuiltInOids::TEXTOID.oid()),
+                    ],
                 )
                 .map(|_| ())
         })
@@ -5239,7 +5286,7 @@ fn drop_legacy_decode_slot(base: &str, in_use: &str) {
             "SELECT EXISTS(SELECT 1 FROM pg_replication_slots \
              WHERE slot_name = $1 AND plugin = 'supacache_keys' AND NOT active \
                AND database = current_database())",
-            vec![(PgBuiltInOids::TEXTOID.oid(), base.into_datum())],
+            vec![arg(base, PgBuiltInOids::TEXTOID.oid())],
         )
         .ok()
         .flatten()
@@ -5254,7 +5301,7 @@ fn drop_legacy_decode_slot(base: &str, in_use: &str) {
                 .select(
                     "SELECT pg_drop_replication_slot($1)",
                     None,
-                    Some(vec![(PgBuiltInOids::TEXTOID.oid(), base.into_datum())]),
+                    &[arg(base, PgBuiltInOids::TEXTOID.oid())],
                 )
                 .map(|_| ())
         })
@@ -5471,7 +5518,9 @@ fn rcdb_own(datoid: u32) -> bool {
 fn rcdb_release(datoid: u32) {
     if let Some(s) = rcdb_find(datoid) {
         let me = unsafe { pg_sys::MyProcPid } as u32;
-        let _ = s.owner_pid.compare_exchange(me, 0, Ordering::AcqRel, Ordering::Acquire);
+        let _ = s
+            .owner_pid
+            .compare_exchange(me, 0, Ordering::AcqRel, Ordering::Acquire);
         s.lease_until_us.store(0, Ordering::Release);
     }
 }
@@ -5518,15 +5567,13 @@ fn rcdb_discover() {
                 "SELECT oid::int8, datname::text FROM pg_database \
                  WHERE datallowconn AND NOT datistemplate",
                 None,
-                None,
+                &[],
             ) {
                 Ok(t) => t,
                 Err(_) => return out,
             };
             for row in t {
-                if let (Ok(Some(oid)), Ok(Some(name))) =
-                    (row.get::<i64>(1), row.get::<String>(2))
-                {
+                if let (Ok(Some(oid)), Ok(Some(name))) = (row.get::<i64>(1), row.get::<String>(2)) {
                     out.push((oid as u32, name));
                 }
             }
@@ -5566,7 +5613,7 @@ fn rcdb_discover() {
         let still_there = BackgroundWorker::transaction(AssertUnwindSafe(|| {
             get_one_ro_args::<bool>(
                 "SELECT EXISTS(SELECT 1 FROM pg_database WHERE oid = $1)",
-                vec![(PgBuiltInOids::OIDOID.oid(), pg_sys::Oid::from(oid).into_datum())],
+                vec![arg(pg_sys::Oid::from(oid), PgBuiltInOids::OIDOID.oid())],
             )
             .ok()
             .flatten()
@@ -5637,7 +5684,7 @@ fn slot_wal_status(slot: &str) -> Option<String> {
     BackgroundWorker::transaction(AssertUnwindSafe(|| {
         get_one_ro_args::<String>(
             "SELECT wal_status::text FROM pg_replication_slots WHERE slot_name = $1",
-            vec![(PgBuiltInOids::TEXTOID.oid(), slot.into_datum())],
+            vec![arg(slot, PgBuiltInOids::TEXTOID.oid())],
         )
         .ok()
         .flatten()
@@ -5715,7 +5762,7 @@ fn recover_lost_slot(datoid: u32, slot: &str) {
                 .select(
                     "SELECT pg_drop_replication_slot($1)",
                     None,
-                    Some(vec![(PgBuiltInOids::TEXTOID.oid(), slot.into_datum())]),
+                    &[arg(slot, PgBuiltInOids::TEXTOID.oid())],
                 )
                 .map(|_| ())
         })
@@ -5777,7 +5824,7 @@ fn drop_decode_slot(slot: &str) {
             "SELECT EXISTS(SELECT 1 FROM pg_replication_slots \
              WHERE slot_name = $1 AND plugin = 'supacache_keys' AND NOT active \
                AND database = current_database())",
-            vec![(PgBuiltInOids::TEXTOID.oid(), slot.into_datum())],
+            vec![arg(slot, PgBuiltInOids::TEXTOID.oid())],
         )
         .ok()
         .flatten()
@@ -5792,7 +5839,7 @@ fn drop_decode_slot(slot: &str) {
                 .select(
                     "SELECT pg_drop_replication_slot($1)",
                     None,
-                    Some(vec![(PgBuiltInOids::TEXTOID.oid(), slot.into_datum())]),
+                    &[arg(slot, PgBuiltInOids::TEXTOID.oid())],
                 )
                 .map(|_| ())
         })
@@ -5810,9 +5857,10 @@ fn drop_decode_slot(slot: &str) {
 
 #[no_mangle]
 #[pg_guard]
-pub extern "C" fn pg_keyspace_invalidation_main(arg: pg_sys::Datum) {
+pub extern "C-unwind" fn pg_keyspace_invalidation_main(arg: pg_sys::Datum) {
     BackgroundWorker::attach_signal_handlers(SignalWakeFlags::SIGTERM | SignalWakeFlags::SIGHUP);
-    let k = unsafe { i32::from_polymorphic_datum(arg, false, pg_sys::INT4OID) }.unwrap_or(0) as usize;
+    let k =
+        unsafe { i32::from_polymorphic_datum(arg, false, pg_sys::INT4OID) }.unwrap_or(0) as usize;
 
     // Claim the pool slot BEFORE choosing a database, so two workers cannot both
     // take a turn and then both drain one database's slot -- which the store's
@@ -6094,7 +6142,7 @@ fn drop_expired_partitions(now_bucket: i64) -> i64 {
                  JOIN pg_namespace n ON n.oid = p.relnamespace \
                  WHERE n.nspname='supacache' AND p.relname='kv_ttl'",
                 None,
-                None,
+                &[],
             )?;
             for row in t {
                 if let Some(name) = row.get::<String>(1)? {
@@ -6261,18 +6309,17 @@ fn load_registrations_spi() -> i64 {
             "SELECT to_regclass(r.tbl)::oid, r.attnums FROM supacache.rowcache_reg r \
              WHERE to_regclass(r.tbl) IS NOT NULL",
             None,
-            None,
+            &[],
         ) {
             Ok(t) => t,
             Err(_) => return out,
         };
         for row in t {
-            if let (Ok(Some(oid)), Ok(Some(atts))) = (
-                row.get::<pg_sys::Oid>(1),
-                row.get::<Vec<i16>>(2),
-            ) {
+            if let (Ok(Some(oid)), Ok(Some(atts))) =
+                (row.get::<pg_sys::Oid>(1), row.get::<Vec<i16>>(2))
+            {
                 if !atts.is_empty() {
-                    out.push((oid.as_u32(), atts));
+                    out.push((oid.to_u32(), atts));
                 }
             }
         }
@@ -6281,7 +6328,12 @@ fn load_registrations_spi() -> i64 {
     let mut n = 0i64;
     for (relid, attnums) in rows {
         let packed: Vec<u8> = attnums.iter().flat_map(|a| a.to_le_bytes()).collect();
-        if rowcache_write(&view, &rc_reg_key(relid), || view.set_pinned(&rc_reg_key(relid), &packed), false) {
+        if rowcache_write(
+            &view,
+            &rc_reg_key(relid),
+            || view.set_pinned(&rc_reg_key(relid), &packed),
+            false,
+        ) {
             n += 1;
         }
     }
@@ -6316,7 +6368,7 @@ fn record_topology(running: usize) -> Option<(usize, u32)> {
         let _ = Spi::run_with_args(
             "INSERT INTO supacache.topology(id, workers, updated_at) VALUES (1, $1, now()) \
              ON CONFLICT (id) DO UPDATE SET workers = EXCLUDED.workers, updated_at = now()",
-            Some(vec![(PgBuiltInOids::INT4OID.oid(), (running as i32).into_datum())]),
+            &[arg(running as i32, PgBuiltInOids::INT4OID.oid())],
         );
         match previous {
             Some(p) if p as usize != running && p > 0 => {
@@ -6444,7 +6496,7 @@ unsafe fn classify(
 }
 
 #[pg_guard]
-unsafe extern "C" fn rc_pathlist_hook(
+unsafe extern "C-unwind" fn rc_pathlist_hook(
     root: *mut pg_sys::PlannerInfo,
     rel: *mut pg_sys::RelOptInfo,
     rti: pg_sys::Index,
@@ -6475,15 +6527,14 @@ unsafe extern "C" fn rc_pathlist_hook(
     if parse.is_null() {
         return;
     }
-    if (*parse).commandType != pg_sys::CmdType::CMD_SELECT
-        && (*parse).resultRelation as u32 == rti
+    if (*parse).commandType != pg_sys::CmdType::CMD_SELECT && (*parse).resultRelation as u32 == rti
     {
         return;
     }
     if !pg_sys::get_parse_rowmark(parse, rti).is_null() {
         return;
     }
-    let relid_u32 = (*rte).relid.as_u32();
+    let relid_u32 = (*rte).relid.to_u32();
     let view = match rowcache_view() {
         Some(v) => v,
         None => return,
@@ -6510,7 +6561,8 @@ unsafe extern "C" fn rc_pathlist_hook(
         return;
     }
 
-    let cpath = pg_sys::palloc0(std::mem::size_of::<pg_sys::CustomPath>()) as *mut pg_sys::CustomPath;
+    let cpath =
+        pg_sys::palloc0(std::mem::size_of::<pg_sys::CustomPath>()) as *mut pg_sys::CustomPath;
     (*cpath).path.type_ = pg_sys::NodeTag::T_CustomPath;
     (*cpath).path.pathtype = pg_sys::NodeTag::T_CustomScan;
     (*cpath).path.parent = rel;
@@ -6559,7 +6611,7 @@ unsafe extern "C" fn rc_pathlist_hook(
 }
 
 #[pg_guard]
-unsafe extern "C" fn rc_plan(
+unsafe extern "C-unwind" fn rc_plan(
     _root: *mut pg_sys::PlannerInfo,
     rel: *mut pg_sys::RelOptInfo,
     best_path: *mut pg_sys::CustomPath,
@@ -6567,7 +6619,8 @@ unsafe extern "C" fn rc_plan(
     clauses: *mut pg_sys::List,
     custom_plans: *mut pg_sys::List,
 ) -> *mut pg_sys::Plan {
-    let cscan = pg_sys::palloc0(std::mem::size_of::<pg_sys::CustomScan>()) as *mut pg_sys::CustomScan;
+    let cscan =
+        pg_sys::palloc0(std::mem::size_of::<pg_sys::CustomScan>()) as *mut pg_sys::CustomScan;
     (*cscan).scan.plan.type_ = pg_sys::NodeTag::T_CustomScan;
     (*cscan).scan.plan.targetlist = tlist;
     // Re-apply the rel's restriction clauses (incl. RLS) above our scan.
@@ -6581,7 +6634,7 @@ unsafe extern "C" fn rc_plan(
 }
 
 #[pg_guard]
-unsafe extern "C" fn rc_create_state(cscan: *mut pg_sys::CustomScan) -> *mut pg_sys::Node {
+unsafe extern "C-unwind" fn rc_create_state(cscan: *mut pg_sys::CustomScan) -> *mut pg_sys::Node {
     let st = pg_sys::palloc0(std::mem::size_of::<RcScanState>()) as *mut RcScanState;
     (*st).css.ss.ps.type_ = pg_sys::NodeTag::T_CustomScanState;
     (*st).css.methods = &RC_EXEC_METHODS.0;
@@ -6615,7 +6668,7 @@ unsafe extern "C" fn rc_create_state(cscan: *mut pg_sys::CustomScan) -> *mut pg_
 }
 
 #[pg_guard]
-unsafe extern "C" fn rc_begin(
+unsafe extern "C-unwind" fn rc_begin(
     node: *mut pg_sys::CustomScanState,
     _estate: *mut pg_sys::EState,
     _eflags: core::ffi::c_int,
@@ -6624,17 +6677,15 @@ unsafe extern "C" fn rc_begin(
 }
 
 #[pg_guard]
-unsafe extern "C" fn rc_exec(node: *mut pg_sys::CustomScanState) -> *mut pg_sys::TupleTableSlot {
-    pg_sys::ExecScan(
-        &mut (*node).ss,
-        Some(rc_access),
-        Some(rc_recheck),
-    )
+unsafe extern "C-unwind" fn rc_exec(
+    node: *mut pg_sys::CustomScanState,
+) -> *mut pg_sys::TupleTableSlot {
+    pg_sys::ExecScan(&mut (*node).ss, Some(rc_access), Some(rc_recheck))
 }
 
 /// Access method: return the cached row once (raw), then an empty slot to end.
 #[pg_guard]
-unsafe extern "C" fn rc_access(ss: *mut pg_sys::ScanState) -> *mut pg_sys::TupleTableSlot {
+unsafe extern "C-unwind" fn rc_access(ss: *mut pg_sys::ScanState) -> *mut pg_sys::TupleTableSlot {
     let st = ss as *mut RcScanState;
     let slot = (*ss).ss_ScanTupleSlot;
     if (*st).done {
@@ -6642,7 +6693,7 @@ unsafe extern "C" fn rc_access(ss: *mut pg_sys::ScanState) -> *mut pg_sys::Tuple
     }
     (*st).done = true;
     let rel = (*ss).ss_currentRelation;
-    let relid = (*rel).rd_id.as_u32();
+    let relid = (*rel).rd_id.to_u32();
     let view = match rowcache_view() {
         Some(v) => v,
         None => return pg_sys::ExecClearTuple(slot),
@@ -6718,7 +6769,12 @@ unsafe extern "C" fn rc_access(ss: *mut pg_sys::ScanState) -> *mut pg_sys::Tuple
                         // THE #127 CRASH SITE. This runs in an ordinary backend,
                         // and every backend that misses reaches it, so without
                         // the lock this is N concurrent writers into one arena.
-                        rowcache_write(&view, &rc_key(relid, pk), || view.set(&rc_key(relid, pk), &raw, 0), false);
+                        rowcache_write(
+                            &view,
+                            &rc_key(relid, pk),
+                            || view.set(&rc_key(relid, pk), &raw, 0),
+                            false,
+                        );
                     }
                     fallback = raw;
                     &fallback[..]
@@ -6731,7 +6787,8 @@ unsafe extern "C" fn rc_access(ss: *mut pg_sys::ScanState) -> *mut pg_sys::Tuple
     let n = bytes.len();
     let buf = pg_sys::palloc(n) as *mut u8;
     std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf, n);
-    let ht = pg_sys::palloc0(std::mem::size_of::<pg_sys::HeapTupleData>()) as *mut pg_sys::HeapTupleData;
+    let ht =
+        pg_sys::palloc0(std::mem::size_of::<pg_sys::HeapTupleData>()) as *mut pg_sys::HeapTupleData;
     (*ht).t_len = n as u32;
     (*ht).t_data = buf as *mut pg_sys::HeapTupleHeaderData;
     (*ht).t_tableOid = (*rel).rd_id;
@@ -6742,7 +6799,7 @@ unsafe extern "C" fn rc_access(ss: *mut pg_sys::ScanState) -> *mut pg_sys::Tuple
 }
 
 #[pg_guard]
-unsafe extern "C" fn rc_recheck(
+unsafe extern "C-unwind" fn rc_recheck(
     _ss: *mut pg_sys::ScanState,
     _slot: *mut pg_sys::TupleTableSlot,
 ) -> bool {
@@ -6750,10 +6807,10 @@ unsafe extern "C" fn rc_recheck(
 }
 
 #[pg_guard]
-unsafe extern "C" fn rc_end(_node: *mut pg_sys::CustomScanState) {}
+unsafe extern "C-unwind" fn rc_end(_node: *mut pg_sys::CustomScanState) {}
 
 #[pg_guard]
-unsafe extern "C" fn rc_rescan(node: *mut pg_sys::CustomScanState) {
+unsafe extern "C-unwind" fn rc_rescan(node: *mut pg_sys::CustomScanState) {
     (node as *mut RcScanState).as_mut().unwrap().done = false;
 }
 
@@ -6870,8 +6927,7 @@ unsafe fn fetch_row_and_pk(
         // vacuumed. Flatten the tuple so every value is inline and the cached
         // bytes are fully self-contained. `toast_flatten_tuple` pulls in the
         // external values while leaving cheap inline-compressed ones as-is.
-        let has_external =
-            (*(*tup).t_data).t_infomask & pg_sys::HEAP_HASEXTERNAL as u16 != 0;
+        let has_external = (*(*tup).t_data).t_infomask & pg_sys::HEAP_HASEXTERNAL as u16 != 0;
         let flat = if has_external {
             toast_flatten_tuple(tup, tupdesc)
         } else {
@@ -6906,7 +6962,11 @@ unsafe fn fetch_row_and_pk(
         }
         // A NULL pk column cannot identify a row; report it the way an absent
         // canonical pk has always been reported, so callers treat it as "gone".
-        let canon = if any_null { Vec::new() } else { compose_pk(&parts) };
+        let canon = if any_null {
+            Vec::new()
+        } else {
+            compose_pk(&parts)
+        };
         Some((buf, canon))
     } else {
         None
@@ -6945,7 +7005,12 @@ unsafe fn rowcache_refill_locked(relid: pg_sys::Oid, pk_lookup: &[u8]) -> Refill
     }
     match fetch_row_and_pk(&meta, &parts, false) {
         Some((raw, canon)) if !canon.is_empty() => {
-            rowcache_write(&view, &rc_key(relid.as_u32(), &canon), || view.set(&rc_key(relid.as_u32(), &canon), &raw, 0), false);
+            rowcache_write(
+                &view,
+                &rc_key(relid.to_u32(), &canon),
+                || view.set(&rc_key(relid.to_u32(), &canon), &raw, 0),
+                false,
+            );
             Refill::Stored
         }
         _ => Refill::Gone,
@@ -6998,7 +7063,7 @@ fn reg_attnums(relid: u32) -> Option<Vec<i16>> {
 }
 
 unsafe fn rowcache_reg_meta(relid: pg_sys::Oid) -> Option<RegMeta> {
-    let attnums = reg_attnums(relid.as_u32())?;
+    let attnums = reg_attnums(relid.to_u32())?;
     rowcache_meta_for_attnums(relid, &attnums)
 }
 
@@ -7031,11 +7096,15 @@ unsafe fn rowcache_meta_for_attnums(relid: pg_sys::Oid, attnums: &[i16]) -> Opti
     }
     let rel_q = get_one_ro_args::<String>(
         "SELECT $1::regclass::text",
-        vec![(PgBuiltInOids::OIDOID.oid(), relid.into_datum())],
+        vec![arg(relid, PgBuiltInOids::OIDOID.oid())],
     )
     .ok()
     .flatten()?;
-    Some(RegMeta { cols, typenames, rel_q })
+    Some(RegMeta {
+        cols,
+        typenames,
+        rel_q,
+    })
 }
 
 // ---- the SQL surface: in-backend shared-memory reads/writes ---------
@@ -7365,9 +7434,7 @@ mod supacache {
         // callers and with nothing else: no slot worker ever produces into the
         // rings this lane uses.
         unsafe { pg_sys::LWLockAcquire(lock, pg_sys::LWLockMode::LW_EXCLUSIVE) };
-        let n = bus.publish_external(scoped.as_bytes(), message, |p, c| {
-            server::glob_match(p, c)
-        });
+        let n = bus.publish_external(scoped.as_bytes(), message, |p, c| server::glob_match(p, c));
         unsafe { pg_sys::LWLockRelease(lock) };
         n.unwrap_or(0) as i64
     }
@@ -7407,12 +7474,12 @@ mod supacache {
         };
         let lock = PS_EXT_LOCK.load(Ordering::Acquire);
         if lock.is_null() {
-            error!("supacache.publish_relayed(): the pub/sub bus is not initialised in this cluster");
+            error!(
+                "supacache.publish_relayed(): the pub/sub bus is not initialised in this cluster"
+            );
         }
         unsafe { pg_sys::LWLockAcquire(lock, pg_sys::LWLockMode::LW_EXCLUSIVE) };
-        let n = bus.publish_external(channel.as_bytes(), message, |p, c| {
-            server::glob_match(p, c)
-        });
+        let n = bus.publish_external(channel.as_bytes(), message, |p, c| server::glob_match(p, c));
         unsafe { pg_sys::LWLockRelease(lock) };
         n.unwrap_or(0) as i64
     }
@@ -7500,7 +7567,10 @@ mod supacache {
                 .filter(|p| *p > 0)
                 .map(|p| crc16::slots_moved(p as usize, running))
                 .unwrap_or(0);
-            (Some(m as i32), Some(m as f64 * 100.0 / crc16::NUM_SLOTS as f64))
+            (
+                Some(m as i32),
+                Some(m as f64 * 100.0 / crc16::NUM_SLOTS as f64),
+            )
         };
         // What a resize from the recorded count to the running one would do to
         // keys a client has to find again. Always true under slot addressing:
@@ -7510,7 +7580,14 @@ mod supacache {
             _ => true,
         };
         let addressing = if owner_mode { "owner" } else { "slot" }.to_string();
-        TableIterator::once((recorded, running as i32, moved, pct, addressing, resize_safe))
+        TableIterator::once((
+            recorded,
+            running as i32,
+            moved,
+            pct,
+            addressing,
+            resize_safe,
+        ))
     }
 
     /// The slot range and RESP port of every shared-nothing slot worker.
@@ -7597,14 +7674,18 @@ mod supacache {
     #[pg_extern]
     fn undurable_rows() -> TableIterator<
         'static,
-        (name!(key_prefix, String), name!(rows, i64), name!(bytes, i64)),
+        (
+            name!(key_prefix, String),
+            name!(rows, i64),
+            name!(bytes, i64),
+        ),
     > {
         let mut agg: HashMap<String, (i64, i64)> = HashMap::new();
         if table_exists("supacache.kv") {
             let policy = ks_policy_lossy();
             let _ = Spi::connect(|client| -> Result<(), pgrx::spi::Error> {
-                let mut cur = client
-                    .try_open_cursor("SELECT key, length(val) FROM supacache.kv", None)?;
+                let mut cur =
+                    client.try_open_cursor("SELECT key, length(val) FROM supacache.kv", &[])?;
                 loop {
                     let tup = cur.fetch(RECOVER_BATCH as _)?;
                     if tup.is_empty() {
@@ -7661,7 +7742,7 @@ mod supacache {
         let mut victims: Vec<Vec<u8>> = Vec::new();
         let mut total = 0i64;
         let _ = Spi::connect(|client| -> Result<(), pgrx::spi::Error> {
-            let mut cur = client.try_open_cursor("SELECT key FROM supacache.kv", None)?;
+            let mut cur = client.try_open_cursor("SELECT key FROM supacache.kv", &[])?;
             loop {
                 let tup = cur.fetch(RECOVER_BATCH as _)?;
                 if tup.is_empty() {
@@ -7687,17 +7768,14 @@ mod supacache {
             );
             return 0;
         }
-        let deleted = Spi::connect(|mut client| {
+        let deleted = Spi::connect_mut(|client| {
             let mut n: i64 = 0;
             for chunk in victims.chunks(1000) {
                 let keys: Vec<Vec<u8>> = chunk.to_vec();
                 let r = client.update(
                     "DELETE FROM supacache.kv WHERE key = ANY($1::bytea[])",
                     None,
-                    Some(vec![(
-                        PgOid::BuiltIn(PgBuiltInOids::BYTEAARRAYOID),
-                        keys.into_datum(),
-                    )]),
+                    &[arg(keys, PgOid::BuiltIn(PgBuiltInOids::BYTEAARRAYOID))],
                 );
                 match r {
                     Ok(t) => n += t.len() as i64,
@@ -7756,7 +7834,7 @@ mod supacache {
             let mut plan: Vec<(Vec<u8>, i32)> = Vec::new();
             let _ = Spi::connect(|client| -> Result<(), pgrx::spi::Error> {
                 let mut cur = client
-                    .try_open_cursor(&format!("SELECT key, owner FROM supacache.{table}"), None)?;
+                    .try_open_cursor(&format!("SELECT key, owner FROM supacache.{table}"), &[])?;
                 loop {
                     let tup = cur.fetch(RECOVER_BATCH as _)?;
                     if tup.is_empty() {
@@ -7779,7 +7857,7 @@ mod supacache {
             if plan.is_empty() {
                 continue;
             }
-            let n = Spi::connect(|mut client| {
+            let n = Spi::connect_mut(|client| {
                 let mut n: i64 = 0;
                 for chunk in plan.chunks(1000) {
                     let keys: Vec<Vec<u8>> = chunk.iter().map(|(k, _)| k.clone()).collect();
@@ -7791,10 +7869,10 @@ mod supacache {
                              WHERE t.key = u.key"
                         ),
                         None,
-                        Some(vec![
-                            (PgOid::BuiltIn(PgBuiltInOids::BYTEAARRAYOID), keys.into_datum()),
-                            (PgOid::BuiltIn(PgBuiltInOids::INT4ARRAYOID), owners.into_datum()),
-                        ]),
+                        &[
+                            arg(keys, PgOid::BuiltIn(PgBuiltInOids::BYTEAARRAYOID)),
+                            arg(owners, PgOid::BuiltIn(PgBuiltInOids::INT4ARRAYOID)),
+                        ],
                     );
                     match r {
                         Ok(t) => n += t.len() as i64,
@@ -7817,7 +7895,7 @@ mod supacache {
             let _ = Spi::run_with_args(
                 "INSERT INTO supacache.topology(id, workers, updated_at) VALUES (1, $1, now()) \
                  ON CONFLICT (id) DO UPDATE SET workers = EXCLUDED.workers, updated_at = now()",
-                Some(vec![(PgBuiltInOids::INT4OID.oid(), workers.into_datum())]),
+                &[arg(workers, PgBuiltInOids::INT4OID.oid())],
             );
         }
         log!(
@@ -7926,7 +8004,7 @@ mod supacache {
         // xid-ok: register path, the same call writes the registration
         let relid = match Spi::get_one_with_args::<pg_sys::Oid>(
             "SELECT $1::regclass::oid",
-            vec![(PgBuiltInOids::TEXTOID.oid(), tbl.into_datum())],
+            &[arg(tbl, PgBuiltInOids::TEXTOID.oid())],
         ) {
             Ok(Some(o)) => o,
             _ => return false,
@@ -7945,9 +8023,9 @@ mod supacache {
         let ok_pk = Spi::get_one_with_args::<bool>(
             "SELECT EXISTS (SELECT 1 FROM pg_index i WHERE i.indrelid = $1 \
                AND i.indisprimary AND i.indnkeyatts = 1 AND i.indkey[0] = $2)",
-            vec![
-                (PgBuiltInOids::OIDOID.oid(), relid.into_datum()),
-                (PgBuiltInOids::INT2OID.oid(), (pk_attnum as i16).into_datum()),
+            &[
+                arg(relid, PgBuiltInOids::OIDOID.oid()),
+                arg(pk_attnum as i16, PgBuiltInOids::INT2OID.oid()),
             ],
         )
         .ok()
@@ -7972,7 +8050,7 @@ mod supacache {
         // xid-ok: register path, the same call writes the registration
         let relid = match Spi::get_one_with_args::<pg_sys::Oid>(
             "SELECT $1::regclass::oid",
-            vec![(PgBuiltInOids::TEXTOID.oid(), tbl.into_datum())],
+            &[arg(tbl, PgBuiltInOids::TEXTOID.oid())],
         ) {
             Ok(Some(o)) => o,
             _ => return false,
@@ -7987,7 +8065,7 @@ mod supacache {
             "SELECT array_agg(k ORDER BY k)::smallint[] \
              FROM pg_index i, unnest(i.indkey[0:i.indnkeyatts-1]) k \
              WHERE i.indrelid = $1 AND i.indisprimary AND k > 0",
-            vec![(PgBuiltInOids::OIDOID.oid(), relid.into_datum())],
+            &[arg(relid, PgBuiltInOids::OIDOID.oid())],
         ) {
             Ok(Some(v)) if !v.is_empty() => v,
             _ => return false, // no primary key, or one over a system column
@@ -8082,7 +8160,7 @@ mod supacache {
         // than one that is loaded and not recorded.
         let recorded = Spi::run_with_args(
             // Schema-qualified explicitly. `$1::regclass::text` renders
-            // relative to the *writer's* search_path, so a table registered as
+            // relative to the *writer's* search_path, &so a table registered as
             // `public.reg` comes back as bare `reg` -- which a reload running
             // under a different search_path could fail to resolve, or resolve
             // to a different table of the same name in another schema.
@@ -8090,17 +8168,22 @@ mod supacache {
              SELECT format('%I.%I', n.nspname, c.relname), $2 \
              FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.oid = $1 \
              ON CONFLICT (tbl) DO UPDATE SET attnums = EXCLUDED.attnums, registered_at = now()",
-            Some(vec![
-                (PgBuiltInOids::OIDOID.oid(), relid.into_datum()),
-                (PgBuiltInOids::INT2ARRAYOID.oid(), attnums.to_vec().into_datum()),
-            ]),
+            &[
+                arg(relid, PgBuiltInOids::OIDOID.oid()),
+                arg(attnums.to_vec(), PgBuiltInOids::INT2ARRAYOID.oid()),
+            ],
         )
         .is_ok();
         if !recorded {
             return false;
         }
         let packed: Vec<u8> = attnums.iter().flat_map(|a| a.to_le_bytes()).collect();
-        if !rowcache_write(&view, &rc_reg_key(relid.as_u32()), || view.set_pinned(&rc_reg_key(relid.as_u32()), &packed), false) {
+        if !rowcache_write(
+            &view,
+            &rc_reg_key(relid.to_u32()),
+            || view.set_pinned(&rc_reg_key(relid.to_u32()), &packed),
+            false,
+        ) {
             return false;
         }
         // Read it back rather than trusting the write. set_pinned already
@@ -8109,7 +8192,7 @@ mod supacache {
         // window rather than closing it -- a reinit one instruction later still
         // loses the entry -- which is why the catalogue above is the real fix
         // and this is only the fast failure.
-        reg_attnums(relid.as_u32()).is_some()
+        reg_attnums(relid.to_u32()).is_some()
     }
 
     /// Which pk columns a table is registered with, ascending by attnum. Empty
@@ -8118,12 +8201,12 @@ mod supacache {
     fn rowcache_registration(tbl: &str) -> Vec<String> {
         let relid = match get_one_ro_args::<pg_sys::Oid>(
             "SELECT $1::regclass::oid",
-            vec![(PgBuiltInOids::TEXTOID.oid(), tbl.into_datum())],
+            vec![arg(tbl, PgBuiltInOids::TEXTOID.oid())],
         ) {
             Ok(Some(o)) => o,
             _ => return Vec::new(),
         };
-        let attnums = match reg_attnums(relid.as_u32()) {
+        let attnums = match reg_attnums(relid.to_u32()) {
             Some(a) => a,
             None => return Vec::new(),
         };
@@ -8140,7 +8223,7 @@ mod supacache {
         // xid-ok: unregister path, the same call writes
         let relid = match Spi::get_one_with_args::<pg_sys::Oid>(
             "SELECT $1::regclass::oid",
-            vec![(PgBuiltInOids::TEXTOID.oid(), tbl.into_datum())],
+            &[arg(tbl, PgBuiltInOids::TEXTOID.oid())],
         ) {
             Ok(Some(o)) => o,
             _ => return false,
@@ -8151,10 +8234,17 @@ mod supacache {
             "DELETE FROM supacache.rowcache_reg WHERE tbl = (\
                SELECT format('%I.%I', n.nspname, c.relname) FROM pg_class c \
                JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.oid = $1)",
-            Some(vec![(PgBuiltInOids::OIDOID.oid(), relid.into_datum())]),
+            &[arg(relid, PgBuiltInOids::OIDOID.oid())],
         );
         let dropped = rowcache_view()
-            .map(|v| rowcache_write(&v, &rc_reg_key(relid.as_u32()), || v.del(&rc_reg_key(relid.as_u32())), false))
+            .map(|v| {
+                rowcache_write(
+                    &v,
+                    &rc_reg_key(relid.to_u32()),
+                    || v.del(&rc_reg_key(relid.to_u32())),
+                    false,
+                )
+            })
             .unwrap_or(false);
         // Tell the directory straight away when that was the last one, rather
         // than waiting for a pool worker's next probe to notice. Retiring a
@@ -8199,7 +8289,7 @@ mod supacache {
         // xid-ok: put path, the same call writes the cache entry
         let relid = match Spi::get_one_with_args::<pg_sys::Oid>(
             "SELECT $1::regclass::oid",
-            vec![(PgBuiltInOids::TEXTOID.oid(), tbl.into_datum())],
+            &[arg(tbl, PgBuiltInOids::TEXTOID.oid())],
         ) {
             Ok(Some(o)) => o,
             _ => return false,
@@ -8220,8 +8310,8 @@ mod supacache {
                     if let Some(view) = rowcache_view() {
                         return rowcache_write(
                             &view,
-                            &rc_key(relid.as_u32(), &canon),
-                            || view.set(&rc_key(relid.as_u32(), &canon), &raw, 0),
+                            &rc_key(relid.to_u32(), &canon),
+                            || view.set(&rc_key(relid.to_u32(), &canon), &raw, 0),
                             false,
                         );
                     }
@@ -8244,7 +8334,7 @@ mod supacache {
         // xid-ok: put path, the same call writes the cache entry
         let relid = match Spi::get_one_with_args::<pg_sys::Oid>(
             "SELECT $1::regclass::oid",
-            vec![(PgBuiltInOids::TEXTOID.oid(), tbl.into_datum())],
+            &[arg(tbl, PgBuiltInOids::TEXTOID.oid())],
         ) {
             Ok(Some(o)) => o,
             _ => return false,
@@ -8264,7 +8354,12 @@ mod supacache {
             match fetch_row_and_pk(&meta, &parts, false) {
                 Some((raw, canon)) if !canon.is_empty() => rowcache_view()
                     .map(|v| {
-                        rowcache_write(&v, &rc_key(relid.as_u32(), &canon), || v.set(&rc_key(relid.as_u32(), &canon), &raw, 0), false)
+                        rowcache_write(
+                            &v,
+                            &rc_key(relid.to_u32(), &canon),
+                            || v.set(&rc_key(relid.to_u32(), &canon), &raw, 0),
+                            false,
+                        )
                     })
                     .unwrap_or(false),
                 _ => false,
@@ -8278,7 +8373,7 @@ mod supacache {
     fn rowcache_cached_pk_has_external(tbl: &str, pk: Vec<Option<String>>) -> Option<bool> {
         let relid = get_one_ro_args::<pg_sys::Oid>(
             "SELECT $1::regclass::oid",
-            vec![(PgBuiltInOids::TEXTOID.oid(), tbl.into_datum())],
+            vec![arg(tbl, PgBuiltInOids::TEXTOID.oid())],
         )
         .ok()
         .flatten()?;
@@ -8287,7 +8382,7 @@ mod supacache {
             .map(|p| p.unwrap_or_default().into_bytes())
             .collect();
         let view = rowcache_view()?;
-        match view.get(&rc_key(relid.as_u32(), &compose_pk(&parts))) {
+        match view.get(&rc_key(relid.to_u32(), &compose_pk(&parts))) {
             Lookup::Hit(bytes)
                 if bytes.len() >= std::mem::size_of::<pg_sys::HeapTupleHeaderData>() =>
             {
@@ -8308,14 +8403,16 @@ mod supacache {
     fn rowcache_cached_has_external(tbl: &str, pk: AnyElement) -> Option<bool> {
         let relid = get_one_ro_args::<pg_sys::Oid>(
             "SELECT $1::regclass::oid",
-            vec![(PgBuiltInOids::TEXTOID.oid(), tbl.into_datum())],
+            vec![arg(tbl, PgBuiltInOids::TEXTOID.oid())],
         )
         .ok()
         .flatten()?;
         let view = rowcache_view()?;
         let canon = unsafe { canon_pk(pk.oid(), pk.datum()) };
-        match view.get(&rc_key(relid.as_u32(), &canon)) {
-            Lookup::Hit(bytes) if bytes.len() >= std::mem::size_of::<pg_sys::HeapTupleHeaderData>() => {
+        match view.get(&rc_key(relid.to_u32(), &canon)) {
+            Lookup::Hit(bytes)
+                if bytes.len() >= std::mem::size_of::<pg_sys::HeapTupleHeaderData>() =>
+            {
                 let hdr = bytes.as_ptr() as *const pg_sys::HeapTupleHeaderData;
                 let infomask = unsafe { (*hdr).t_infomask };
                 Some(infomask & pg_sys::HEAP_HASEXTERNAL as u16 != 0)
@@ -8382,7 +8479,8 @@ mod supacache {
             age,
             rcdb_stale_us() / 1000,
             datname,
-            me.map(|s| s.slot_lost.load(Ordering::Acquire) != 0).unwrap_or(false),
+            me.map(|s| s.slot_lost.load(Ordering::Acquire) != 0)
+                .unwrap_or(false),
             rcdb_participating() as i64,
         ))
     }
@@ -8488,7 +8586,8 @@ mod supacache {
             // would report a fraction of the cache as the whole of it -- an
             // arena that looks 8x too small, a hit rate computed from an eighth
             // of the traffic, and `data_used` that never approaches `data_cap`.
-            let (mut entries, mut hits, mut misses, mut used, mut cap) = (0i64, 0i64, 0i64, 0i64, 0i64);
+            let (mut entries, mut hits, mut misses, mut used, mut cap) =
+                (0i64, 0i64, 0i64, 0i64, 0i64);
             for p in 0..view.num_partitions() {
                 let s = view.stats(p);
                 entries += s.entries as i64;
@@ -8653,10 +8752,8 @@ mod supacache {
                 None => continue,
             };
             for (scope, bytes, entries) in store.tenant_usage() {
-                let name = String::from_utf8_lossy(
-                    scope.strip_suffix(b":").unwrap_or(&scope),
-                )
-                .into_owned();
+                let name = String::from_utf8_lossy(scope.strip_suffix(b":").unwrap_or(&scope))
+                    .into_owned();
                 match agg.iter_mut().find(|(n, _, _)| *n == name) {
                     Some(e) => {
                         e.1 += bytes as i64;
@@ -8802,11 +8899,9 @@ mod supacache {
         // bare number in the GUC's own unit ("32" for 32MB, "-1" for unbounded),
         // and a column reading "32" tells an operator nothing about what it is
         // 32 of. This is the one place the value is shown to a person.
-        let keep = get_one_ro::<String>(
-            "SELECT current_setting('max_slot_wal_keep_size')",
-        )
-        .ok()
-        .flatten();
+        let keep = get_one_ro::<String>("SELECT current_setting('max_slot_wal_keep_size')")
+            .ok()
+            .flatten();
         let found: Vec<_> = Spi::connect(|client| {
             let mut out = Vec::new();
             let t = match client.select(
@@ -8821,7 +8916,7 @@ mod supacache {
                  WHERE s.plugin = 'supacache_keys' AND s.slot_name LIKE $1 \
                  ORDER BY d.datname",
                 None,
-                Some(vec![(PgBuiltInOids::TEXTOID.oid(), prefix.into_datum())]),
+                &[arg(prefix, PgBuiltInOids::TEXTOID.oid())],
             ) {
                 Ok(t) => t,
                 Err(_) => return out,
@@ -8844,7 +8939,16 @@ mod supacache {
         });
         for (oid, name, slot, active, status, flush, restart, cur, lag, retained) in found {
             rows.push((
-                oid, name, slot, active, status, flush, restart, cur, lag, retained,
+                oid,
+                name,
+                slot,
+                active,
+                status,
+                flush,
+                restart,
+                cur,
+                lag,
+                retained,
                 keep.clone(),
             ));
         }
@@ -8858,10 +8962,8 @@ mod supacache {
     /// segment the invalidation worker has not refilled yet. Rows for those
     /// tables are not being cached, and nothing else reports it.
     #[pg_extern]
-    fn rowcache_registration_status() -> TableIterator<
-        'static,
-        (name!(registered, i64), name!(loaded, bool)),
-    > {
+    fn rowcache_registration_status(
+    ) -> TableIterator<'static, (name!(registered, i64), name!(loaded, bool))> {
         // to_regclass in a SEPARATE statement, because Postgres resolves
         // relations when it parses, before it evaluates anything: a CASE with
         // the table named in the unreachable branch still fails with

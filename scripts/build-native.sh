@@ -30,7 +30,7 @@ KEYSPACE_DIR="${REPO_ROOT}/extensions/pg_keyspace"
 # The pgrx version pg_keyspace is written against. It is not a floor: cargo-pgrx
 # refuses to build a crate pinned to a different pgrx, so this tracks the
 # `pgrx = "=x.y.z"` in extensions/pg_keyspace/extension/Cargo.toml exactly.
-PGRX_VERSION="${PGRX_VERSION:-0.12.9}"
+PGRX_VERSION="${PGRX_VERSION:-0.20.1}"
 
 # Every Debian/Ubuntu package a Linux build needs, here and nowhere else (CI runs this script).
 # bison and flex because PostgreSQL's configure refuses to run without them; git and curl
@@ -81,7 +81,7 @@ Environment overrides:
   INSTALL_PREFIX    Installation prefix inside archive (default: /usr/local/supatype-pg)
   BUILD_DIR         Scratch directory for source and build (default: ./pg-build)
   JOBS              Parallel make jobs (default: auto-detected)
-  PGRX_VERSION      cargo-pgrx version for pg_keyspace (default: 0.12.9)
+  PGRX_VERSION      cargo-pgrx version for pg_keyspace (default: 0.20.1)
   (The upstream extension pins and their overrides are in build-native-extensions.sh.)
 EOF
 }

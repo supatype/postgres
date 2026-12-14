@@ -22,7 +22,7 @@ on:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
-  PGRX_VERSION: '0.12.9'
+  PGRX_VERSION: '0.20.1'
 
 jobs:
   # Which half of the repository this commit touched. Fails safe: if the base
@@ -73,8 +73,9 @@ jobs:
   # Postgres; the extension build catches compile breaks in the pgrx crate.
   unit-and-build:
     name: unit tests + extension build (PG${{ matrix.pg }})
-    # 24.04, not latest: on ubuntu-latest (26.04) pgrx 0.12.9 cannot build its bindings, and the
-    # Redis the parity benches compare against is 8.0 rather than 7.0.
+    # 24.04, not latest: on ubuntu-latest (26.04) pgrx 0.12.9 could not build its bindings, and the
+    # Redis the parity benches compare against is 8.0 rather than 7.0. The pin is kept after the
+    # move to pgrx 0.20.1 until 26.04 is proven with it.
     runs-on: ubuntu-24.04
     needs: changes
     strategy:
@@ -363,7 +364,7 @@ jobs:
   # need the optimiser; the release build is covered by the packaging jobs.
   durability-in-postgres:
     name: durability + fault injection (in PG${{ matrix.pg }})
-    runs-on: ubuntu-24.04 # pgrx 0.12.9, as unit-and-build says
+    runs-on: ubuntu-24.04 # pgrx 0.12.9 could not build on 26.04, as unit-and-build says
     needs: changes
     if: needs.changes.outputs.pgks == 'true'
     strategy:
