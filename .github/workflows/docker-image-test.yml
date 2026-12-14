@@ -13,14 +13,18 @@ permissions:
   contents: read
 
 jobs:
-  test:
-    name: Build and test Docker image (PG${{ matrix.pg_major }})
+  # One job per PostgreSQL major, so every leg is built and tested, not just the one that ships.
+  #
+  # GitHub appends a matrix job's values to its check name, so this job reports
+  # `Docker image (17)` and can never produce the exact context the Base Branch Protection ruleset
+  # on develop requires. `test` below is that context.
+  legs:
+    name: Docker image (${{ matrix.pg_major }})
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        # One image is published per major, so each leg is tested, not just built.
         pg_major: ["17"]
     env:
       PG_MAJOR: ${{ matrix.pg_major }}
@@ -981,3 +985,14 @@ jobs:
           docker ps -aq --filter name=ci-orphan | xargs -r docker rm -f
           docker volume rm pg_upgrade_vol || true
           exit 0
+
+  # The context the Base Branch Protection ruleset on develop requires, by exactly that name. It has
+  # no matrix, so its name never changes, and it only runs once every leg above has passed: adding
+  # a major needs no ruleset change, and a failing leg leaves this skipped, which blocks the merge.
+  test:
+    name: Build and test Docker image
+    needs: legs
+    runs-on: ubuntu-latest
+    steps:
+      - name: Every leg passed
+        run: echo "Every PostgreSQL leg built, started, and passed its checks."
