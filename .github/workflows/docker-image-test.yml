@@ -13,10 +13,21 @@ permissions:
   contents: read
 
 jobs:
-  test:
-    name: Build and test Docker image
+  # One job per PostgreSQL major, so every leg is built and tested, not just the one that ships.
+  #
+  # GitHub appends a matrix job's values to its check name, so this job reports
+  # `Docker image (17)` and can never produce the exact context the Base Branch Protection ruleset
+  # on develop requires. `test` below is that context.
+  legs:
+    name: Docker image (${{ matrix.pg_major }})
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        pg_major: ["17"]
+    env:
+      PG_MAJOR: ${{ matrix.pg_major }}
     steps:
       - name: Checkout
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -31,8 +42,10 @@ jobs:
           file: Dockerfile
           load: true
           tags: supatype-postgres:test
-          cache-from: type=gha,scope=test
-          cache-to: type=gha,mode=max,scope=test
+          build-args: |
+            PG_MAJOR=${{ matrix.pg_major }}
+          cache-from: type=gha,scope=test-${{ matrix.pg_major }}
+          cache-to: type=gha,mode=max,scope=test-${{ matrix.pg_major }}
 
       - name: Start container
         run: |
@@ -173,12 +186,12 @@ jobs:
           # `postgres` is oid 10, so run the migration file against one. The
           # stock image also gives `postgres` a password, which the migration
           # must call out.
-          docker run -d --name pg_bootstrap -e POSTGRES_PASSWORD=testpassword postgres:17-bookworm
+          docker run -d --name pg_bootstrap -e POSTGRES_PASSWORD=testpassword postgres:${PG_MAJOR}-bookworm
           # -h 127.0.0.1: the stock entrypoint's init-phase server listens on its
           # socket only, so TCP answering means the real server is up.
           for i in $(seq 1 30); do
             docker exec pg_bootstrap pg_isready -h 127.0.0.1 -U postgres -q 2>/dev/null && break
-            [ "$i" -lt 30 ] || { echo "FAIL: postgres:17-bookworm never came up"; docker logs pg_bootstrap; exit 1; }
+            [ "$i" -lt 30 ] || { echo "FAIL: postgres:${PG_MAJOR}-bookworm never came up"; docker logs pg_bootstrap; exit 1; }
             sleep 2
           done
           docker exec pg_bootstrap psql -U postgres -d postgres -v ON_ERROR_STOP=1 \
@@ -972,3 +985,14 @@ jobs:
           docker ps -aq --filter name=ci-orphan | xargs -r docker rm -f
           docker volume rm pg_upgrade_vol || true
           exit 0
+
+  # The context the Base Branch Protection ruleset on develop requires, by exactly that name. It has
+  # no matrix, so its name never changes, and it only runs once every leg above has passed: adding
+  # a major needs no ruleset change, and a failing leg leaves this skipped, which blocks the merge.
+  test:
+    name: Build and test Docker image
+    needs: legs
+    runs-on: ubuntu-latest
+    steps:
+      - name: Every leg passed
+        run: echo "Every PostgreSQL leg built, started, and passed its checks."

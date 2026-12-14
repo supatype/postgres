@@ -10,8 +10,9 @@
 # Usage (PowerShell):
 #   .\scripts\build-native-windows.ps1 [-OutDir .\dist] [-Msys2Root C:\msys64]
 #
-# The result is <OutDir>\supatype-pg-17-windows-amd64.zip and the unpacked tree beside it in
-# <OutDir>\supatype-pg. To use the tree with `supatype dev`, set
+# The result is <OutDir>\supatype-pg-<major>-windows-amd64.zip and the unpacked tree beside it in
+# <OutDir>\supatype-pg. Set PG_MAJOR to build for another PostgreSQL major; the workflow builds one
+# zip per major. To use the tree with `supatype dev`, set
 # overrides: { postgres_dir: "<OutDir>\\supatype-pg" } in the project's supatype.config.ts.
 # Nothing is written to the CLI's download cache. (This script used to copy the zip into
 # ~/.supatype/cache/postgres/17, a directory the CLI never reads.)
@@ -25,7 +26,15 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
-$ArchiveName = "supatype-pg-17-windows-amd64.zip"
+# The major the archive is named after, and the one PG_VERSION's source builds.
+$PgMajor = if ($env:PG_MAJOR) { $env:PG_MAJOR } else { "17" }
+$PgVersion = if ($env:PG_VERSION) { $env:PG_VERSION } else { "17.2" }
+$env:PG_MAJOR = $PgMajor
+$env:PG_VERSION = $PgVersion
+if ($PgVersion.Split(".")[0] -ne $PgMajor) {
+    throw "PG_MAJOR ($PgMajor) does not match PG_VERSION ($PgVersion): the archive name would be wrong."
+}
+$ArchiveName = "supatype-pg-$PgMajor-windows-amd64.zip"
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 
 $Bash = Join-Path $Msys2Root "usr\bin\bash.exe"

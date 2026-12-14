@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# build-native.sh: build PostgreSQL 17 and every extension the native archives carry, from
+# build-native.sh: build PostgreSQL and every extension the native archives carry, from
 # source, for one Linux or macOS target, and package the result.
 #
 # The build job in .github/workflows/native-archives.yml runs this script for every Linux and
@@ -8,6 +8,9 @@
 # extensions compile; from x86_64 Linux this script cross-compiles Postgres for that target
 # without them.
 #
+# The release builds one archive per PostgreSQL major, and so does this script: PG_MAJOR names
+# the major in the archive (`supatype-pg-17-linux-amd64.tar.gz`), PG_VERSION the source to build.
+#
 # Usage: ./scripts/build-native.sh --target <target> [--ccache] [--stage-only | --package-only]
 # Run with --help for the targets, the options and the environment overrides.
 
@@ -15,6 +18,9 @@ set -euo pipefail
 
 PG_VERSION="${PG_VERSION:-17.2}"
 PG_SHA256="${PG_SHA256:-51d8cdd6a5220fa8c0a3b12f2d0eeb50fcf5e0bdb7b37904a9cdff5cf1e61c36}"
+# Defaults to the major of the source being built, so a plain local run names its archive after
+# the PostgreSQL it built rather than needing both variables set.
+PG_MAJOR="${PG_MAJOR:-${PG_VERSION%%.*}}"
 INSTALL_PREFIX="${INSTALL_PREFIX:-/usr/local/supatype-pg}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -27,7 +33,7 @@ KEYSPACE_DIR="${REPO_ROOT}/extensions/pg_keyspace"
 PGRX_VERSION="${PGRX_VERSION:-0.12.9}"
 
 # Every Debian/Ubuntu package a Linux build needs, here and nowhere else (CI runs this script).
-# bison and flex because PostgreSQL 17's configure refuses to run without them; git and curl
+# bison and flex because PostgreSQL's configure refuses to run without them; git and curl
 # because the sources are fetched; clang and libclang for pgrx's bindgen (pg_keyspace); patchelf
 # to point the archive at the libraries bundled into it; libcurl for pg_net; GEOS, PROJ, libxml2
 # and json-c for PostGIS.
@@ -51,7 +57,7 @@ usage() {
 Usage: $(basename "$0") --target TARGET [--ccache] [--stage-only | --package-only]
 
 Build PostgreSQL ${PG_VERSION} from source and produce a self-contained archive,
-supatype-pg-17-TARGET.tar.gz and its .sha256, in the repository root. The in-repo
+supatype-pg-${PG_MAJOR}-TARGET.tar.gz and its .sha256, in the repository root. The in-repo
 extensions (pg_guard, supatype_mask, pg_keyspace) are bundled, and so are the
 upstream extensions scripts/build-native-extensions.sh pins. pg_keyspace needs a
 Rust toolchain; everything else needs what Step 1 installs (apt or Homebrew).
@@ -71,6 +77,7 @@ Options:
 Environment overrides:
   PG_VERSION        PostgreSQL version to build (default: 17.2)
   PG_SHA256         SHA-256 of its source tarball
+  PG_MAJOR          PostgreSQL major the archive is named after (default: the major of PG_VERSION)
   INSTALL_PREFIX    Installation prefix inside archive (default: /usr/local/supatype-pg)
   BUILD_DIR         Scratch directory for source and build (default: ./pg-build)
   JOBS              Parallel make jobs (default: auto-detected)
@@ -128,7 +135,7 @@ set_paths() {
   STAGE_DIR="${BUILD_DIR}/pg-install"
   STAGE_ROOT="${STAGE_DIR}${INSTALL_PREFIX}"
   PG_CONFIG="${STAGE_ROOT}/bin/pg_config"
-  ARCHIVE_NAME="supatype-pg-17-${TARGET}.tar.gz"
+  ARCHIVE_NAME="supatype-pg-${PG_MAJOR}-${TARGET}.tar.gz"
 }
 
 print_summary() {
@@ -314,7 +321,8 @@ build_keyspace() {
   local pg_major
   pg_major="$("${PG_CONFIG}" --version | awk '{print $2}' | cut -d. -f1)"
   write_pgrx_home "${pg_major}"
-  ( cd "${KEYSPACE_DIR}/extension" && cargo pgrx package --pg-config "${PG_CONFIG}" )
+  ( cd "${KEYSPACE_DIR}/extension" && cargo pgrx package --pg-config "${PG_CONFIG}" \
+      --no-default-features --features "pg${pg_major}" )
   install_keyspace_package "${pg_major}"
   info "supacache_keys"
   build_pgxs "${KEYSPACE_DIR}/plugin"
@@ -360,11 +368,19 @@ build_stage() {
 
 main() {
   parse_args "$@"
+  check_major_matches_source
   detect_host
   set_paths
   print_summary
   if [[ "${PHASE}" != package ]]; then build_stage; fi
   if [[ "${PHASE}" != stage ]]; then package_archive; fi
+}
+
+# A mismatch would name the archive after one major and build another, and the
+# name is how the CLI chooses an archive.
+check_major_matches_source() {
+  [[ "${PG_MAJOR}" == "${PG_VERSION%%.*}" ]] \
+    || die "PG_MAJOR (${PG_MAJOR}) does not match PG_VERSION (${PG_VERSION}); the archive name would be wrong."
 }
 
 main "$@"

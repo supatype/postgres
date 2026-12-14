@@ -1,10 +1,10 @@
 # supatype/postgres
 
-PostgreSQL 17 with a curated set of extensions and security hardening for the [Supatype](https://github.com/supatype/supatype) platform. This is the default Postgres image for **`supatype dev`**, **self-host Compose**, and cloud project databases.
+PostgreSQL with a curated set of extensions and security hardening for the [Supatype](https://github.com/supatype/supatype) platform. This is the default Postgres image for **`supatype dev`**, **self-host Compose**, and cloud project databases.
 
 **Product:** [github.com/supatype](https://github.com/supatype) · **Docs:** [supatype.com/docs](https://www.supatype.com/docs/)
 
-Published as a multi-arch Docker image and native binary archives for all major platforms.
+Published as a multi-arch Docker image and native binary archives for all major platforms. One release ships one image and one set of archives per PostgreSQL major, so `17-20.0.0` is the PostgreSQL 17 build of release `20.0.0`.
 
 ---
 
@@ -16,10 +16,12 @@ docker pull supatype/postgres:17-latest
 
 | Tag | Description |
 |---|---|
-| `17-latest` | Most recent PG17 **release**; moves only when a `vX.Y.Z` tag is published, not on `develop` pushes |
-| `x.y.z` | Pinned, immutable release |
-| `latest` | Alias for the most recent release (same digest as `17-latest`) |
+| `17-latest` | Most recent release's PostgreSQL 17 image; moves only when a release is published, not on `develop` pushes |
+| `17-20.0.0` | Pinned, immutable release: PostgreSQL major, then the product version |
+| `latest` | Alias for `17-latest`, the leg the CLI pins for new projects |
 | `develop` | Latest build from the `develop` branch |
+
+The PostgreSQL major is the first part of every release tag, and the product version is not: `v20.0.0` is the git tag and release, `17-20.0.0` is its image. A release that also ships an 18 leg publishes `18-20.0.0` from the same tag, and `18-latest` moves with it.
 
 Multi-arch: `linux/amd64` and `linux/arm64`.
 
@@ -226,7 +228,7 @@ POSTGRES_DB=app POSTGRES_HOST=/controller/run supatype migrate sync
 ## Repository structure
 
 ```
-Dockerfile                      Main image build (FROM postgres:17-bookworm)
+Dockerfile                      Main image build (FROM postgres:${PG_MAJOR}-bookworm; PG_MAJOR picks the leg)
 config/
   postgresql.conf               PostgreSQL configuration
   pg_hba.conf                   Client authentication rules
@@ -265,9 +267,10 @@ tests/
 
 | Workflow | Trigger | What it does |
 |---|---|---|
-| `build-release.yml` | Push to `main`/`develop`/`release/*`, tag | Builds multi-arch image, pushes to Docker Hub |
-| `docker-image-test.yml` | PRs, push to `develop` | Builds image, verifies extensions load, that migrations apply on both a fresh volume and an existing one, and that `doctor --fix` repairs a migration that never took effect |
-| `native-archives.yml` | Tag push | Builds native PG17 tarballs for all platforms, uploads to CDN and GitHub Release |
+| `release.yml` | Push to `develop` | Opens the release PR from the conventional commits since the last release, and when it merges creates the tag, the GitHub Release, and runs the two publishing workflows below in the same run |
+| `build-release.yml` | The tag `release.yml` creates, or a tag pushed by hand; push to `main`/`develop`/`release/*` | Builds the multi-arch image per PostgreSQL major and publishes `<major>-<version>`, `<major>-latest` and `latest` |
+| `docker-image-test.yml` | PRs, push to `develop` | Builds every PostgreSQL leg's image, verifies extensions load, that migrations apply on both a fresh volume and an existing one, and that `doctor --fix` repairs a migration that never took effect |
+| `native-archives.yml` | The tag `release.yml` creates, or a tag pushed by hand | Builds native archives for all platforms and majors, uploads them plus `latest.json` to the CDN, and attaches them to the GitHub Release |
 | `test-pg-guard.yml` | PRs touching `extensions/pg_guard/**` | Runs pg_guard regression suite |
 | `test-pg-keyspace.yml` | All PRs, push to `main`/`develop` | Unit tests, RESP conformance against a real redis, macOS/kqueue build, and durability + fault injection inside PostgreSQL. No `paths:` filter: two of its checks are required on `develop`, and GitHub never queues a workflow whose path filter misses, so the filtering lives in a `changes` job every other job keys off |
 | `test-supatype-mask.yml` | PRs touching `extensions/supatype_mask/**` | Runs the masking regression suite |
@@ -276,7 +279,7 @@ tests/
 
 ## Native archives
 
-For deployments that run PostgreSQL natively (no Docker), pre-built archives are published on every release to the CDN and attached to GitHub Releases.
+For deployments that run PostgreSQL natively (no Docker), pre-built archives are published on every release to the CDN and attached to GitHub Releases. They are named after the PostgreSQL major, because one release ships more than one:
 
 | Platform | Archive |
 |---|---|
@@ -285,6 +288,8 @@ For deployments that run PostgreSQL natively (no Docker), pre-built archives are
 | macOS Apple Silicon | `supatype-pg-17-darwin-arm64.tar.gz` |
 | macOS Intel | `supatype-pg-17-darwin-amd64.tar.gz` |
 | Windows x64 | `supatype-pg-17-windows-amd64.zip` |
+
+The version is not in the name: every archive lives under `postgres/v<version>/` on the CDN, beside a `checksums.sha256` that names it, so a release directory holds one archive per major and platform. A CLI released before the version stopped carrying the major still asks for `supatype-pg-<version-major>-...`; the default major's archive is published under that name as well, and the file is listed in the same checksums manifest.
 
 Every archive carries the server, the client programs and contrib (pgcrypto, unaccent, pg_stat_statements and the rest). The extensions on top of that, at the same versions as the image (pinned in `scripts/build-native-extensions.sh`, which the Dockerfile runs too; the image's PostGIS is PGDG's package instead):
 
@@ -311,6 +316,20 @@ To build a native archive locally, the same way CI does (`--help` lists the opti
 ./scripts/build-native.sh --target linux-amd64
 # Output: supatype-pg-17-linux-amd64.tar.gz + .sha256
 ```
+
+`PG_VERSION` picks the PostgreSQL source and `PG_MAJOR` the archive's name; `PG_MAJOR` defaults to the major of `PG_VERSION`, so a plain run needs neither.
+
+---
+
+## Releasing
+
+Merge conventional commits into `develop`. `release.yml` reads them and opens a PR that bumps `version.txt`, `CHANGELOG.md` and `.release-please-manifest.json`: `fix` bumps the patch, `feat` the minor, and `!` or a `BREAKING CHANGE` footer the major. Merging that PR is the release. It creates the `v<version>` tag, the GitHub Release, and runs the image and archive pipelines in the same workflow run; nothing else creates a tag.
+
+The manifest states the version line, and it is not decoration: the releases before `20.0.0` were tagged by hand, so there is no merged release PR for release-please to read the previous version from, and without the manifest it would start again at `1.0.0`.
+
+The version is the product's own semver and is not tied to PostgreSQL. It started at `20.0.0`, above the old `17.2.x` line, so it can never look like a downgrade, and it continues from there whatever majors a release ships.
+
+To add a PostgreSQL major, add it to `pg_major` in `build-release.yml`, `native-archives.yml` and `docker-image-test.yml`, with its source version and SHA-256 in the two build matrices. The default major, the leg `latest` and `latest.json` name, is `DEFAULT_PG_MAJOR` in the same files.
 
 ---
 
@@ -344,6 +363,8 @@ docker run -d \
   -p 5432:5432 \
   supatype/postgres:local
 ```
+
+`--build-arg PG_MAJOR=18` builds another leg, once the extensions in that leg compile.
 
 ---
 
