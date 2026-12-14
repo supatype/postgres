@@ -348,18 +348,28 @@ jobs:
           retention-days: 7
 
   # -------------------------------------------------------------------- #
-  # pg_keyspace: standalone installable packages (.deb + portable .tar.gz),
-  # the way pgrx extensions are normally distributed (cf. pg_graphql). These
-  # target a stock PGDG PostgreSQL of one major (prefix /usr/lib/postgresql/<major>)
-  # so anyone can `dpkg -i` or untar them onto their own Postgres, separate from
-  # the full-Postgres native archives above. One package per major, because a
-  # pgrx extension is built against exactly one. Attached to the same release below.
+  # Standalone installable packages (.deb + portable .tar.gz) for the
+  # extensions in this repository, the way pgrx extensions are normally
+  # distributed (cf. pg_graphql). These target a stock PGDG PostgreSQL of one
+  # major (prefix /usr/lib/postgresql/<major>) so anyone can `dpkg -i` or
+  # untar them onto their own Postgres, separate from the full-Postgres native
+  # archives above.
+  #
+  # One package per extension per major: a pgrx extension is compiled against
+  # exactly one major, and dpkg holds one version per package name, so the
+  # package name carries the major (pg-keyspace-17) while the version is the
+  # extension's own, from default_version in its .control. Both are read in
+  # scripts/package-extension.sh, which is the same script a local build runs.
+  # Attached to the same release below.
   # -------------------------------------------------------------------- #
-  pg-keyspace-package:
-    name: Package pg_keyspace PG${{ matrix.pg_major }} (${{ matrix.arch }})
+  extension-package:
+    name: Package ${{ matrix.extension }} PG${{ matrix.pg_major }} (${{ matrix.arch }})
     strategy:
       fail-fast: false
       matrix:
+        extension:
+          - pg_keyspace
+          - pg_topics
         pg_major: ["17"]
         arch:
           - amd64
@@ -398,65 +408,32 @@ jobs:
         run: cargo pgrx init --pg${PG_MAJOR} /usr/lib/postgresql/${PG_MAJOR}/bin/pg_config
 
       - name: Package the extension (.so + .control + .sql)
-        working-directory: extensions/pg_keyspace/extension
+        working-directory: extensions/${{ matrix.extension }}/extension
         run: cargo pgrx package --pg-config /usr/lib/postgresql/${PG_MAJOR}/bin/pg_config \
           --no-default-features --features pg${PG_MAJOR}
 
-      - name: Build the keys-only decode plugin
-        working-directory: extensions/pg_keyspace/plugin
+      # pg_keyspace ships a plain PGXS companion beside the crate, its keys-only logical-decoding
+      # module; pg_topics has no plugin directory. scripts/package-extension.sh installs whatever
+      # was built there, so only the build itself has to be named here.
+      - name: Build the PGXS companion, when the extension has one
+        if: hashFiles(format('extensions/{0}/plugin/Makefile', matrix.extension)) != ''
+        working-directory: extensions/${{ matrix.extension }}/plugin
         run: make PG_CONFIG=/usr/lib/postgresql/${PG_MAJOR}/bin/pg_config
 
-      - name: Resolve version
-        id: v
-        run: |
-          if [[ "${RELEASE_TAG}" == v* ]]; then
-            echo "version=${RELEASE_TAG#v}" >> "$GITHUB_OUTPUT"
-          else
-            echo "version=0.0.0-dev" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Assemble .deb and tarball
+      - name: Assemble the .deb and the tarball
         id: pkg
-        working-directory: extensions/pg_keyspace
         run: |
-          set -eu
-          VER="${{ steps.v.outputs.version }}"
-          ARCH="${{ matrix.arch }}"
-          PKGLIBDIR="$(/usr/lib/postgresql/${PG_MAJOR}/bin/pg_config --pkglibdir)"
-
-          ROOT="$(mktemp -d)"
-          # pgrx package tree is already rooted at usr/...
-          cp -a extension/target/release/pg_keyspace-pg${PG_MAJOR}/usr "$ROOT/"
-          # add the decode plugin next to the extension .so
-          install -Dm755 plugin/supacache_keys.so "$ROOT${PKGLIBDIR}/supacache_keys.so"
-
-          NAME="pg_keyspace-v${VER}-pg${PG_MAJOR}-${ARCH}-linux-gnu"
-          tar czf "${GITHUB_WORKSPACE}/${NAME}.tar.gz" -C "$ROOT" usr
-
-          mkdir -p "$ROOT/DEBIAN"
-          cat > "$ROOT/DEBIAN/control" <<EOF
-          Package: pg-keyspace
-          Version: ${VER}
-          Architecture: ${ARCH}
-          Maintainer: Supatype <nic@titanacademy.io>
-          Depends: postgresql-${PG_MAJOR}
-          Section: database
-          Priority: optional
-          Homepage: https://github.com/${{ github.repository }}
-          Description: Postgres-native RESP (Redis-compatible) keyspace + PostgREST row cache
-           A background-worker RESP2 server over a shared-memory keyspace, plus a
-           transparent row cache. Runs standalone; optional supatype_mask integration.
-          EOF
-          dpkg-deb --build --root-owner-group "$ROOT" "${GITHUB_WORKSPACE}/${NAME}.deb"
-          echo "name=$NAME" >> "$GITHUB_OUTPUT"
+          set -euo pipefail
+          bash scripts/package-extension.sh \
+            "${{ matrix.extension }}" "${PG_MAJOR}" "${{ matrix.arch }}" "${RUNNER_TEMP}/pkg" \
+            | tee /tmp/pkg-names.txt
+          echo "names=$(paste -sd' ' /tmp/pkg-names.txt)" >> "$GITHUB_OUTPUT"
 
       - name: Upload package artifact
         uses: actions/upload-artifact@v4
         with:
-          name: pg-keyspace-pkg-${{ matrix.pg_major }}-${{ matrix.arch }}
-          path: |
-            ${{ steps.pkg.outputs.name }}.deb
-            ${{ steps.pkg.outputs.name }}.tar.gz
+          name: extension-pkg-${{ matrix.extension }}-${{ matrix.pg_major }}-${{ matrix.arch }}
+          path: ${{ runner.temp }}/pkg/*
           retention-days: 7
 
   # -------------------------------------------------------------------- #
@@ -559,7 +536,7 @@ jobs:
   # -------------------------------------------------------------------- #
   release:
     name: Sign, Update CDN & Release
-    needs: [publish-cdn, pg-keyspace-package]
+    needs: [publish-cdn, extension-package]
     # A release comes either from a tag push or from release-please calling this
     # workflow with the tag it just created.
     if: github.ref_type == 'tag' || github.event_name == 'workflow_call'
@@ -584,14 +561,14 @@ jobs:
           pattern: supatype-pg-*
           merge-multiple: true
 
-      - name: Download pg_keyspace packages
+      - name: Download the extension packages
         uses: actions/download-artifact@v4
         with:
-          pattern: pg-keyspace-pkg-*
+          pattern: extension-pkg-*
           merge-multiple: true
 
       # Only the full-Postgres native archives go into the signed/minisigned
-      # manifest the CLI verifies; the standalone pg_keyspace packages are
+      # manifest the CLI verifies; the standalone extension packages are
       # attached to the Release below but kept out of this manifest.
       - name: Generate combined checksums.sha256
         run: |
@@ -726,5 +703,5 @@ jobs:
             supatype-pg-*.zip.sha256
             checksums.sha256
             checksums.sha256.minisig
-            pg_keyspace-v*-pg*-*-linux-gnu.deb
-            pg_keyspace-v*-pg*-*-linux-gnu.tar.gz
+            pg_*.deb
+            pg_*.tar.gz

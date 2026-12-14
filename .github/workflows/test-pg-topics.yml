@@ -42,9 +42,20 @@ jobs:
             echo "pgt=false" >> "$GITHUB_OUTPUT"
           fi
 
+      # The same check the pg_keyspace workflow runs: this job runs on every PR, and the two cases
+      # it catches (a crate version that stopped matching default_version, and a shipped change
+      # reusing a published version) fail silently otherwise.
+      - name: Extension versions
+        env:
+          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+        run: bash scripts/check-extension-versions.sh --base "${BASE}"
+
   unit-and-build:
     name: pg_topics unit tests + extension build (PG${{ matrix.pg }})
-    runs-on: ubuntu-latest
+    # 24.04, not latest: on ubuntu-latest (26.04) pgrx 0.12.9 cannot build its bindings, and the
+    # failure reads as a code error ("no field rd_tableam on type &RelationData") rather than a
+    # toolchain one. The pg_keyspace workflow is pinned for the same reason.
+    runs-on: ubuntu-24.04
     needs: changes
     strategy:
       fail-fast: false
@@ -127,7 +138,8 @@ jobs:
 
   harnesses:
     name: pg_topics bench harnesses (PG${{ matrix.pg }})
-    runs-on: ubuntu-latest
+    # 24.04 for the same reason as unit-and-build: pgrx 0.12.9 does not build on 26.04.
+    runs-on: ubuntu-24.04
     timeout-minutes: 120
     needs: changes
     strategy:
