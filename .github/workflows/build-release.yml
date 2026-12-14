@@ -27,7 +27,7 @@ env:
   RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
   # The image the release publishes. A release builds one image per PostgreSQL
   # major, tagged <major>-<version>, so `17-20.0.0` is the 17 leg of 20.0.0.
-  PG_MAJORS: "17"
+  PG_MAJORS: "17 18"
   # The leg `latest` names. It follows the major most users run.
   DEFAULT_PG_MAJOR: "17"
 
@@ -36,7 +36,7 @@ jobs:
     name: Build (${{ matrix.pg_major }}, ${{ matrix.arch.arch }})
     strategy:
       matrix:
-        pg_major: ["17"]
+        pg_major: ["17", "18"]
         arch:
           - arch: amd64
             runner: ubuntu-latest
