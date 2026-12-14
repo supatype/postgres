@@ -407,10 +407,15 @@ jobs:
       - name: Initialise pgrx against the packaged PostgreSQL ${{ matrix.pg_major }}
         run: cargo pgrx init --pg${PG_MAJOR} /usr/lib/postgresql/${PG_MAJOR}/bin/pg_config
 
+      # A `|` block scalar, not a plain one: in `run: cargo ... \` the backslash is a character,
+      # YAML folds the newline into a space, and cargo-pgrx is handed a stray `\` argument. This
+      # step only runs on a tag, so a dispatch is the first time it is exercised.
       - name: Package the extension (.so + .control + .sql)
         working-directory: extensions/${{ matrix.extension }}/extension
-        run: cargo pgrx package --pg-config /usr/lib/postgresql/${PG_MAJOR}/bin/pg_config \
-          --no-default-features --features pg${PG_MAJOR}
+        run: |
+          cargo pgrx package \
+            --pg-config "/usr/lib/postgresql/${PG_MAJOR}/bin/pg_config" \
+            --no-default-features --features "pg${PG_MAJOR}"
 
       # pg_keyspace ships a plain PGXS companion beside the crate, its keys-only logical-decoding
       # module; pg_topics has no plugin directory. scripts/package-extension.sh installs whatever
