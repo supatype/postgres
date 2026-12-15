@@ -49,7 +49,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        pg_major: ["17"]
+        pg_major: ["17", "18"]
         target:
           - linux-amd64
           - linux-arm64
@@ -87,6 +87,9 @@ jobs:
           - pg_major: "17"
             pg_version: "17.2"
             pg_sha256: "51d8cdd6a5220fa8c0a3b12f2d0eeb50fcf5e0bdb7b37904a9cdff5cf1e61c36"
+          - pg_major: "18"
+            pg_version: "18.7"
+            pg_sha256: "19c2dc7d8520e10532d082b43c36c4d2dcc6cd9e40506c6f598e7338f84bbde7"
 
     runs-on: ${{ matrix.os }}
 
@@ -248,11 +251,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        pg_major: ["17"]
+        pg_major: ["17", "18"]
         include:
           - pg_major: "17"
             pg_version: "17.2"
             pg_sha256: "51d8cdd6a5220fa8c0a3b12f2d0eeb50fcf5e0bdb7b37904a9cdff5cf1e61c36"
+          - pg_major: "18"
+            pg_version: "18.7"
+            pg_sha256: "19c2dc7d8520e10532d082b43c36c4d2dcc6cd9e40506c6f598e7338f84bbde7"
     runs-on: windows-2022
 
     env:
@@ -372,7 +378,7 @@ jobs:
         extension:
           - pg_keyspace
           - pg_topics
-        pg_major: ["17"]
+        pg_major: ["17", "18"]
         arch:
           - amd64
           - arm64

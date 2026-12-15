@@ -29,10 +29,10 @@ set -euo pipefail
 # The pins, between the markers below: the CI build job keys its compiler cache on a hash of
 # exactly these lines.
 # pins: begin
-PGVECTOR_VERSION="${PGVECTOR_VERSION:-0.8.0}"
+PGVECTOR_VERSION="${PGVECTOR_VERSION:-0.8.7}"
 WAL2JSON_VERSION="${WAL2JSON_VERSION:-2.7}"
 PG_CRON_VERSION="${PG_CRON_VERSION:-1.6.8}"
-PG_NET_VERSION="${PG_NET_VERSION:-0.14.0}"
+PG_NET_VERSION="${PG_NET_VERSION:-0.20.5}"
 PG_SAFEUPDATE_VERSION="${PG_SAFEUPDATE_VERSION:-1.7}"
 # pg_plan_filter has never been tagged; this is the commit that was its HEAD when it was pinned.
 PG_PLAN_FILTER_COMMIT="${PG_PLAN_FILTER_COMMIT:-c1afc73dacae8688456bdeef72ed6a3030c500ba}"
@@ -112,7 +112,10 @@ build_small_extensions() {
 build_pg_net() {
 	info "pg_net ${PG_NET_VERSION}"
 	fetch https://github.com/supabase/pg_net.git "v${PG_NET_VERSION}" pg_net
-	build_pgxs "${SRC}/pg_net" "$@"
+	# pg_net's Makefile reads BUILD_DIR as its own output directory (it puts objects and bitcode
+	# there), so our scratch directory of the same name cannot reach it. Passing it empty keeps
+	# its "no BUILD_DIR" branch and a normal PGXS build.
+	build_pgxs "${SRC}/pg_net" "$@" BUILD_DIR=
 }
 
 # pg_net needs libcurl 7.83 or later and the Linux archive is built on Ubuntu 22.04, which ships

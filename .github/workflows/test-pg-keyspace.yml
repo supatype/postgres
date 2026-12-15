@@ -81,7 +81,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        pg: [17]
+        # A compile check per leg: the extension has to build against every major it ships for.
+        pg: [17, 18]
     steps:
       - uses: actions/checkout@v4
         if: needs.changes.outputs.pgks == 'true'

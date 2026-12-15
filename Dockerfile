@@ -70,7 +70,7 @@ ARG PG_MAJOR
 LABEL org.opencontainers.image.licenses="PostgreSQL"
 COPY LICENSE /LICENSE
 
-ARG PG_GRAPHQL_VERSION=1.5.9
+ARG PG_GRAPHQL_VERSION=1.6.3
 
 # PGDG apt repo (for PostGIS), and what the extension builds below need
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -178,6 +178,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends tini \
   && rm -rf /var/lib/apt/lists/*
 
 ENV POSTGRES_USER=supatype_admin
+# PostgreSQL 18's stock image moved its default PGDATA to /var/lib/postgresql/18/docker, while
+# config/postgresql.conf names /var/lib/postgresql/data (and a volume created under 17 keeps that
+# path). Pin PGDATA here so the entrypoint and the config agree on every major.
+ENV PGDATA=/var/lib/postgresql/data
 
 # Over TCP, not the socket: the entrypoint applies pending migrations against a
 # temporary server that listens on the Unix socket alone, so a socket probe

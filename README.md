@@ -4,7 +4,7 @@ PostgreSQL with a curated set of extensions and security hardening for the [Supa
 
 **Product:** [github.com/supatype](https://github.com/supatype) · **Docs:** [supatype.com/docs](https://www.supatype.com/docs/)
 
-Published as a multi-arch Docker image and native binary archives for all major platforms. One release ships one image and one set of archives per PostgreSQL major, so `17-20.0.0` is the PostgreSQL 17 build of release `20.0.0`.
+Published as a multi-arch Docker image and native binary archives for all major platforms. One release ships one image and one set of archives per PostgreSQL major, so `17-20.0.0` and `18-20.0.0` are the PostgreSQL 17 and 18 builds of release `20.0.0`.
 
 ---
 
@@ -18,10 +18,12 @@ docker pull supatype/postgres:17-latest
 |---|---|
 | `17-latest` | Most recent release's PostgreSQL 17 image; moves only when a release is published, not on `develop` pushes |
 | `17-20.0.0` | Pinned, immutable release: PostgreSQL major, then the product version |
+| `18-latest` | Same for PostgreSQL 18 |
+| `18-20.0.0` | The PostgreSQL 18 image of release `20.0.0` |
 | `latest` | Alias for `17-latest`, the leg the CLI pins for new projects |
 | `develop` | Latest build from the `develop` branch |
 
-The PostgreSQL major is the first part of every release tag, and the product version is not: `v20.0.0` is the git tag and release, `17-20.0.0` is its image. A release that also ships an 18 leg publishes `18-20.0.0` from the same tag, and `18-latest` moves with it.
+The PostgreSQL major is the first part of every release tag, and the product version is not: `v20.0.0` is the git tag and release, `17-20.0.0` and `18-20.0.0` are its images. Both majors ship from the same tag, and each `<major>-latest` moves with it. `latest` stays on 17 until 18 is validated as the default.
 
 Multi-arch: `linux/amd64` and `linux/arm64`.
 
