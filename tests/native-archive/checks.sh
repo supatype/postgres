@@ -46,9 +46,19 @@ expect_true() {
 # wal_level=logical for realtime's wal2json slot. pg_cron schedules from one database, and with
 # background workers rather than libpq connections it needs no password or TCP auth to run jobs.
 # The worker pool has room for pg_cron, pg_net, pg_keyspace and parallel query.
+# PostgreSQL 18 only lets an output plugin create a slot when output_plugin_libraries names it:
+# without it, realtime's wal2json slot fails with "library wal2json may not be used as an output
+# plugin". 17 and earlier allow every plugin, and an unknown parameter stops the server starting,
+# so the option is only passed when the archive's own postgres is 18 or newer.
 dev_server_options() {
-	echo "-c wal_level=logical -c shared_preload_libraries=$1 -c cron.database_name=postgres" \
-		"-c cron.use_background_workers=on -c max_worker_processes=16"
+	local options major
+	options="-c wal_level=logical -c shared_preload_libraries=$1 -c cron.database_name=postgres"
+	options+=" -c cron.use_background_workers=on -c max_worker_processes=16"
+	major=$(pg postgres --version | awk '{print $3}' | sed 's/[^0-9].*//')
+	if [ "${major:-0}" -ge 18 ]; then
+		options+=" -c output_plugin_libraries=wal2json"
+	fi
+	echo "$options"
 }
 
 # image_preload [library...]: the image's shared_preload_libraries, read from
