@@ -8,7 +8,7 @@ on:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
-  PGRX_VERSION: '0.12.9'
+  PGRX_VERSION: '0.20.1'
 
 jobs:
   changes:
@@ -52,9 +52,10 @@ jobs:
 
   unit-and-build:
     name: pg_topics unit tests + extension build (PG${{ matrix.pg }})
-    # 24.04, not latest: on ubuntu-latest (26.04) pgrx 0.12.9 cannot build its bindings, and the
+    # 24.04, not latest: on ubuntu-latest (26.04) pgrx 0.12.9 could not build its bindings, and the
     # failure reads as a code error ("no field rd_tableam on type &RelationData") rather than a
-    # toolchain one. The pg_keyspace workflow is pinned for the same reason.
+    # toolchain one. The pg_keyspace workflow is pinned for the same reason, and the pin is kept
+    # after the move to pgrx 0.20.1 until 26.04 is proven with it.
     runs-on: ubuntu-24.04
     needs: changes
     strategy:
@@ -138,7 +139,7 @@ jobs:
 
   harnesses:
     name: pg_topics bench harnesses (PG${{ matrix.pg }})
-    # 24.04 for the same reason as unit-and-build: pgrx 0.12.9 does not build on 26.04.
+    # 24.04 for the same reason as unit-and-build: pgrx 0.12.9 could not build on 26.04.
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     needs: changes

@@ -5,7 +5,7 @@ use pgrx::datum::Interval;
 use pgrx::prelude::*;
 use pgrx::spi::{self, quote_qualified_identifier};
 
-use crate::{as_owner, in_transaction, queue_owner, read_one, text_arg, wait_latch};
+use crate::{arg, as_owner, in_transaction, queue_owner, read_one, text_arg, wait_latch};
 
 #[pg_extern]
 #[search_path(pg_catalog, pg_temp)]
@@ -15,7 +15,7 @@ fn retention_check(detached: pg_sys::Oid) -> spi::Result<i64> {
             .select(
                 "SELECT schema_name, topic FROM topic.topic_config WHERE detaching = $1",
                 Some(1),
-                Some(vec![(PgBuiltInOids::OIDOID.oid(), detached.into_datum())]),
+                &[arg(detached, PgBuiltInOids::OIDOID.oid())],
             )?
             .first()
             .get_two::<String, String>()
@@ -23,13 +23,13 @@ fn retention_check(detached: pg_sys::Oid) -> spi::Result<i64> {
     let (Some(schema_name), Some(topic)) = (schema_name, topic) else {
         error!(
             "topic.retention_check: {} is not a table that retention detaches",
-            detached.as_u32()
+            detached.to_u32()
         );
     };
     let owner = queue_owner("topic.retention_check", &schema_name, &topic)?;
     let table = read_one::<String>(
         "SELECT $1::pg_catalog.regclass::text",
-        vec![(PgBuiltInOids::OIDOID.oid(), detached.into_datum())],
+        vec![arg(detached, PgBuiltInOids::OIDOID.oid())],
     )?
     .unwrap_or_default();
     as_owner(owner, || {
@@ -52,7 +52,7 @@ fn retention_floor(
         "SELECT array_agg(band ORDER BY band), array_agg(next_offset ORDER BY band)
          FROM (SELECT band, next_offset FROM topic.topic_band_position
                WHERE schema_name = $1 AND topic = $2 FOR NO KEY UPDATE) b",
-        vec![text_arg(schema_name), text_arg(topic)],
+        &[text_arg(schema_name), text_arg(topic)],
     )?;
     let (bands, next) = (bands.unwrap_or_default(), next.unwrap_or_default());
     let queue = quote_qualified_identifier(schema_name, topic);
@@ -63,10 +63,7 @@ fn retention_floor(
                                    WHERE q.band = b AND q.log_offset IS NOT NULL) ORDER BY b)
                  FROM unnest($1::smallint[]) b"
             ),
-            vec![(
-                PgBuiltInOids::INT2ARRAYOID.oid(),
-                bands.clone().into_datum(),
-            )],
+            vec![arg(bands.clone(), PgBuiltInOids::INT2ARRAYOID.oid())],
         )
     })?
     .unwrap_or_default();
@@ -116,10 +113,7 @@ fn check_duplicates(
                 .select(
                     &sql,
                     None,
-                    Some(vec![(
-                        PgBuiltInOids::INTERVALOID.oid(),
-                        interval.into_datum(),
-                    )]),
+                    &[arg(interval, PgBuiltInOids::INTERVALOID.oid())],
                 )?
                 .map(|row| {
                     Ok((
@@ -136,7 +130,7 @@ fn check_duplicates(
 
 #[no_mangle]
 #[pg_guard]
-pub extern "C" fn pg_topics_partition_main(_arg: pg_sys::Datum) {
+pub extern "C-unwind" fn pg_topics_partition_main(_arg: pg_sys::Datum) {
     BackgroundWorker::attach_signal_handlers(SignalWakeFlags::SIGTERM);
     let database = BackgroundWorker::get_extra();
     BackgroundWorker::connect_worker_to_spi(Some(database), None);

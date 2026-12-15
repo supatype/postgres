@@ -9,7 +9,7 @@ This guide takes you from a PostgreSQL 17 server to a working topic. A stock Kaf
 | PostgreSQL | Version 17. Other versions are not built or tested, so they are not supported. |
 | Server headers | The package that gives you `pg_config` and the server headers. On Debian and Ubuntu this is `postgresql-server-dev-17`. |
 | Rust | A current stable toolchain from `rustup`. |
-| `cargo-pgrx` | Version 0.12.9 exactly. Other versions do not build this extension. |
+| `cargo-pgrx` | Version 0.20.1 exactly. Other versions do not build this extension. |
 | `clang` | `clang`, `libclang-dev` and `llvm-dev`. The build uses them to read the PostgreSQL headers. |
 | A TLS certificate | A PEM certificate and its private key for the Kafka port. The listener does not start without one. |
 
@@ -19,7 +19,7 @@ Install the build tools. This example is for Debian or Ubuntu with the PostgreSQ
 
 ```bash
 sudo apt-get install -y postgresql-17 postgresql-server-dev-17 clang libclang-dev llvm-dev
-cargo install cargo-pgrx --version 0.12.9 --locked
+cargo install cargo-pgrx --version 0.20.1 --locked
 cargo pgrx init --pg17 "$(which pg_config)"
 ```
 
@@ -202,7 +202,9 @@ Warning: a restart takes longer than the session timeout of most Kafka consumers
 
 Build and install as in step 1, then restart.
 
-Version 0.1.0 is the first version, so there are no upgrade scripts yet.
+Version 0.1.1 rebuilds the extension on pgrx 0.20.1 without changing the SQL catalogue. An install at
+0.1.0 moves to it with `ALTER EXTENSION pg_topics UPDATE`, through the no-op upgrade script
+`pg_topics--0.1.0--0.1.1.sql`.
 
 ## Remove pg_topics
 

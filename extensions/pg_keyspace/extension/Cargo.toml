@@ -1,6 +1,6 @@
 [package]
 name = "pg_keyspace"
-version = "0.6.0"
+version = "0.6.1"
 edition = "2021"
 description = "Postgres-native RESP (Redis-compatible) keyspace + transparent PostgREST row cache"
 license = "PostgreSQL"
@@ -8,21 +8,17 @@ license = "PostgreSQL"
 [lib]
 crate-type = ["cdylib", "lib"]
 
-[[bin]]
-name = "pgrx_embed_pg_keyspace"
-path = "./src/bin/pgrx_embed.rs"
-
 [features]
-default = ["pg16"]
-pg13 = ["pgrx/pg13", "pgrx-tests/pg13"]
-pg14 = ["pgrx/pg14", "pgrx-tests/pg14"]
+default = ["pg17"]
 pg15 = ["pgrx/pg15", "pgrx-tests/pg15"]
 pg16 = ["pgrx/pg16", "pgrx-tests/pg16"]
 pg17 = ["pgrx/pg17", "pgrx-tests/pg17"]
+pg18 = ["pgrx/pg18", "pgrx-tests/pg18"]
+pg19 = ["pgrx/pg19", "pgrx-tests/pg19"]
 pg_test = []
 
 [dependencies]
-pgrx = "=0.12.9"
+pgrx = "=0.20.1"
 libc = "0.2"
 sha2 = "0.11"
 rustls = "0.21"
@@ -32,7 +28,7 @@ rustls-pemfile = "1"
 mio = { version = "1.0", features = ["os-poll", "os-ext"] }
 
 [dev-dependencies]
-pgrx-tests = "=0.12.9"
+pgrx-tests = "=0.20.1"
 
 [profile.dev]
 panic = "unwind"

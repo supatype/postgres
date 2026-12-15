@@ -4,11 +4,12 @@
 use std::cell::RefCell;
 use std::collections::hash_map::Entry;
 use std::collections::HashMap;
-use std::ffi::CStr;
+use std::ffi::{CStr, CString};
 use std::panic::{AssertUnwindSafe, UnwindSafe};
 use std::time::{Duration, Instant};
 
 use pgrx::bgworkers::{BackgroundWorker, BackgroundWorkerBuilder, SignalWakeFlags};
+use pgrx::datum::DatumWithOid;
 use pgrx::pg_sys::panic::CaughtError;
 use pgrx::prelude::*;
 use pgrx::spi;
@@ -24,20 +25,17 @@ pgrx::pg_module_magic!();
 extension_sql_file!("../sql/pg_topics.sql", finalize);
 
 static FAILOVER_IS_FENCED: GucSetting<bool> = GucSetting::<bool>::new(false);
-static DATABASES: GucSetting<Option<&'static CStr>> =
-    GucSetting::<Option<&'static CStr>>::new(None);
+static DATABASES: GucSetting<Option<CString>> = GucSetting::<Option<CString>>::new(None);
 static GROUP_MIN_SESSION_MS: GucSetting<i32> = GucSetting::<i32>::new(6000);
 static GROUP_MAX_SESSION_MS: GucSetting<i32> = GucSetting::<i32>::new(1_800_000);
 static GROUP_INITIAL_REBALANCE_DELAY_MS: GucSetting<i32> = GucSetting::<i32>::new(3000);
 static PORT: GucSetting<i32> = GucSetting::<i32>::new(9092);
-static ADVERTISED_HOST: GucSetting<Option<&'static CStr>> =
-    GucSetting::<Option<&'static CStr>>::new(Some(c"localhost"));
+static ADVERTISED_HOST: GucSetting<Option<CString>> =
+    GucSetting::<Option<CString>>::new(Some(c"localhost"));
 static MAX_CLIENTS: GucSetting<i32> = GucSetting::<i32>::new(100);
 static MAX_MESSAGE_BYTES: GucSetting<i32> = GucSetting::<i32>::new(1_048_576);
-static TLS_CERT_FILE: GucSetting<Option<&'static CStr>> =
-    GucSetting::<Option<&'static CStr>>::new(None);
-static TLS_KEY_FILE: GucSetting<Option<&'static CStr>> =
-    GucSetting::<Option<&'static CStr>>::new(None);
+static TLS_CERT_FILE: GucSetting<Option<CString>> = GucSetting::<Option<CString>>::new(None);
+static TLS_KEY_FILE: GucSetting<Option<CString>> = GucSetting::<Option<CString>>::new(None);
 static TLS_USE_POSTGRES_CERT: GucSetting<bool> = GucSetting::<bool>::new(false);
 
 #[pg_extern(immutable, strict)]
@@ -64,9 +62,17 @@ thread_local! {
     static PLANS: RefCell<HashMap<String, spi::OwnedPreparedStatement>> = RefCell::new(HashMap::new());
 }
 
+/// An SPI argument: a value converted to a datum with the OID of the SQL parameter it binds to.
+fn arg<T: IntoDatum>(value: T, oid: PgOid) -> DatumWithOid<'static> {
+    // SAFETY: the same pair pgrx's own `From<T: IntoDatum> for DatumWithOid` builds. It is written
+    // out here because the SQL fixes the parameter's type and that is not always the default OID
+    // for the Rust type (`Oid` for a column OID, for one).
+    unsafe { DatumWithOid::new(value, oid.value()) }
+}
+
 fn planned<R>(
     sql: &str,
-    args: Vec<(PgOid, Option<pg_sys::Datum>)>,
+    args: Vec<DatumWithOid<'static>>,
     read: impl for<'c> FnOnce(spi::SpiTupleTable<'c>) -> spi::Result<R>,
 ) -> spi::Result<R> {
     PLANS.with_borrow_mut(|plans| {
@@ -75,15 +81,17 @@ fn planned<R>(
                 Entry::Occupied(e) => e.into_mut(),
                 Entry::Vacant(e) => e.insert(
                     client
-                        .prepare(sql, Some(args.iter().map(|a| a.0).collect()))?
+                        .prepare(
+                            sql,
+                            &args
+                                .iter()
+                                .map(|a| PgOid::from_untagged(a.oid()))
+                                .collect::<Vec<_>>(),
+                        )?
                         .keep(),
                 ),
             };
-            read(client.select(
-                &*plan,
-                Some(1),
-                Some(args.into_iter().map(|a| a.1).collect()),
-            )?)
+            read(client.select(&*plan, Some(1), &args)?)
         })
     })
 }
@@ -124,9 +132,9 @@ fn produced_row(
                      ORDER BY xact DESC, seq DESC OFFSET $3 - 1 LIMIT 1) r ON true"
             ),
             vec![
-                (PgBuiltInOids::INT2OID.oid(), band.into_datum()),
+                arg(band, PgBuiltInOids::INT2OID.oid()),
                 text_arg(&who),
-                (PgBuiltInOids::INT4OID.oid(), rows.into_datum()),
+                arg(rows, PgBuiltInOids::INT4OID.oid()),
             ],
             |t| t.first().get_two::<TimestampWithTimeZone, i64>(),
         )
@@ -153,8 +161,8 @@ fn produced_offset(
                 "SELECT (SELECT log_offset FROM {queue} WHERE published_at = $1 AND seq = $2 AND published_by = $3)"
             ),
             vec![
-                (PgBuiltInOids::TIMESTAMPTZOID.oid(), published_at.into_datum()),
-                (PgBuiltInOids::INT8OID.oid(), seq.into_datum()),
+                arg(published_at, PgBuiltInOids::TIMESTAMPTZOID.oid()),
+                arg(seq, PgBuiltInOids::INT8OID.oid()),
                 text_arg(&who),
             ],
             |t| t.first().get_one::<i64>(),
@@ -179,15 +187,15 @@ fn as_owner<R>(owner: pg_sys::Oid, f: impl FnOnce() -> R) -> R {
         .execute()
 }
 
-fn text_arg(value: &str) -> (PgOid, Option<pg_sys::Datum>) {
-    (PgBuiltInOids::TEXTOID.oid(), value.into_datum())
+fn text_arg(value: &str) -> DatumWithOid<'static> {
+    arg(value, PgBuiltInOids::TEXTOID.oid())
 }
 
 fn read_one<T: FromDatum + IntoDatum>(
     sql: &str,
-    args: Vec<(PgOid, Option<pg_sys::Datum>)>,
+    args: Vec<DatumWithOid<'static>>,
 ) -> spi::Result<Option<T>> {
-    Spi::connect(|client| client.select(sql, Some(1), Some(args))?.first().get_one())
+    Spi::connect(|client| client.select(sql, Some(1), &args)?.first().get_one())
 }
 
 fn queue_owner(caller: &str, schema_name: &str, topic: &str) -> spi::Result<pg_sys::Oid> {
@@ -204,7 +212,7 @@ fn queue_owner(caller: &str, schema_name: &str, topic: &str) -> spi::Result<pg_s
                      JOIN pg_catalog.pg_class c ON c.relnamespace = n.oid AND c.relname = t.topic
                      WHERE t.schema_name = $1 AND t.topic = $2) r ON true",
                 Some(1),
-                Some(vec![text_arg(schema_name), text_arg(topic)]),
+                &[text_arg(schema_name), text_arg(topic)],
             )?
             .first()
             .get_two::<pg_sys::Oid, String>()
@@ -269,7 +277,7 @@ fn topic_list(filter: &str) -> spi::Result<Option<Vec<(String, String)>>> {
                      FROM topic.topic_config WHERE {filter}"
                 ),
                 Some(1),
-                None,
+                &[],
             )?
             .first()
             .get_two::<Vec<String>, Vec<String>>()
@@ -292,7 +300,7 @@ fn wait_latch(ms: i64) -> bool {
             pg_sys::PG_WAIT_EXTENSION,
         );
         pg_sys::ResetLatch(pg_sys::MyLatch);
-        pg_sys::check_for_interrupts!();
+        check_for_interrupts();
     }
     !BackgroundWorker::sigterm_received()
 }
@@ -351,13 +359,13 @@ fn notify_stamped(schema_name: &str, topic: &str) -> spi::Result<()> {
     Spi::run("SET LOCAL synchronous_commit = off")?;
     Spi::run_with_args(
         "SELECT pg_catalog.pg_notify('pg_topics_stamped', $1 || '.' || $2)",
-        Some(vec![text_arg(schema_name), text_arg(topic)]),
+        &[text_arg(schema_name), text_arg(topic)],
     )
 }
 
 #[no_mangle]
 #[pg_guard]
-pub extern "C" fn pg_topics_sync_main(_arg: pg_sys::Datum) {
+pub extern "C-unwind" fn pg_topics_sync_main(_arg: pg_sys::Datum) {
     topic_worker(
         "sync worker",
         "sync_enabled",
@@ -373,30 +381,30 @@ pub extern "C" fn pg_topics_sync_main(_arg: pg_sys::Datum) {
 }
 
 #[pg_guard]
-pub extern "C" fn _PG_init() {
+pub extern "C-unwind" fn _PG_init() {
     if unsafe { !pg_sys::process_shared_preload_libraries_in_progress } {
         error!("pg_topics must be loaded via shared_preload_libraries");
     }
     GucRegistry::define_bool_guc(
-        "pg_topics.failover_is_fenced",
-        "The operator has fenced the old primary on failover.",
-        "create_topic refuses durable and replicated topics while this is off.",
+        c"pg_topics.failover_is_fenced",
+        c"The operator has fenced the old primary on failover.",
+        c"create_topic refuses durable and replicated topics while this is off.",
         &FAILOVER_IS_FENCED,
         GucContext::Suset,
         GucFlags::default(),
     );
     GucRegistry::define_string_guc(
-        "pg_topics.databases",
-        "The databases that get the pg_topics workers.",
-        "A comma list of database names. A change needs a server restart.",
+        c"pg_topics.databases",
+        c"The databases that get the pg_topics workers.",
+        c"A comma list of database names. A change needs a server restart.",
         &DATABASES,
         GucContext::Postmaster,
         GucFlags::default(),
     );
     GucRegistry::define_int_guc(
-        "pg_topics.group_min_session_ms",
-        "The lowest session timeout in ms that a group member may ask for.",
-        "topic.group_join refuses a lower session_ms with INVALID_SESSION_TIMEOUT.",
+        c"pg_topics.group_min_session_ms",
+        c"The lowest session timeout in ms that a group member may ask for.",
+        c"topic.group_join refuses a lower session_ms with INVALID_SESSION_TIMEOUT.",
         &GROUP_MIN_SESSION_MS,
         1,
         i32::MAX,
@@ -404,9 +412,9 @@ pub extern "C" fn _PG_init() {
         GucFlags::default(),
     );
     GucRegistry::define_int_guc(
-        "pg_topics.group_max_session_ms",
-        "The highest session timeout in ms that a group member may ask for.",
-        "topic.group_join refuses a higher session_ms with INVALID_SESSION_TIMEOUT.",
+        c"pg_topics.group_max_session_ms",
+        c"The highest session timeout in ms that a group member may ask for.",
+        c"topic.group_join refuses a higher session_ms with INVALID_SESSION_TIMEOUT.",
         &GROUP_MAX_SESSION_MS,
         1,
         i32::MAX,
@@ -414,9 +422,9 @@ pub extern "C" fn _PG_init() {
         GucFlags::default(),
     );
     GucRegistry::define_int_guc(
-        "pg_topics.group_initial_rebalance_delay_ms",
-        "The longest time in ms that the first join window of an empty group stays open.",
-        "The window closes at the lower of this value and the largest rebalance_ms of the members.",
+        c"pg_topics.group_initial_rebalance_delay_ms",
+        c"The longest time in ms that the first join window of an empty group stays open.",
+        c"The window closes at the lower of this value and the largest rebalance_ms of the members.",
         &GROUP_INITIAL_REBALANCE_DELAY_MS,
         0,
         i32::MAX,
@@ -424,9 +432,9 @@ pub extern "C" fn _PG_init() {
         GucFlags::default(),
     );
     GucRegistry::define_int_guc(
-        "pg_topics.port",
-        "The TCP port of the Kafka listener. 0 means no listener.",
-        "The listener reads it at start. Set it per database with ALTER DATABASE.",
+        c"pg_topics.port",
+        c"The TCP port of the Kafka listener. 0 means no listener.",
+        c"The listener reads it at start. Set it per database with ALTER DATABASE.",
         &PORT,
         0,
         65535,
@@ -434,17 +442,17 @@ pub extern "C" fn _PG_init() {
         GucFlags::default(),
     );
     GucRegistry::define_string_guc(
-        "pg_topics.advertised_host",
-        "The host name that Metadata gives to Kafka clients.",
-        "The listener reads it at start.",
+        c"pg_topics.advertised_host",
+        c"The host name that Metadata gives to Kafka clients.",
+        c"The listener reads it at start.",
         &ADVERTISED_HOST,
         GucContext::Suset,
         GucFlags::default(),
     );
     GucRegistry::define_int_guc(
-        "pg_topics.max_clients",
-        "The largest number of authenticated Kafka clients per listener.",
-        "Each client holds one Postgres connection. Set max_connections above it.",
+        c"pg_topics.max_clients",
+        c"The largest number of authenticated Kafka clients per listener.",
+        c"Each client holds one Postgres connection. Set max_connections above it.",
         &MAX_CLIENTS,
         1,
         100_000,
@@ -452,9 +460,9 @@ pub extern "C" fn _PG_init() {
         GucFlags::default(),
     );
     GucRegistry::define_int_guc(
-        "pg_topics.max_message_bytes",
-        "The largest record batch in bytes that Produce accepts.",
-        "A larger batch gets MESSAGE_TOO_LARGE.",
+        c"pg_topics.max_message_bytes",
+        c"The largest record batch in bytes that Produce accepts.",
+        c"A larger batch gets MESSAGE_TOO_LARGE.",
         &MAX_MESSAGE_BYTES,
         1024,
         1 << 30,
@@ -462,25 +470,25 @@ pub extern "C" fn _PG_init() {
         GucFlags::default(),
     );
     GucRegistry::define_string_guc(
-        "pg_topics.tls_cert_file",
-        "The PEM certificate file of the Kafka listener.",
-        "A relative path starts at the data directory.",
+        c"pg_topics.tls_cert_file",
+        c"The PEM certificate file of the Kafka listener.",
+        c"A relative path starts at the data directory.",
         &TLS_CERT_FILE,
         GucContext::Suset,
         GucFlags::default(),
     );
     GucRegistry::define_string_guc(
-        "pg_topics.tls_key_file",
-        "The PEM private key file of the Kafka listener.",
-        "A relative path starts at the data directory.",
+        c"pg_topics.tls_key_file",
+        c"The PEM private key file of the Kafka listener.",
+        c"A relative path starts at the data directory.",
         &TLS_KEY_FILE,
         GucContext::Suset,
         GucFlags::default(),
     );
     GucRegistry::define_bool_guc(
-        "pg_topics.tls_use_postgres_cert",
-        "The Kafka listener uses ssl_cert_file and ssl_key_file.",
-        "Only when pg_topics.tls_cert_file and pg_topics.tls_key_file are empty and ssl is on.",
+        c"pg_topics.tls_use_postgres_cert",
+        c"The Kafka listener uses ssl_cert_file and ssl_key_file.",
+        c"Only when pg_topics.tls_cert_file and pg_topics.tls_key_file are empty and ssl is on.",
         &TLS_USE_POSTGRES_CERT,
         GucContext::Suset,
         GucFlags::default(),
@@ -536,6 +544,7 @@ pub extern "C" fn _PG_init() {
 #[cfg(any(test, feature = "pg_test"))]
 #[pg_schema]
 mod tests {
+    use crate::arg;
     use pgrx::prelude::*;
 
     #[pg_test]
@@ -598,7 +607,7 @@ mod tests {
         .unwrap();
         Spi::get_one_with_args::<String>(
             "SELECT pg_temp.error_of($1)",
-            vec![(PgBuiltInOids::TEXTOID.oid(), sql.into_datum())],
+            &[arg(sql, PgBuiltInOids::TEXTOID.oid())],
         )
         .unwrap()
     }
@@ -718,7 +727,7 @@ mod tests {
             assert_eq!(
                 Spi::get_one_with_args::<i32>(
                     "SELECT topic.sync_copies($1)",
-                    vec![(PgBuiltInOids::TEXTOID.oid(), names.into_datum())],
+                    &[arg(names, PgBuiltInOids::TEXTOID.oid())],
                 )
                 .unwrap(),
                 Some(copies),
@@ -1153,7 +1162,7 @@ mod tests {
         .unwrap();
         Spi::get_one_with_args::<String>(
             "SELECT pg_temp.state_of($1)",
-            vec![(PgBuiltInOids::TEXTOID.oid(), sql.into_datum())],
+            &[arg(sql, PgBuiltInOids::TEXTOID.oid())],
         )
         .unwrap()
     }

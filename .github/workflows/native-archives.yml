@@ -27,6 +27,8 @@ env:
   # answers a caller asking for no particular major.
   DEFAULT_PG_MAJOR: "17"
   INSTALL_PREFIX: "/usr/local/supatype-pg"
+  # cargo-pgrx must match the pgrx = "=..." pin in the extensions' Cargo.toml.
+  PGRX_VERSION: "0.20.1"
   # Extension versions are pinned in scripts/build-native-extensions.sh, which every native build
   # runs, so that they match the Dockerfile in one place.
   # Hetzner Object Storage, env only: configure-aws-credentials calls AWS STS.
@@ -402,7 +404,7 @@ jobs:
             clang libclang-dev llvm-dev build-essential
 
       - name: Install cargo-pgrx
-        run: cargo install cargo-pgrx --version 0.12.9 --locked
+        run: cargo install cargo-pgrx --version "${PGRX_VERSION}" --locked
 
       - name: Initialise pgrx against the packaged PostgreSQL ${{ matrix.pg_major }}
         run: cargo pgrx init --pg${PG_MAJOR} /usr/lib/postgresql/${PG_MAJOR}/bin/pg_config

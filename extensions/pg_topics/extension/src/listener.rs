@@ -65,7 +65,7 @@ fn listener_config(database: &str, settings: &[String]) -> ListenerSettings {
 
 #[no_mangle]
 #[pg_guard]
-pub extern "C" fn pg_topics_listener_main(_arg: pg_sys::Datum) {
+pub extern "C-unwind" fn pg_topics_listener_main(_arg: pg_sys::Datum) {
     BackgroundWorker::attach_signal_handlers(SignalWakeFlags::SIGTERM);
     let database = BackgroundWorker::get_extra();
     BackgroundWorker::connect_worker_to_spi(Some(database), None);

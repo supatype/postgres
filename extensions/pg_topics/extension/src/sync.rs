@@ -4,7 +4,7 @@ use pgrx::pg_sys::panic::CaughtError;
 use pgrx::prelude::*;
 use pgrx::spi::{self, quote_identifier, quote_literal, quote_qualified_identifier};
 
-use crate::{as_owner, caller, queue_owner, read_one, text_arg};
+use crate::{arg, as_owner, caller, queue_owner, read_one, text_arg};
 
 const SAVEPOINTS: usize = 50;
 
@@ -29,7 +29,7 @@ fn sync_target(who: &str, schema_name: &str, topic: &str) -> spi::Result<Target>
                  FROM topic.topic_config t LEFT JOIN pg_catalog.pg_class c ON c.oid = t.sync_table
                  WHERE t.schema_name = $1 AND t.topic = $2",
                 Some(1),
-                Some(vec![text_arg(schema_name), text_arg(topic)]),
+                &[text_arg(schema_name), text_arg(topic)],
             )?
             .first();
         if row.is_empty() {
@@ -59,7 +59,7 @@ fn columns(base: pg_sys::Oid) -> spi::Result<Vec<String>> {
         "SELECT coalesce(array_agg(attname::text ORDER BY attnum), '{}') FROM pg_catalog.pg_attribute
          WHERE attrelid = $1 AND attnum > 0 AND NOT attisdropped AND attgenerated = ''
            AND attidentity <> 'a' AND attname <> 'event_at'",
-        vec![(PgBuiltInOids::OIDOID.oid(), base.into_datum())],
+        vec![arg(base, PgBuiltInOids::OIDOID.oid())],
     )?
     .unwrap_or_default())
 }
@@ -138,7 +138,7 @@ fn savepoint<R>(f: impl FnOnce() -> spi::Result<R>) -> Result<R, String> {
             ereport: report, ..
         }) = e;
         if !bad_record(report.sql_error_code()) {
-            ereport!(ERROR, report.sql_error_code(), report.message());
+            ereport!(ERROR, report.sql_error_code(), report.message().to_owned());
         }
         Err(report.message().to_string())
     })
@@ -152,7 +152,7 @@ fn lock(schema_name: &str, topic: &str, wait: bool) -> spi::Result<bool> {
     );
     Ok(Spi::get_one_with_args::<bool>(
         &sql,
-        vec![text_arg(&format!("__pg_topics_sync:{schema_name}.{topic}"))],
+        &[text_arg(&format!("__pg_topics_sync:{schema_name}.{topic}"))],
     )? == Some(true))
 }
 
@@ -171,7 +171,7 @@ fn sync_topic(schema_name: &str, topic: &str, max_rows: default!(i32, 1000)) -> 
     else {
         Spi::run_with_args(
             "UPDATE topic.topic_config SET sync_enabled = false WHERE schema_name = $1 AND topic = $2",
-            Some(vec![text_arg(schema_name), text_arg(topic)]),
+            &[text_arg(schema_name), text_arg(topic)],
         )?;
         warning!(
             "topic.sync_topic: {schema_name}.{topic} stops syncing, because its base table or the column {} is gone, or its error table has another owner or is gone",
@@ -191,7 +191,7 @@ fn sync_topic(schema_name: &str, topic: &str, max_rows: default!(i32, 1000)) -> 
                    ON p.schema_name = o.schema_name AND p.topic = o.topic AND p.band = o.band
                  WHERE o.schema_name = $1 AND o.topic = $2 AND o.group_name = $3",
                 Some(1),
-                Some(names()),
+                &names(),
             )?
             .first()
             .get_three::<Vec<i16>, Vec<i64>, bool>()
@@ -220,9 +220,9 @@ fn sync_topic(schema_name: &str, topic: &str, max_rows: default!(i32, 1000)) -> 
                        ORDER BY x.log_offset, x.band LIMIT $3) b"
             ),
             vec![
-                (PgBuiltInOids::INT2ARRAYOID.oid(), bands.into_datum()),
-                (PgBuiltInOids::INT8ARRAYOID.oid(), positions.into_datum()),
-                (PgBuiltInOids::INT4OID.oid(), max_rows.into_datum()),
+                arg(bands, PgBuiltInOids::INT2ARRAYOID.oid()),
+                arg(positions, PgBuiltInOids::INT8ARRAYOID.oid()),
+                arg(max_rows, PgBuiltInOids::INT4OID.oid()),
             ],
         )
     })?
@@ -240,11 +240,7 @@ fn sync_topic(schema_name: &str, topic: &str, max_rows: default!(i32, 1000)) -> 
     );
     let apply = |batch: &[String]| {
         let json = format!("[{}]", batch.join(","));
-        savepoint(|| {
-            as_owner(writer, || {
-                Spi::run_with_args(&merge, Some(vec![text_arg(&json)]))
-            })
-        })
+        savepoint(|| as_owner(writer, || Spi::run_with_args(&merge, &[text_arg(&json)])))
     };
     let done = if apply(&records).is_ok() {
         records.len()
@@ -271,10 +267,10 @@ fn sync_topic(schema_name: &str, topic: &str, max_rows: default!(i32, 1000)) -> 
                          ON CONFLICT (band, log_offset)
                          DO UPDATE SET error = EXCLUDED.error, failed_at = EXCLUDED.failed_at"
                     ),
-                    Some(vec![
-                        (PgBuiltInOids::TEXTARRAYOID.oid(), failed.into_datum()),
-                        (PgBuiltInOids::TEXTARRAYOID.oid(), errors.into_datum()),
-                    ]),
+                    &[
+                        arg(failed, PgBuiltInOids::TEXTARRAYOID.oid()),
+                        arg(errors, PgBuiltInOids::TEXTARRAYOID.oid()),
+                    ],
                 )
             })?;
         }
@@ -288,7 +284,7 @@ fn sync_topic(schema_name: &str, topic: &str, max_rows: default!(i32, 1000)) -> 
                FROM pg_catalog.jsonb_to_recordset($4::jsonb) AS u(band smallint, log_offset bigint)
                GROUP BY u.band) n
          WHERE o.schema_name = $1 AND o.topic = $2 AND o.group_name = $3 AND o.band = n.band",
-        Some(args),
+        &args,
     )?;
     Ok(done as i32)
 }
@@ -346,7 +342,7 @@ fn retry_errors(
                          ORDER BY failed_at, band, log_offset LIMIT {SAVEPOINTS}"
                     ),
                     None,
-                    None,
+                    &[],
                 )?
                 .map(|row| {
                     Ok((
@@ -360,10 +356,10 @@ fn retry_errors(
         let mut bad: (Vec<i16>, Vec<i64>, Vec<String>) = Default::default();
         for (band, offset) in rows {
             let args = vec![
-                (PgBuiltInOids::INT2OID.oid(), band.into_datum()),
-                (PgBuiltInOids::INT8OID.oid(), offset.into_datum()),
+                arg(band, PgBuiltInOids::INT2OID.oid()),
+                arg(offset, PgBuiltInOids::INT8OID.oid()),
             ];
-            match savepoint(|| Spi::run_with_args(&merge, Some(args))) {
+            match savepoint(|| Spi::run_with_args(&merge, &args)) {
                 Ok(()) => {
                     ok.0.push(band);
                     ok.1.push(offset);
@@ -381,10 +377,10 @@ fn retry_errors(
                 "DELETE FROM {errors_table} q USING unnest($1::smallint[], $2::bigint[]) d(band, log_offset)
                  WHERE q.band = d.band AND q.log_offset = d.log_offset"
             ),
-            Some(vec![
-                (PgBuiltInOids::INT2ARRAYOID.oid(), ok.0.into_datum()),
-                (PgBuiltInOids::INT8ARRAYOID.oid(), ok.1.into_datum()),
-            ]),
+            &[
+                arg(ok.0, PgBuiltInOids::INT2ARRAYOID.oid()),
+                arg(ok.1, PgBuiltInOids::INT8ARRAYOID.oid()),
+            ],
         )?;
         Spi::run_with_args(
             &format!(
@@ -392,11 +388,11 @@ fn retry_errors(
                  FROM unnest($1::smallint[], $2::bigint[], $3::text[]) e(band, log_offset, error)
                  WHERE q.band = e.band AND q.log_offset = e.log_offset"
             ),
-            Some(vec![
-                (PgBuiltInOids::INT2ARRAYOID.oid(), bad.0.into_datum()),
-                (PgBuiltInOids::INT8ARRAYOID.oid(), bad.1.into_datum()),
-                (PgBuiltInOids::TEXTARRAYOID.oid(), bad.2.into_datum()),
-            ]),
+            &[
+                arg(bad.0, PgBuiltInOids::INT2ARRAYOID.oid()),
+                arg(bad.1, PgBuiltInOids::INT8ARRAYOID.oid()),
+                arg(bad.2, PgBuiltInOids::TEXTARRAYOID.oid()),
+            ],
         )?;
         Ok(counts)
     })?;
