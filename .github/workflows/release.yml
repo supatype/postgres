@@ -1,0 +1,85 @@
+name: Release
+
+# One product version, one tag, one GitHub Release, and every artefact that
+# release ships built from it.
+#
+# release-please reads the conventional commits merged into develop, opens a PR
+# bumping version.txt and CHANGELOG.md, and creates the tag and the release when
+# that PR merges. `fix` bumps the patch, `feat` the minor, and `!` or
+# `BREAKING CHANGE` the major.
+#
+# The tag is `v<version>` and names the product, not PostgreSQL: v20.0.0 ships a
+# 17 archive and the image `17-20.0.0`. The major travels in the image tag and
+# in the archive name only, so a release can add a major without the version
+# line restarting.
+#
+# The build pipelines run from this same workflow run, as reusable workflows,
+# because GitHub does not start workflows for refs GITHUB_TOKEN created. A tag
+# release-please pushed would otherwise appear with no image and no archive
+# behind it, and nothing would report it.
+on:
+  push:
+    branches:
+      - develop
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+# One release PR at a time. Two runs racing would both force-push the release
+# branch, and the loser leaves a PR describing a version that is no longer next.
+concurrency:
+  group: release-please-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release-please:
+    name: Maintain the release PR
+    runs-on: ubuntu-latest
+    outputs:
+      # Set only on the run that created the tag, which is the run that has to
+      # build and publish. Every other run leaves them empty.
+      release_created: ${{ steps.release.outputs.release_created }}
+      tag_name: ${{ steps.release.outputs.tag_name }}
+    steps:
+      # The release PR is opened with GITHUB_TOKEN, and GitHub does not run
+      # workflows for refs that token created, so no PR check runs on it. It
+      # changes three text files and no code; the pipelines it drives are tested
+      # on every push to develop.
+      - id: release
+        uses: googleapis/release-please-action@668c1de704f17c706ec89857d41bc761a4835d9a # v5.0.2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          config-file: release-please-config.json
+          # The version line has to be stated, not inferred. Every release before
+          # 20.0.0 was tagged by hand, so there is no merged release PR for
+          # release-please to read the previous version from, and it would start
+          # the line at 1.0.0, below the tags it has to stay above. The manifest
+          # names 20.0.0, the version the cutover tag publishes, and release-please
+          # keeps it in step from there.
+          manifest-file: .release-please-manifest.json
+
+  image:
+    name: Publish the images
+    needs: release-please
+    if: needs.release-please.outputs.release_created == 'true'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/build-release.yml
+    secrets: inherit
+    with:
+      tag: ${{ needs.release-please.outputs.tag_name }}
+
+  archives:
+    name: Publish the native archives
+    needs: release-please
+    if: needs.release-please.outputs.release_created == 'true'
+    # The release job attaches the archives to the GitHub Release the tag just
+    # created, which needs write access to it.
+    permissions:
+      contents: write
+    uses: ./.github/workflows/native-archives.yml
+    secrets: inherit
+    with:
+      tag: ${{ needs.release-please.outputs.tag_name }}
