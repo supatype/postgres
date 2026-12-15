@@ -128,8 +128,12 @@ fn check_duplicates(
     Ok(TableIterator::new(rows))
 }
 
+// PostgreSQL 18 no longer declares proc_exit noreturn, so its binding returns () there. The
+// unreachable!() after the call keeps the successful-connect arm typed as the client on every
+// major; 17 and earlier already return !, which makes that line unreachable (and the allow mute).
 #[no_mangle]
 #[pg_guard]
+#[allow(unreachable_code)]
 pub extern "C-unwind" fn pg_topics_partition_main(_arg: pg_sys::Datum) {
     BackgroundWorker::attach_signal_handlers(SignalWakeFlags::SIGTERM);
     let database = BackgroundWorker::get_extra();
@@ -151,7 +155,8 @@ pub extern "C-unwind" fn pg_topics_partition_main(_arg: pg_sys::Datum) {
                 "pg_topics partition worker: cannot connect to {database} over the socket in {socket:?}: {}. The worker tries again in 5 s.",
                 pgt::partitions::message(&e)
             );
-            unsafe { pg_sys::proc_exit(1) }
+            unsafe { pg_sys::proc_exit(1) };
+            unreachable!("pg_sys::proc_exit does not return")
         }
     };
     let mut ticks: u64 = 0;

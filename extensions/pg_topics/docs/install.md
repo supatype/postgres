@@ -206,6 +206,10 @@ Version 0.1.1 rebuilds the extension on pgrx 0.20.1 without changing the SQL cat
 0.1.0 moves to it with `ALTER EXTENSION pg_topics UPDATE`, through the no-op upgrade script
 `pg_topics--0.1.0--0.1.1.sql`.
 
+Version 0.1.2 fixes the partition worker's connect error path so the extension builds on PostgreSQL
+18, again without changing the SQL catalogue. An install at 0.1.1 moves to it through
+`pg_topics--0.1.1--0.1.2.sql`.
+
 ## Remove pg_topics
 
 Warning: removing the extension deletes every offset, consumer group and topic setting. Export any data that you need first.
