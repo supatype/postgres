@@ -457,9 +457,12 @@ jobs:
   publish-cdn:
     name: Upload native archives to CDN
     needs: [build, build-windows]
-    # A release comes either from a tag push or from release-please calling this
-    # workflow with the tag it just created.
-    if: github.ref_type == 'tag' || github.event_name == 'workflow_call'
+    # A release comes either from a tag push (or a dispatch on a tag) or from
+    # release-please calling this workflow with the tag it just created. In a
+    # reusable workflow github.event_name is the caller's event (push to develop),
+    # never workflow_call, and the ref is the caller's branch, so the input is
+    # what tells that call apart from a build-only dispatch on develop.
+    if: github.ref_type == 'tag' || inputs.tag != ''
     runs-on: ubuntu-latest
     env:
       AWS_ACCESS_KEY_ID: ${{ secrets.CDN_AWS_ACCESS_KEY_ID }}
@@ -550,9 +553,12 @@ jobs:
   release:
     name: Sign, Update CDN & Release
     needs: [publish-cdn, extension-package]
-    # A release comes either from a tag push or from release-please calling this
-    # workflow with the tag it just created.
-    if: github.ref_type == 'tag' || github.event_name == 'workflow_call'
+    # A release comes either from a tag push (or a dispatch on a tag) or from
+    # release-please calling this workflow with the tag it just created. In a
+    # reusable workflow github.event_name is the caller's event (push to develop),
+    # never workflow_call, and the ref is the caller's branch, so the input is
+    # what tells that call apart from a build-only dispatch on develop.
+    if: github.ref_type == 'tag' || inputs.tag != ''
     runs-on: ubuntu-latest
     permissions:
       contents: write
