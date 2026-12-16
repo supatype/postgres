@@ -70,7 +70,12 @@ ARG PG_MAJOR
 LABEL org.opencontainers.image.licenses="PostgreSQL"
 COPY LICENSE /LICENSE
 
-ARG PG_GRAPHQL_VERSION=1.6.3
+# 1.5.12 supports PostgreSQL 17 and 18 and keeps GraphQL introspection on by default.
+# pg_graphql 1.6.0 disabled introspection unless each exposed schema opts in with
+# @graphql({"introspection": true}); existing Supatype databases do not carry that directive, so
+# __schema/__type queries (GraphiQL, codegen and the engine integration test) return
+# Unknown field errors on 1.6.3. Revisit once the schema setup writes the directive.
+ARG PG_GRAPHQL_VERSION=1.5.12
 
 # PGDG apt repo (for PostGIS), and what the extension builds below need
 RUN apt-get update && apt-get install -y --no-install-recommends \
