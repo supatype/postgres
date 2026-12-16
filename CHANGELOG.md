@@ -1,5 +1,13 @@
 # Changelog
 
+## [20.1.1](https://github.com/supatype/postgres/compare/v20.1.0...v20.1.1) (2026-12-16)
+
+
+### Bug Fixes
+
+* **release:** publish native archives when release-please calls the workflow ([e9cf660](https://github.com/supatype/postgres/commit/e9cf660b615838548a7ad7a12777e9e6ae7eddd0))
+* **release:** publish native archives when release-please calls the workflow ([352e9e6](https://github.com/supatype/postgres/commit/352e9e69c074eb53c642666e4f4f0a750874a633))
+
 ## [20.1.0](https://github.com/supatype/postgres/compare/v20.0.0...v20.1.0) (2026-12-15)
 
 
