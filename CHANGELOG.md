@@ -1,5 +1,13 @@
 # Changelog
 
+## [20.1.2](https://github.com/supatype/postgres/compare/v20.1.1...v20.1.2) (2026-12-16)
+
+
+### Bug Fixes
+
+* **docker:** pin pg_graphql to 1.5.12 to keep GraphQL introspection ([9f6f27b](https://github.com/supatype/postgres/commit/9f6f27b18b38bc10080bfd07a79e4d24def7d90f))
+* **docker:** pin pg_graphql to 1.5.12 to keep GraphQL introspection ([60d85d1](https://github.com/supatype/postgres/commit/60d85d18db69e441b9b8ae88aecef76520434145))
+
 ## [20.1.1](https://github.com/supatype/postgres/compare/v20.1.0...v20.1.1) (2026-12-16)
 
 
