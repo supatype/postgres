@@ -61,7 +61,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        pg: [17]
+        pg: [17, 18]
     steps:
       - uses: actions/checkout@v4
         if: needs.changes.outputs.pgt == 'true'
@@ -110,14 +110,14 @@ jobs:
 
       - name: Set up the pgrx build environment
         if: needs.changes.outputs.pgt == 'true'
-        run: bash extensions/pg_topics/bench/setup_local_pg.sh
+        run: bash extensions/pg_topics/bench/setup_local_pg.sh ${{ matrix.pg }}
 
       - name: Extension fmt + clippy
         if: needs.changes.outputs.pgt == 'true'
         working-directory: extensions/pg_topics/extension
         env:
           PGRX_HOME: /home/runner/.cache/pg_topics/pgrx
-          PG_CONFIG: /home/runner/.cache/pg_topics/pg17/usr/lib/postgresql/17/bin/pg_config
+          PG_CONFIG: /home/runner/.cache/pg_topics/pg${{ matrix.pg }}/usr/lib/postgresql/${{ matrix.pg }}/bin/pg_config
         run: |
           cargo fmt --check
           cargo clippy --locked --all-targets --no-default-features --features "pg${{ matrix.pg }} pg_test" -- -D warnings
@@ -127,7 +127,7 @@ jobs:
         working-directory: extensions/pg_topics/extension
         env:
           PGRX_HOME: /home/runner/.cache/pg_topics/pgrx
-          PG_CONFIG: /home/runner/.cache/pg_topics/pg17/usr/lib/postgresql/17/bin/pg_config
+          PG_CONFIG: /home/runner/.cache/pg_topics/pg${{ matrix.pg }}/usr/lib/postgresql/${{ matrix.pg }}/bin/pg_config
         run: cargo pgrx test pg${{ matrix.pg }}
 
       - name: pg_topics untouched
@@ -146,7 +146,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        pg: [17]
+        pg: [17, 18]
     steps:
       - uses: actions/checkout@v4
         if: needs.changes.outputs.pgt == 'true'
@@ -187,14 +187,14 @@ jobs:
 
       - name: Set up the pgrx build environment
         if: needs.changes.outputs.pgt == 'true'
-        run: bash extensions/pg_topics/bench/setup_local_pg.sh
+        run: bash extensions/pg_topics/bench/setup_local_pg.sh ${{ matrix.pg }}
 
       - name: Run gate harnesses
         if: needs.changes.outputs.pgt == 'true'
         working-directory: extensions/pg_topics
         env:
           PGRX_HOME: /home/runner/.cache/pg_topics/pgrx
-          PG_CONFIG: /home/runner/.cache/pg_topics/pg17/usr/lib/postgresql/17/bin/pg_config
+          PG_CONFIG: /home/runner/.cache/pg_topics/pg${{ matrix.pg }}/usr/lib/postgresql/${{ matrix.pg }}/bin/pg_config
         run: |
           failed=""
           for h in stamp_order stamper durability ordering stamper_split retention sync sql_consumer \
