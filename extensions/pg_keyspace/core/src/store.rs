@@ -15,7 +15,7 @@
 //! Not MVCC. No tuple headers. No vacuum. Entries are overwritten in place.
 
 use crate::shmem::Shmem;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{fence, AtomicBool, AtomicI64, AtomicU64, Ordering};
 
 // v3 widens Entry with `staged_seq` and PartMeta with `commit_watermark`, for
 // values handed to the persistence worker by reference instead of being copied
@@ -223,12 +223,19 @@ unsafe fn stable_version(e: *mut Entry) -> u64 {
 #[inline]
 unsafe fn seq_begin(e: *mut Entry) {
     (*e).version.fetch_add(1, Ordering::AcqRel);
+    // Publish the odd version before any payload store. A release RMW orders
+    // earlier operations only; on a weakly ordered CPU (arm64) the payload
+    // store could otherwise become visible while a reader still sees the old
+    // even version.
+    fence(Ordering::Release);
 }
 
 /// Close a write: version goes even again, one higher than any reader that
 /// sampled it before the write started, so the retry sees the change.
 #[inline]
 unsafe fn seq_end(e: *mut Entry) {
+    // Complete every payload store before flipping the version back to even.
+    fence(Ordering::Release);
     (*e).version.fetch_add(1, Ordering::Release);
 }
 
@@ -1921,6 +1928,10 @@ impl Store {
                 let len = (*e).val_len as usize;
                 let mut out = vec![0u8; len];
                 std::ptr::copy_nonoverlapping(self.data_ptr(p).add(off), out.as_mut_ptr(), len);
+                // Complete the payload loads before re-reading the version, so
+                // a weakly ordered CPU cannot observe the old even version
+                // after the payload was spliced by an overlapping write.
+                fence(Ordering::Acquire);
                 // Re-check only after the copy. Validating first and handing
                 // back a borrow, as this used to, left the caller copying
                 // outside the guard: a rewrite in that window put a spliced
@@ -1968,6 +1979,9 @@ impl Store {
                 let len = (*e).val_len as usize;
                 let mut out = vec![0u8; len];
                 std::ptr::copy_nonoverlapping(self.data_ptr(p).add(off), out.as_mut_ptr(), len);
+                // The payload copy must finish before the version re-read; a
+                // load-acquire on the version only orders later accesses.
+                fence(Ordering::Acquire);
                 if (*e).version.load(Ordering::Acquire) == v1 {
                     return Some(out); // nothing moved underneath us
                 }
