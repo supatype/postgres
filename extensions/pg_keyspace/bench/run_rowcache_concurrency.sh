@@ -182,7 +182,9 @@ echo "########## 1. concurrent read-through against invalidation ##########"
 N0=$(log_lines)
 OUT=$($PGBIN/pgbench -h /tmp -p $PORT -U postgres -n -c $CLIENTS -j 4 -T $SECS \
         -f /tmp/rcconc_read.sql@8 -f /tmp/rcconc_write.sql@2 postgres 2>&1)
-TX=$(grep -oP 'actually processed: \K[0-9]+' <<<"$OUT")
+# pgbench 18 prints more than one "actually processed" line when several scripts are given;
+# the first is the total, matching run_soak.sh's parser.
+TX=$(grep -oP 'actually processed: \K[0-9]+' <<<"$OUT" | head -1)
 ABORTED=$(grep -c "aborted in command" <<<"$OUT")
 chk "no backend segfaulted" "0" "$(crashes_since $N0)"
 chk "no client was aborted by a dying backend" "0" "$ABORTED"
