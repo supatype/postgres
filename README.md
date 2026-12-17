@@ -11,19 +11,19 @@ Published as a multi-arch Docker image and native binary archives for all major 
 ## Docker image
 
 ```bash
-docker pull supatype/postgres:17-latest
+docker pull supatype/postgres:18-latest
 ```
 
 | Tag | Description |
 |---|---|
 | `17-latest` | Most recent release's PostgreSQL 17 image; moves only when a release is published, not on `develop` pushes |
 | `17-20.0.0` | Pinned, immutable release: PostgreSQL major, then the product version |
-| `18-latest` | Same for PostgreSQL 18 |
+| `18-latest` | Most recent release's PostgreSQL 18 image; moves only when a release is published, not on `develop` pushes |
 | `18-20.0.0` | The PostgreSQL 18 image of release `20.0.0` |
-| `latest` | Alias for `17-latest`, the leg the CLI pins for new projects |
+| `latest` | Alias for `18-latest`, the default major and the leg the CLI pins for new projects |
 | `develop` | Latest build from the `develop` branch |
 
-The PostgreSQL major is the first part of every release tag, and the product version is not: `v20.0.0` is the git tag and release, `17-20.0.0` and `18-20.0.0` are its images. Both majors ship from the same tag, and each `<major>-latest` moves with it. `latest` stays on 17 until 18 is validated as the default.
+The PostgreSQL major is the first part of every release tag, and the product version is not: `v20.0.0` is the git tag and release, `17-20.0.0` and `18-20.0.0` are its images. Both majors ship from the same tag, and each `<major>-latest` moves with it. `latest` names PostgreSQL 18, the default; 17 remains published for rollback.
 
 Multi-arch: `linux/amd64` and `linux/arm64`.
 
@@ -34,7 +34,7 @@ docker run -d \
   --name supatype-postgres \
   -e POSTGRES_PASSWORD=your-password \
   -p 5432:5432 \
-  supatype/postgres:17-latest
+  supatype/postgres:18-latest
 ```
 
 Default superuser is `supatype_admin` (set via `POSTGRES_USER`).
@@ -374,7 +374,7 @@ The manifest states the version line, and it is not decoration: the releases bef
 
 The version is the product's own semver and is not tied to PostgreSQL. It started at `20.0.0`, above the old `17.2.x` line, so it can never look like a downgrade, and it continues from there whatever majors a release ships.
 
-To add a PostgreSQL major, add it to `pg_major` in `build-release.yml`, `native-archives.yml` and `docker-image-test.yml`, with its source version and SHA-256 in the two build matrices. The default major, the leg `latest` and `latest.json` name, is `DEFAULT_PG_MAJOR` in the same files.
+To add a PostgreSQL major, add it to `pg_major` in `build-release.yml`, `native-archives.yml` and `docker-image-test.yml`, with its source version and SHA-256 in the two build matrices. The default major, the leg `latest` and `latest.json` name, is `DEFAULT_PG_MAJOR` in `build-release.yml` and `native-archives.yml`.
 
 ---
 

@@ -12,7 +12,7 @@
 # runner). Only the built artifacts are copied into the runtime image below;
 # the Rust toolchain never lands there.
 # ---------------------------------------------------------------------------
-ARG PG_MAJOR=17
+ARG PG_MAJOR=18
 FROM postgres:${PG_MAJOR}-bookworm AS pgks-builder
 
 # Redeclared after FROM: an ARG before the first FROM is only in scope for FROM

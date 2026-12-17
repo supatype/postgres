@@ -25,7 +25,7 @@ env:
   # The major that `latest`, `latest.json` and the pre-product-line
   # compatibility alias name. Every major is published; this is the one that
   # answers a caller asking for no particular major.
-  DEFAULT_PG_MAJOR: "17"
+  DEFAULT_PG_MAJOR: "18"
   INSTALL_PREFIX: "/usr/local/supatype-pg"
   # cargo-pgrx must match the pgrx = "=..." pin in the extensions' Cargo.toml.
   PGRX_VERSION: "0.20.1"
