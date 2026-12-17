@@ -29,7 +29,7 @@ env:
   # major, tagged <major>-<version>, so `17-20.0.0` is the 17 leg of 20.0.0.
   PG_MAJORS: "17 18"
   # The leg `latest` names. It follows the major most users run.
-  DEFAULT_PG_MAJOR: "17"
+  DEFAULT_PG_MAJOR: "18"
 
 jobs:
   build:
