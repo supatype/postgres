@@ -64,8 +64,8 @@ Default superuser is `supatype_admin` (set via `POSTGRES_USER`).
 Every release publishes `pg_keyspace` and `pg_topics` as a `.deb` and as a portable tarball, on the [releases page](https://github.com/supatype/postgres/releases), so they can go onto a stock PostgreSQL without the image:
 
 ```bash
-curl -LO https://github.com/supatype/postgres/releases/download/v20.0.0/pg_keyspace-0.6.0-pg17-amd64-linux-gnu.deb
-sudo dpkg -i pg_keyspace-0.6.0-pg17-amd64-linux-gnu.deb
+curl -LO https://github.com/supatype/postgres/releases/download/v20.1.3/pg_keyspace-0.6.2-pg17-amd64-linux-gnu.deb
+sudo dpkg -i pg_keyspace-0.6.2-pg17-amd64-linux-gnu.deb
 
 # pg_keyspace and pg_topics are background workers: the server has to preload them before they
 # can be created. Append to whatever shared_preload_libraries already holds, then restart.
@@ -78,12 +78,12 @@ psql -d postgres -c 'CREATE EXTENSION pg_keyspace'
 or, without dpkg, unpack the tarball at `/`:
 
 ```bash
-sudo tar xzf pg_keyspace-0.6.0-pg17-amd64-linux-gnu.tar.gz -C /
+sudo tar xzf pg_keyspace-0.6.2-pg17-amd64-linux-gnu.tar.gz -C /
 ```
 
 The file name and the package version carry two different things:
 
-- The **version** is the extension's own (`0.6.0`, from `default_version` in its `.control`). It moves when the extension moves, not when the product does.
+- The **version** is the extension's own (`0.6.2`, from `default_version` in its `.control`). It moves when the extension moves, not when the product does.
 - The **package name** carries the PostgreSQL major (`pg-keyspace-17`), so a machine running 17 and 18 side by side can install both, and `Depends: postgresql-17` makes `apt` refuse it against the wrong server.
 
 A package installed over the old `pg-keyspace` (the name the first releases used) replaces it rather than colliding with it: `dpkg -i` takes over its files and removes it, which is what the `Replaces` and `Conflicts` fields are for.
