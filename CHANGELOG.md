@@ -1,5 +1,12 @@
 # Changelog
 
+## [20.2.0](https://github.com/supatype/postgres/compare/v20.1.3...v20.2.0) (2026-12-17)
+
+
+### Features
+
+* **release:** make PostgreSQL 18 the default ([ca88c9d](https://github.com/supatype/postgres/commit/ca88c9d0a9b16669ec400d5bd5a6205d5ccefc53))
+
 ## [20.1.3](https://github.com/supatype/postgres/compare/v20.1.2...v20.1.3) (2026-12-17)
 
 
