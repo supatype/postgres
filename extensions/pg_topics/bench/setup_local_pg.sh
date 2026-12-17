@@ -1,7 +1,8 @@
 #!/bin/bash
 set -euo pipefail
 
-PREFIX="$HOME/.cache/pg_topics/pg17"
+PG_MAJOR="${1:-17}"
+PREFIX="$HOME/.cache/pg_topics/pg${PG_MAJOR}"
 PGRX_HOME="$HOME/.cache/pg_topics/pgrx"
 
 copy_tree() {
@@ -13,15 +14,15 @@ copy_tree() {
   cp -a "$src" "$dst"
 }
 
-copy_tree /usr/lib/postgresql/17 "$PREFIX/usr/lib/postgresql/17"
-copy_tree /usr/share/postgresql/17 "$PREFIX/usr/share/postgresql/17"
-copy_tree /usr/include/postgresql/17 "$PREFIX/usr/include/postgresql/17"
+copy_tree "/usr/lib/postgresql/${PG_MAJOR}" "$PREFIX/usr/lib/postgresql/${PG_MAJOR}"
+copy_tree "/usr/share/postgresql/${PG_MAJOR}" "$PREFIX/usr/share/postgresql/${PG_MAJOR}"
+copy_tree "/usr/include/postgresql/${PG_MAJOR}" "$PREFIX/usr/include/postgresql/${PG_MAJOR}"
 
-PG_CONFIG="$PREFIX/usr/lib/postgresql/17/bin/pg_config"
-echo "user-owned PostgreSQL 17 copy at $PREFIX"
+PG_CONFIG="$PREFIX/usr/lib/postgresql/${PG_MAJOR}/bin/pg_config"
+echo "user-owned PostgreSQL ${PG_MAJOR} copy at $PREFIX"
 echo "pg_config --sharedir: $("$PG_CONFIG" --sharedir)"
 
 mkdir -p "$PGRX_HOME"
-PGRX_HOME="$PGRX_HOME" cargo pgrx init --pg17 "$PG_CONFIG"
+PGRX_HOME="$PGRX_HOME" cargo pgrx init "--pg${PG_MAJOR}" "$PG_CONFIG"
 
 echo "pgrx initialised against the copy, PGRX_HOME=$PGRX_HOME"

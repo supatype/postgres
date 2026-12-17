@@ -4,10 +4,12 @@ on:
   pull_request:
     paths:
       - 'extensions/supatype_mask/**'
+      - '.github/workflows/test-supatype-mask.yml'
   push:
     branches: [main]
     paths:
       - 'extensions/supatype_mask/**'
+      - '.github/workflows/test-supatype-mask.yml'
 
 jobs:
   test:
@@ -18,7 +20,7 @@ jobs:
       matrix:
         # PG17+ only: the rewrite touches Var, Query and the node walkers, which are
         # not stable across majors the way pg_guard's ProcessUtility hook is.
-        pg: [17]
+        pg: [17, 18]
 
     steps:
       - uses: actions/checkout@v4

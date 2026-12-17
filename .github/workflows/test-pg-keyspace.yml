@@ -371,7 +371,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        pg: [17]
+        pg: [17, 18]
+    env:
+      # The bench scripts default PGBIN to the PostgreSQL 17 tree; test the leg's own binaries.
+      PGBIN: /usr/lib/postgresql/${{ matrix.pg }}/bin
     steps:
       - uses: actions/checkout@v4
 

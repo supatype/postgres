@@ -4,10 +4,12 @@ on:
   pull_request:
     paths:
       - 'extensions/pg_guard/**'
+      - '.github/workflows/test-pg-guard.yml'
   push:
     branches: [main]
     paths:
       - 'extensions/pg_guard/**'
+      - '.github/workflows/test-pg-guard.yml'
 
 jobs:
   test:
@@ -16,7 +18,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        pg: [17]
+        pg: [17, 18]
 
     steps:
       - uses: actions/checkout@v4
