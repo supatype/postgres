@@ -1,5 +1,12 @@
 # Changelog
 
+## [20.1.3](https://github.com/supatype/postgres/compare/v20.1.2...v20.1.3) (2026-12-17)
+
+
+### Bug Fixes
+
+* **pg_keyspace:** release 0.6.2 with the seqlock memory-order fix ([582d6ca](https://github.com/supatype/postgres/commit/582d6ca6807c4acc5e9f4147e671d48bea14ed36))
+
 ## [20.1.2](https://github.com/supatype/postgres/compare/v20.1.1...v20.1.2) (2026-12-16)
 
 
