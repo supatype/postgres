@@ -5820,23 +5820,35 @@ fn rcdb_discover() {
     }
 }
 
-/// Does the database this worker is connected to have row-cache registrations?
+/// What the database this worker is connected to asks of the decode worker.
 ///
 /// The catalogue is the truth and the directory is a cache of it, so this is the
-/// only thing that decides whether a database gets a slot. A database with no
-/// registrations gets no slot and no turn, which is the "launch lazily" rule:
-/// most clusters have one or two participating databases and should pay nothing
-/// at all for the rest.
-fn rcdb_probe_self() -> i64 {
+/// only thing that decides whether a database gets a slot. Returns the number of
+/// row-cache registrations, and whether the extension is installed here.
+///
+/// A database participates (slot, turn, table-change feed) when it has
+/// registrations OR the extension is installed. The second half is what lets the
+/// REST response cache work for a project that registers no table at all: it
+/// needs the feed, and the feed needs the slot. A database without the extension
+/// still gets nothing, so the cost stays with databases that opted in by
+/// installing it.
+fn rcdb_probe_self() -> (i64, bool) {
     use std::panic::AssertUnwindSafe;
     BackgroundWorker::transaction(AssertUnwindSafe(|| {
+        let installed = get_one_ro::<bool>(
+            "SELECT EXISTS(SELECT 1 FROM pg_extension WHERE extname = 'pg_keyspace')",
+        )
+        .ok()
+        .flatten()
+        .unwrap_or(false);
         if !table_exists("supacache.rowcache_reg") {
-            return 0;
+            return (0, installed);
         }
-        get_one_ro::<i64>("SELECT count(*) FROM supacache.rowcache_reg")
+        let regs = get_one_ro::<i64>("SELECT count(*) FROM supacache.rowcache_reg")
             .ok()
             .flatten()
-            .unwrap_or(0)
+            .unwrap_or(0);
+        (regs, installed)
     }))
 }
 
@@ -6143,7 +6155,7 @@ pub extern "C-unwind" fn pg_keyspace_invalidation_main(arg: pg_sys::Datum) {
     const DISCOVER_EVERY_US: i64 = 30_000_000;
     let mut probed_at = 0i64;
     let mut discovered_at = store::now_micros();
-    let mut regs = 0i64;
+    let mut participates = false;
 
     while !BackgroundWorker::sigterm_received() {
         health_beat(health);
@@ -6153,15 +6165,16 @@ pub extern "C-unwind" fn pg_keyspace_invalidation_main(arg: pg_sys::Datum) {
         let now = store::now_micros();
         if now.saturating_sub(probed_at) >= PROBE_EVERY_US || probed_at == 0 {
             probed_at = now;
-            regs = rcdb_probe_self();
-            let state = if regs > 0 { DB_PARTICIPATING } else { DB_IDLE };
+            let (regs, installed) = rcdb_probe_self();
+            participates = regs > 0 || installed;
+            let state = if participates { DB_PARTICIPATING } else { DB_IDLE };
             if let Some(s) = rcdb_publish(datoid, &dbname, state) {
                 s.registrations.store(regs, Ordering::Release);
                 s.last_probe_us.store(now, Ordering::Release);
             }
         }
 
-        if regs == 0 {
+        if !participates {
             // Retire the database rather than leaving a slot behind. A slot
             // retains WAL until it is consumed, and one kept for a database
             // nobody caches any more pins WAL for the whole cluster with
@@ -6505,7 +6518,14 @@ fn load_registrations_spi() -> i64 {
         Some(v) => v,
         None => return 0,
     };
-    let rows: Vec<(u32, Vec<i16>)> = Spi::connect(|client| {
+    // The catalogue is created by the first registration, not by CREATE EXTENSION.
+    // A database that has the extension and has never registered a table (which now
+    // participates, for the table-change feed) has nothing to load, and selecting
+    // from a table that is not there would raise and kill the worker.
+    let rows: Vec<(u32, Vec<i16>)> = if !table_exists("supacache.rowcache_reg") {
+        Vec::new()
+    } else {
+        Spi::connect(|client| {
         let mut out = Vec::new();
         let t = match client.select(
             "SELECT to_regclass(r.tbl)::oid, r.attnums FROM supacache.rowcache_reg r \
@@ -6526,7 +6546,8 @@ fn load_registrations_spi() -> i64 {
             }
         }
         out
-    });
+        })
+    };
     let mut n = 0i64;
     for (relid, attnums) in rows {
         let packed: Vec<u8> = attnums.iter().flat_map(|a| a.to_le_bytes()).collect();
@@ -8430,12 +8451,11 @@ mod supacache {
                 )
             })
             .unwrap_or(false);
-        // Tell the directory straight away when that was the last one, rather
-        // than waiting for a pool worker's next probe to notice. Retiring a
-        // database is not tidiness: its slot retains WAL until it is consumed,
-        // and one kept for a database nobody caches any more pins WAL for the
-        // whole cluster with nothing to show for it. The worker still does the
-        // dropping -- this only shortens how long it takes to find out.
+        // Tell the directory straight away when that was the last one. The state is
+        // left alone: this function lives in the extension, so the database still
+        // has it installed and still participates (the table-change feed needs its
+        // slot whether or not a table is registered). The worker retires the slot
+        // itself if the extension is dropped.
         // xid-ok: unregister path, the same call writes
         let left = Spi::get_one::<i64>("SELECT count(*) FROM supacache.rowcache_reg")
             .ok()
@@ -8444,7 +8464,6 @@ mod supacache {
         if left == 0 {
             if let Some(s) = rcdb_find(rc_db()) {
                 s.registrations.store(0, Ordering::Release);
-                s.state.store(DB_IDLE, Ordering::Release);
             }
         }
         dropped

@@ -100,7 +100,7 @@ su postgres -c "$PGBIN/initdb -D $PGDATA -U postgres" >/dev/null 2>&1
   # being exercised: a change that cannot be applied blocks the channel instead
   # of being consumed and forgotten.
   echo "pg_keyspace.rowcache_refill = on"
-  echo "pg_keyspace.rowcache_invalidation_workers = 2"
+  echo "pg_keyspace.rowcache_invalidation_workers = 3"
   echo "wal_level = logical"
   echo "max_replication_slots = 16"
   echo "max_wal_senders = 16"
@@ -127,7 +127,9 @@ restart
 # `postgres` too: the per-database view is cluster-wide and is read from ONE
 # database, which is how a monitoring collector uses it. Without the extension
 # there, section 4's assertion fails on a missing relation rather than on what
-# it is checking. It registers nothing, so it stays idle and costs no slot.
+# it is checking. It registers nothing but has the extension, so it participates
+# (a slot and a worker turn), and the pool above is sized for all three
+# participants so that no database waits for its turn.
 for d in postgres victim bystander; do Q "CREATE EXTENSION pg_keyspace" $d >/dev/null; done
 restart
 

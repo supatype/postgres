@@ -964,9 +964,11 @@ The pool is bounded by that setting and **not** by how many databases exist.
 It is the same trade the autovacuum launcher makes, and the reason this is a pool
 rather than a worker per database: otherwise a cluster's process count becomes a
 function of its tenant count, which is the thing per-project-database
-provisioning can least afford. Databases are picked up **lazily**: one with no
-registrations gets no slot, no worker and no turn, so a cluster with fifty
-databases and two that cache pays for two.
+provisioning can least afford. Databases are picked up **lazily**: one that does not have
+the extension installed and has no registrations gets no slot, no worker and no
+turn, so a cluster with fifty databases and two that have `pg_keyspace` pays for
+two. A database that has the extension installed participates even with no
+registered table, because the table-change feed (below) needs its slot.
 
 `supacache.pg_stat_keyspace_rowcache_databases` is where this is visible: one
 row per database, with its state, its slot, how long since it was last
@@ -1203,7 +1205,8 @@ further invalidation, so alert on the worker being alive rather than assuming.
 Besides dropping cached rows, the invalidation worker tells subscribers **which
 tables changed**. After every drain pass it publishes one JSON message on the
 RESP pub/sub channel `supacache:table_changes`, in every database that has a
-decode slot (that is, a database with at least one registered table):
+decode slot (that is, a database with the extension installed or at least one
+registered table):
 
 ```json
 {"v":1,"db":"postgres","epoch":"9f2c4a1b7e3d5c60","seq":42,"interval_ms":200,"all":false,"tables":["public.company","public.job_post"]}
@@ -1236,9 +1239,10 @@ read-your-writes.
 - `wal_level = logical` and `pg_keyspace.rowcache_decode = on`: the feed is a
   product of the decode worker, so it exists exactly where the row cache's
   invalidation does.
-- At least one table registered in the database (`supacache.rowcache_register`),
-  because a database with no registrations gets no slot and no worker turn. A
-  deployment that only wants the feed registers one table.
+- The extension installed in the database (`CREATE EXTENSION pg_keyspace`). A
+  database with the extension participates whether or not it has a registered
+  table, so a deployment that only wants the feed registers nothing. A database
+  without the extension gets no slot and no feed.
 - `max_replication_slots` and `max_worker_processes` large enough for one slot
   per such database and the invalidation pool.
 - `pg_keyspace.tenant`, only if subscribers are tenant-scoped. With it set (in

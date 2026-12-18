@@ -114,14 +114,15 @@ stop_pg
 start_pg; wait_ready || { echo "NO START"; exit 1; }
 sleep 2
 # The pool is up, which is not the same as the cache being SERVED. Databases are
-# picked up lazily since #120: one with no registrations gets no slot, no worker
-# and no turn, so it correctly reads as not coherent until something is
-# registered. Asking for coherence here -- before section 1 registers anything --
-# could only ever time out.
+# picked up lazily since #120: one with neither the extension nor a registration
+# gets no slot, no worker and no turn. This one has the extension, so it
+# participates (for the table-change feed) and becomes coherent with nothing
+# registered.
 chk "an invalidation worker is running" "t" \
     "$([ "$(psql_ "SELECT count(*) FROM supacache.pg_stat_keyspace_activity \
                     WHERE role='invalidation' AND alive")" -ge 1 ] && echo t || echo f)"
-chk "and this database is not served yet, having registered nothing" "f" \
+for _ in $(seq 1 60); do [ "$(psql_ "SELECT coherent FROM supacache.rowcache_coherence()")" = "t" ] && break; sleep 1; done
+chk "and this database is served with nothing registered, the extension being installed" "t" \
     "$(psql_ "SELECT coherent FROM supacache.rowcache_coherence()")"
 # Guard, because a dead worker makes everything below meaningless: the section
 # that matters asserts a registration survives a restart, and a worker stuck in

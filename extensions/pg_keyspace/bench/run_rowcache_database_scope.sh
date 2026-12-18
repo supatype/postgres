@@ -122,11 +122,12 @@ B_OID=$(Q "SELECT 'public.orders'::regclass::oid" proj_b)
 chk "the cloned databases really share a relid ($A_OID / $B_OID)" "same" \
     "$([ "$A_OID" = "$B_OID" ] && echo same || echo different)"
 
-# Databases are picked up LAZILY since #120: one with no registrations gets no
-# slot, no worker and no turn, and therefore reads as NOT coherent. That is the
-# design, not a fault -- there is nothing to keep coherent -- so registration
-# has to come before any assertion about slots or coherence.
-chk "with nothing registered, proj_a has no slot and is not served" "f" \
+# Databases are picked up LAZILY since #120: one that has neither the extension
+# nor a registration gets no slot, no worker and no turn. One that has the
+# extension participates even with nothing registered, because the table-change
+# feed needs its slot, so it becomes coherent once a pool worker has drained it.
+for _ in $(seq 1 90); do [ "$(Q "SELECT coherent FROM supacache.rowcache_coherence()" proj_a)" = "t" ] && break; sleep 1; done
+chk "with the extension and nothing registered, proj_a participates and is served" "t" \
     "$(Q "SELECT coherent FROM supacache.rowcache_coherence()" proj_a)"
 chk "registering in proj_a succeeds" "t" \
     "$(Q "SELECT supacache.rowcache_register('public.orders')" proj_a)"

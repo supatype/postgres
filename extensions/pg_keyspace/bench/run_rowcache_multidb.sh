@@ -21,8 +21,8 @@
 #   4. a write in a SECONDARY database is actually invalidated. This is the one
 #      assertion the whole issue turns on: everything else can be true while the
 #      cache quietly serves a row nothing will ever take back out;
-#   5. a database with no registrations gets no slot, and one that loses its last
-#      registration has its slot dropped -- a slot retains WAL until it is
+#   5. a database with neither the extension nor a registration gets no slot, and
+#      one that loses the extension has its slot dropped -- a slot retains WAL until it is
 #      consumed, so a forgotten one pins WAL for the whole cluster;
 #   6. the pool is BOUNDED by the GUC. Worker count is something an operator
 #      sets, not a function of how many databases exist. With more databases
@@ -147,9 +147,10 @@ restart
 # views are read from ONE database by a monitoring collector, which is how an
 # operator actually uses them. Without it every assertion below that omits a
 # database argument hits `postgres` and fails on a missing relation rather than
-# on the thing it is checking. `postgres` registers nothing, so it stays idle
-# and costs no slot -- which section 3 relies on for proj_d anyway.
-for d in postgres $DBS proj_d; do Q "CREATE EXTENSION pg_keyspace" $d >/dev/null; done
+# on the thing it is checking. `postgres` registers nothing but has the
+# extension, so it participates (a slot, a turn, the table-change feed). proj_d is
+# the database WITHOUT the extension, which section 3 relies on.
+for d in postgres $DBS; do Q "CREATE EXTENSION pg_keyspace" $d >/dev/null; done
 restart
 
 echo
@@ -171,7 +172,7 @@ done
 for d in $DBS; do
   chk "  $d becomes coherent (a worker took it)" "ok" "$(wait_coherent $d && echo ok || echo timeout)"
 done
-chk "the directory reports three participating databases" "3" \
+chk "the directory reports four participating databases (proj_a-c, and postgres by extension)" "4" \
     "$(Q "SELECT count(*) FROM supacache.pg_stat_keyspace_rowcache_databases WHERE state='participating'")"
 
 echo
@@ -183,9 +184,9 @@ for d in $DBS; do
   chk "  and that slot belongs to $d" "$d" \
       "$(Q "SELECT database FROM pg_replication_slots WHERE slot_name='$S'")"
 done
-# Lazy launch. proj_d has the extension but no registrations, so it must cost
-# nothing: no slot, no WAL retained, no turn in the cycle.
-chk "proj_d registered nothing, so it has no slot" "0" \
+# Lazy launch. proj_d has neither the extension nor a registration, so it must
+# cost nothing: no slot, no WAL retained, no turn in the cycle.
+chk "proj_d has no extension and registered nothing, so it has no slot" "0" \
     "$(Q "SELECT count(*) FROM pg_replication_slots WHERE slot_name='$(slot_of proj_d)'")"
 chk "and the directory marks it idle rather than participating" "idle" \
     "$(Q "SELECT state FROM supacache.pg_stat_keyspace_rowcache_databases WHERE datname='proj_d'")"
@@ -265,9 +266,9 @@ echo
 echo "########## 7. the views are per-database ##########"
 # A single row would show one arbitrary database's decode lag and let an
 # operator believe it was the cluster's.
-chk "the invalidation view has one row per database with a slot" "3" \
+chk "the invalidation view has one row per database with a slot" "4" \
     "$(Q "SELECT count(*) FROM supacache.pg_stat_keyspace_invalidation")"
-chk "and each row names the database its slot belongs to" "3" \
+chk "and each row names the database its slot belongs to" "4" \
     "$(Q "SELECT count(*) FROM supacache.pg_stat_keyspace_invalidation i
           JOIN pg_replication_slots s ON s.slot_name = i.slot_name
           WHERE s.database = i.datname")"
@@ -280,25 +281,38 @@ chk "...and the same view answers for proj_b when asked there" "proj_b" \
     "$(Q "SELECT datname FROM supacache.pg_stat_keyspace_rowcache" proj_b)"
 
 echo
-echo "########## 8. losing the last registration retires the database ##########"
-# A slot retains WAL until it is consumed. One left behind for a database nobody
-# caches any more pins WAL for the WHOLE cluster with nothing to show for it,
-# which is the hazard that makes one-slot-per-database worth being careful about.
+echo "########## 8. dropping the extension retires the database ##########"
+# A slot retains WAL until it is consumed. One left behind for a database that no
+# longer has the extension pins WAL for the WHOLE cluster with nothing to show
+# for it, which is the hazard that makes one-slot-per-database worth being
+# careful about. Losing the last REGISTRATION does not retire a database: the
+# extension is still installed, and the table-change feed still needs its slot.
 C_SLOT=$(slot_of proj_c)
 chk "(setup) proj_c still has its slot" "1" \
     "$(Q "SELECT count(*) FROM pg_replication_slots WHERE slot_name='$C_SLOT'")"
 Q "SELECT supacache.rowcache_unregister('public.orders')" proj_c >/dev/null
+sleep 5
+chk "unregistering the last table keeps proj_c's slot (the extension is still installed)" "1" \
+    "$(Q "SELECT count(*) FROM pg_replication_slots WHERE slot_name='$C_SLOT'")"
+chk "and proj_c still participates" "participating" \
+    "$(Q "SELECT state FROM supacache.pg_stat_keyspace_rowcache_databases WHERE datname='proj_c'")"
+Q "DROP EXTENSION pg_keyspace CASCADE" proj_c >/dev/null
 for _ in $(seq 1 60); do
   [ "$(Q "SELECT count(*) FROM pg_replication_slots WHERE slot_name='$C_SLOT'")" = "0" ] && break
   sleep 1
 done
-chk "unregistering the last table drops proj_c's slot" "0" \
+chk "dropping the extension drops proj_c's slot" "0" \
     "$(Q "SELECT count(*) FROM pg_replication_slots WHERE slot_name='$C_SLOT'")"
+for _ in $(seq 1 90); do
+  [ "$(Q "SELECT state FROM supacache.pg_stat_keyspace_rowcache_databases WHERE datname='proj_c'" proj_a)" = "idle" ] && break
+  sleep 1
+done
 chk "and proj_c reads as idle, not as a stalled participant" "idle" \
-    "$(Q "SELECT state FROM supacache.pg_stat_keyspace_rowcache_databases WHERE datname='proj_c'")"
-chk "the other databases are unaffected" "2" \
-    "$(Q "SELECT count(*) FROM supacache.pg_stat_keyspace_rowcache_databases WHERE state='participating'")"
-# Put it back, so section 9 cycles over three databases rather than two.
+    "$(Q "SELECT state FROM supacache.pg_stat_keyspace_rowcache_databases WHERE datname='proj_c'" proj_a)"
+chk "the other databases are unaffected" "3" \
+    "$(Q "SELECT count(*) FROM supacache.pg_stat_keyspace_rowcache_databases WHERE state='participating'" proj_a)"
+# Put it back, so section 9 cycles over four databases rather than three.
+Q "CREATE EXTENSION pg_keyspace" proj_c >/dev/null
 Q "SELECT supacache.rowcache_register('public.orders')" proj_c >/dev/null
 wait_coherent proj_c
 
@@ -352,6 +366,13 @@ for d in $DBS; do
   chk "  $d is still invalidated under a pool of one" "ok" \
       "$(wait_value $d "SELECT v FROM public.orders WHERE id=99" "cycled-$d" 120 && echo ok || echo timeout)"
 done
+# Converges rather than holds at one instant: with a pool of one the hand-over
+# between four participants leaves one of them briefly mid-turn.
+for _ in $(seq 1 90); do
+  [ "$(Q "SELECT count(*) FROM supacache.pg_stat_keyspace_rowcache_databases
+          WHERE state='participating' AND NOT coherent")" = "0" ] && break
+  sleep 1
+done
 chk "every database is still coherent after cycling" "0" \
     "$(Q "SELECT count(*) FROM supacache.pg_stat_keyspace_rowcache_databases
           WHERE state='participating' AND NOT coherent")"
@@ -367,7 +388,7 @@ echo "########## 10. a database that cannot get a slot is INCOHERENT, not health
 # participating databases. Waiting for the pool to cycle its way into exhaustion
 # would make this timing-dependent, and a run where the exhaustion never
 # happened would pass while testing nothing.
-for d in $DBS; do Q "SELECT pg_drop_replication_slot('$(slot_of $d)')" postgres >/dev/null 2>&1; done
+for d in postgres $DBS; do Q "SELECT pg_drop_replication_slot('$(slot_of $d)')" postgres >/dev/null 2>&1; done
 set_conf "max_replication_slots" "4"
 restart
 # Mark the log HERE. The death check below is titled "over it" -- over the
