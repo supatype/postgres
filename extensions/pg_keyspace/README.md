@@ -1187,12 +1187,71 @@ Concretely:
 - `UPDATE` then an immediate `SELECT` **in another session** can return the
   previous row for up to that window. `DELETE` likewise: the deleted row can
   still be served until the invalidation lands.
+- `TRUNCATE` drops every cached row of the truncated table. The decode plugin
+  has a truncate callback and emits `T <relid>` for each relation; the worker
+  deletes all of that relation's cached rows. (Before this, `TRUNCATE` left the
+  cached rows served from an empty table.)
 
 Two operational consequences worth planning for. The decode slot is **retained
 across shutdown** so invalidation can resume, which means a stopped worker pins
 WAL from its `restart_lsn`: set `max_slot_wal_keep_size`. And if the slot is
 lost, the worker exits and the cache keeps serving whatever it holds with no
 further invalidation, so alert on the worker being alive rather than assuming.
+
+#### The table-change feed
+
+Besides dropping cached rows, the invalidation worker tells subscribers **which
+tables changed**. After every drain pass it publishes one JSON message on the
+RESP pub/sub channel `supacache:table_changes`, in every database that has a
+decode slot (that is, a database with at least one registered table):
+
+```json
+{"v":1,"db":"postgres","epoch":"9f2c4a1b7e3d5c60","seq":42,"interval_ms":200,"all":false,"tables":["public.company","public.job_post"]}
+```
+
+| field | meaning |
+|---|---|
+| `db` | `current_database()` of the slot's database. Ignore messages for any other `db`. |
+| `epoch` | 16 hex characters, fixed while one worker owns that database's slot. A new worker process, a worker taking the database over, or a rebuilt slot starts a new epoch. |
+| `seq` | 1 for the first message of an epoch, then +1 per message. A gap means a message was missed. |
+| `interval_ms` | the worker's poll period (`pg_keyspace.rowcache_decode_ms`, default 200), so a subscriber can tell when the feed has gone quiet. |
+| `tables` | distinct tables with a committed `INSERT`, `UPDATE`, `DELETE` or `TRUNCATE` in the pass, as `format('%I.%I', nspname, relname)`, sorted. Leaf partitions also name their partitioned ancestors. Includes tables with no primary key. |
+| `all` | `true` when the worker cannot name every changed table: more than 256 distinct tables in one pass, a table that no longer resolves, or a change line it could not read. `tables` is then `[]`. Treat it as "everything changed". |
+
+A pass that saw no changes still publishes, with `tables: []`. That is the
+heartbeat. The guarantee is that every committed write to any table in the
+database appears in the `tables` of some message, or in a message with
+`all: true`, **or the feed stops**. A subscriber treats a silent feed as down.
+The feed also stops, deliberately, when the pass could not read the slot, when
+there is no shared bus, and while a pooled worker is serving another database
+(see the cycling note above).
+
+Messages are published after the pass has applied its changes, so a reader that
+has seen a table named reads data the cache is already coherent with. The bound
+is the same one the row cache has: one worker pass plus delivery. It is not
+read-your-writes.
+
+**What a deployment has to set.**
+
+- `wal_level = logical` and `pg_keyspace.rowcache_decode = on`: the feed is a
+  product of the decode worker, so it exists exactly where the row cache's
+  invalidation does.
+- At least one table registered in the database (`supacache.rowcache_register`),
+  because a database with no registrations gets no slot and no worker turn. A
+  deployment that only wants the feed registers one table.
+- `max_replication_slots` and `max_worker_processes` large enough for one slot
+  per such database and the invalidation pool.
+- `pg_keyspace.tenant`, only if subscribers are tenant-scoped. With it set (in
+  `postgresql.conf` or by `ALTER DATABASE ... SET`; a role-level setting is not
+  seen by the worker) the worker publishes to `{tenant}:supacache:table_changes`,
+  which is where a RESP login whose tenant equals that value lands when it
+  subscribes to `supacache:table_changes`. With it unset the worker publishes to
+  the unscoped name, which only an exempt login (an empty tenant) subscribes to.
+  A tenant containing `:` cannot scope a channel and turns the feed off for the
+  worker, with a log line.
+
+The worker resolves relids to names with one read-only query per pass, so the
+feed adds no transaction ids: an idle database is still idle.
 
 ##### Removing it from a database
 
