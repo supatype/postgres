@@ -617,6 +617,19 @@ jobs:
           sudo -E env "PATH=$PATH" "PGRX_HOME=$HOME/.pgrx" \
             bash extensions/pg_keyspace/bench/run_rowcache_idle_xid.sh
 
+      # The table-change feed and TRUNCATE invalidation. The decode plugin had no
+      # truncate callback (a TRUNCATE left cached rows served), and the REST
+      # response cache needs to hear which tables each committed write touched:
+      # from psql, triggers and functions, tables with no primary key, and a
+      # database with the extension and no registered table. Subscribes over RESP
+      # with redis-cli.
+      - name: Table-change feed and TRUNCATE invalidation
+        env:
+          PGKS_BUILD_PROFILE: debug
+        run: |
+          sudo -E env "PATH=$PATH" "PGRX_HOME=$HOME/.pgrx" \
+            bash extensions/pg_keyspace/bench/run_table_changes.sh
+
       # The #130 shape, with real entrants: concurrent registrations into
       # databases that have no catalogue yet, while a pool of workers probes the
       # same databases and races to create the same slots.
