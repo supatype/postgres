@@ -32,6 +32,7 @@ pub mod server;
 pub mod share;
 pub mod shmem;
 pub mod store;
+pub mod table_feed;
 
 #[cfg(test)]
 mod tests {

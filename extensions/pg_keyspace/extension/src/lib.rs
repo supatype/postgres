@@ -64,12 +64,15 @@ mod share;
 mod shmem;
 #[path = "../../core/src/store.rs"]
 mod store;
+#[path = "../../core/src/table_feed.rs"]
+mod table_feed;
 
 use batcher::Tier;
 use durability::Policy;
 use server::{AclRule, AuthConfig, Cred};
 use std::collections::{HashMap, HashSet};
 use store::{Config, Lookup, Store};
+use table_feed::Tables;
 
 const SEG_NAME: &CStr = c"pg_keyspace_segment";
 const RING_NAME: &CStr = c"pg_keyspace_ring";
@@ -120,6 +123,39 @@ static PS_EXT_LOCK: AtomicPtr<pg_sys::LWLock> = AtomicPtr::new(std::ptr::null_mu
 // Built after the fork, each worker would hold private descriptors and wake
 // nobody, which is indistinguishable from having no subscribers.
 static BUS: OnceLock<Arc<pubsub::Bus>> = OnceLock::new();
+
+/// How a push onto the external pub/sub lane went.
+enum Push {
+    /// No bus in this process: the in-process bus of the standalone daemon has no
+    /// shared backing, and an unconfigured cluster has none at all. No subscriber
+    /// is reachable from here.
+    NoBus,
+    /// There is a bus but the lane's lock was never set up.
+    NoLock,
+    /// Queued; the number is how many subscribers it reached.
+    Delivered(i64),
+}
+
+/// Push `message` onto `channel` (already scoped) through the shared bus.
+///
+/// The one place the external lane is written to, shared by `supacache.publish`,
+/// `supacache.publish_relayed` and the invalidation worker's table-change feed.
+/// The lock is held across the push only. It contends with the other external
+/// publishers and with nothing else: no slot worker ever produces into the rings
+/// this lane uses.
+fn push_external(channel: &[u8], message: &[u8]) -> Push {
+    let Some(bus) = BUS.get() else {
+        return Push::NoBus;
+    };
+    let lock = PS_EXT_LOCK.load(Ordering::Acquire);
+    if lock.is_null() {
+        return Push::NoLock;
+    }
+    unsafe { pg_sys::LWLockAcquire(lock, pg_sys::LWLockMode::LW_EXCLUSIVE) };
+    let n = bus.publish_external(channel, message, |p, c| server::glob_match(p, c));
+    unsafe { pg_sys::LWLockRelease(lock) };
+    Push::Delivered(n.unwrap_or(0) as i64)
+}
 
 // GUCs (fixed at postmaster start; the segment is sized from them).
 static GUC_PORT: GucSetting<i32> = GucSetting::<i32>::new(6380);
@@ -4857,24 +4893,41 @@ pub extern "C-unwind" fn pg_keyspace_expiry_main(_arg: pg_sys::Datum) {
 // stays dropped, and with pg_keyspace.rowcache_refill a still-hot key is re-read
 // and re-cached. Either way the next read is correct.
 
-/// Parse one `supacache_keys` line: `<action> <relid> <hexpk>` -> (action,
-/// relid, canonical pk bytes). action is 'I' (insert), 'U' (update) or 'D'
-/// (delete); the pk is hex of the type's output-function text (see `rc_key`).
-/// `ACTION RELID HEXPART [HEXPART ...]` -- one hex token per primary-key column,
-/// in ascending attnum order, which is the order the plugin emits them and the
-/// order the registration stores its attnums in.
-fn parse_change(line: &str) -> Option<(char, u32, Vec<u8>)> {
+/// One decoded change line.
+struct Change {
+    /// 'I' (insert), 'U' (update), 'D' (delete) or 'T' (truncate).
+    action: char,
+    relid: u32,
+    /// The canonical pk the row is cached under. `None` when the plugin could
+    /// not key the row (no replica identity, a NULL key) and for TRUNCATE: the
+    /// line still names the table, which is what the table-change feed needs.
+    pk: Option<Vec<u8>>,
+}
+
+/// Parse one `supacache_keys` line: `<action> <relid> [<hexpk> ...]`.
+///
+/// The key parts are hex of the type's output-function text (see `rc_key`), one
+/// token per primary-key column, in ascending attnum order, which is the order
+/// the plugin emits them and the order the registration stores its attnums in.
+/// A line with no parts is a change to a table the plugin could not key; it is
+/// not an unreadable line.
+fn parse_change(line: &str) -> Option<Change> {
     let mut it = line.split_whitespace();
     let action = it.next()?.chars().next()?;
+    if !matches!(action, 'I' | 'U' | 'D' | 'T') {
+        return None;
+    }
     let relid: u32 = it.next()?.parse().ok()?;
     let mut parts = Vec::new();
     for tok in it {
         parts.push(hex_decode(tok)?);
     }
-    if parts.is_empty() {
-        return None;
-    }
-    Some((action, relid, compose_pk(&parts)))
+    let pk = if parts.is_empty() {
+        None
+    } else {
+        Some(compose_pk(&parts))
+    };
+    Some(Change { action, relid, pk })
 }
 
 /// The configured stem every row-cache decode slot name is built from.
@@ -5071,6 +5124,10 @@ struct Drain {
     /// it were the second is how a cache reports itself healthy while nothing
     /// is invalidating it.
     reached: bool,
+    /// The tables this pass saw written, for the table-change feed. `Some` exactly
+    /// when `reached` is: a pass that never read the slot has nothing to announce,
+    /// and the feed staying silent is how a subscriber learns that.
+    tables: Option<Tables>,
 }
 
 /// Drain pending changes from the slot and apply them to the row cache.
@@ -5157,10 +5214,8 @@ fn drain_invalidations(slot: &str) -> Drain {
     let target = current.min(from.saturating_add(DRAIN_MAX_WAL_BYTES));
     let target_text = lsn_text(target);
 
-    let (changes, unparsed) = BackgroundWorker::transaction(AssertUnwindSafe(|| {
-        let mut out: Vec<(char, u32, Vec<u8>)> = Vec::new();
-        let mut bad = 0u64;
-        let _ = Spi::connect(|client| {
+    let peeked = BackgroundWorker::transaction(AssertUnwindSafe(|| {
+        Spi::connect(|client| {
             let t = client.select(
                 "SELECT data FROM pg_logical_slot_peek_changes($1, $2::pg_lsn, NULL)",
                 None,
@@ -5169,6 +5224,8 @@ fn drain_invalidations(slot: &str) -> Drain {
                     arg(target_text.clone(), PgBuiltInOids::TEXTOID.oid()),
                 ],
             )?;
+            let mut out: Vec<Change> = Vec::new();
+            let mut bad = 0u64;
             for row in t {
                 let data: String = row.get::<String>(1)?.unwrap_or_default();
                 match parse_change(&data) {
@@ -5181,17 +5238,44 @@ fn drain_invalidations(slot: &str) -> Drain {
                     None => bad += 1,
                 }
             }
-            Ok::<(), pgrx::spi::Error>(())
-        });
-        (out, bad)
+            // A line the worker could not read cannot be attributed to a table,
+            // so the feed says "everything" rather than leaving a write out.
+            let tables = if bad > 0 {
+                Tables::All
+            } else {
+                resolve_changed_tables(&client, &out)?
+            };
+            Ok::<_, pgrx::spi::Error>((out, bad, tables))
+        })
     }));
+    // A peek that failed has decoded nothing, and advancing the slot over a
+    // window nobody applied would lose those invalidations for good. Leave the
+    // slot where it is: the window replays on the next pass, and the feed stays
+    // silent, which subscribers read as down.
+    let (changes, unparsed, tables) = match peeked {
+        Ok(p) => p,
+        Err(e) => {
+            log!("pg_keyspace invalidation: cannot read slot '{slot}' up to {target_text}: {e}");
+            return Drain::default();
+        }
+    };
 
     // Phase 2: apply. Drop-only unless refill is enabled and the row still
     // exists. A failure here propagates and takes the worker with it, which is
     // the safe direction: the slot has not moved, so the batch replays.
     let refill = GUC_ROWCACHE_REFILL.get();
     let mut reconciled = 0u64;
-    for (action, relid, pk) in changes {
+    for change in changes {
+        let Change { action, relid, pk } = change;
+        if action == 'T' {
+            // TRUNCATE has no per-row change to key on: everything cached for
+            // the relation is stale at once.
+            reconciled += rowcache_purge_relation(relid);
+            continue;
+        }
+        let Some(pk) = pk else {
+            continue; // a table the plugin could not key: nothing cached to keep coherent
+        };
         let key = rc_key(relid, &pk);
         if !matches!(view.get(&key), Lookup::Hit(_)) {
             continue; // cold key, nothing cached to keep coherent
@@ -5223,7 +5307,90 @@ fn drain_invalidations(slot: &str) -> Drain {
         unparsed,
         full: target < current,
         reached: true,
+        tables: Some(tables),
     }
+}
+
+/// Name the tables a pass changed, from the relids its change lines carry.
+///
+/// One read-only query for the whole pass. It goes through `client.select`, which
+/// takes no transaction id, for the reason every other probe here does (see
+/// `run_rowcache_idle_xid.sh`): a worker that assigned an xid on each pass would
+/// burn one and write an empty COMMIT record per poll, forever, on an idle
+/// database. The relids go in as text and are cast, rather than through an array
+/// datum, so the only thing crossing is a string built from `u32`s.
+///
+/// A leaf partition also names its partitioned ancestors: a query against the
+/// parent reads the leaf, and the subscriber keys its answers by the name the
+/// query used.
+fn resolve_changed_tables(
+    client: &pgrx::spi::SpiClient<'_>,
+    changes: &[Change],
+) -> Result<Tables, pgrx::spi::Error> {
+    let changed: std::collections::BTreeSet<u32> = changes.iter().map(|c| c.relid).collect();
+    if changed.is_empty() || changed.len() > table_feed::MAX_TABLES {
+        return Ok(table_feed::resolve(&changed, &[]));
+    }
+    let list = changed
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    let rows = client.select(
+        "SELECT c.oid::int8, format('%I.%I', n.nspname, c.relname) \
+           FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+          WHERE c.oid = ANY(('{' || $1 || '}')::oid[]) \
+             OR c.oid IN (SELECT pg_partition_ancestors(x) \
+                            FROM unnest(('{' || $1 || '}')::oid[]) AS x)",
+        None,
+        &[arg(list, PgBuiltInOids::TEXTOID.oid())],
+    )?;
+    let mut found: Vec<(u32, String)> = Vec::new();
+    for row in rows {
+        if let (Some(id), Some(name)) = (row.get::<i64>(1)?, row.get::<String>(2)?) {
+            found.push((id as u32, name));
+        }
+    }
+    Ok(table_feed::resolve(&changed, &found))
+}
+
+/// A fresh epoch for the table-change feed: 8 random bytes as 16 hex characters.
+fn new_feed_epoch() -> String {
+    let mut b = [0u8; 8];
+    let ok = unsafe { pg_sys::pg_strong_random(b.as_mut_ptr() as *mut c_void, b.len()) };
+    if !ok {
+        // No strong randomness available: the time and pid are still enough to
+        // make two ownerships of one database differ, which is all an epoch is for.
+        let t = store::now_micros() as u64 ^ (u64::from(std::process::id()) << 32);
+        b = t.to_le_bytes();
+    }
+    table_feed::epoch_text(b)
+}
+
+/// The channel the table-change feed is published on, or `None` when
+/// `pg_keyspace.tenant` holds a value that cannot scope one.
+///
+/// The worker is a background process: it has no session that could `SET` the
+/// GUC, so whatever it reads came from postgresql.conf or `ALTER DATABASE ... SET`,
+/// which is the operator-set trust `supacache.publish()` insists on for callers.
+fn table_feed_channel() -> Option<String> {
+    let tenant = GUC_TENANT
+        .get()
+        .map(|c| c.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    table_feed::channel_for(&tenant)
+}
+
+/// Publish one pass's message on the shared bus, if there is a bus.
+///
+/// With no bus nothing is published and `seq` does not advance: a subscriber that
+/// hears nothing treats the feed as down, which is the truth.
+fn publish_table_changes(feed: &mut table_feed::Feed, channel: &str, tables: &Tables) {
+    if BUS.get().is_none() || PS_EXT_LOCK.load(Ordering::Acquire).is_null() {
+        return;
+    }
+    let message = feed.next_message(tables);
+    push_external(channel.as_bytes(), message.as_bytes());
 }
 
 /// Consume everything up to `upto` on the decode slot, releasing its WAL.
@@ -5701,12 +5868,25 @@ fn slot_wal_status(slot: &str) -> Option<String> {
 /// dropping them would silently stop caching the tables an operator asked for
 /// (#103) on top of the outage that caused this.
 fn rowcache_purge_database(datoid: u32) -> u64 {
+    let prefix = rc_key_for(datoid, 0, &[]);
+    rowcache_purge_prefix(&prefix[..5]) // tag byte + database oid
+}
+
+/// Drop every cached row of one relation in this database, for TRUNCATE.
+///
+/// A key is `tag ++ datoid ++ relid ++ pk`, so the relation's rows share a 9 byte
+/// prefix. Its registration (a different tag) is configuration and stays.
+fn rowcache_purge_relation(relid: u32) -> u64 {
+    let prefix = rc_key(relid, &[]);
+    rowcache_purge_prefix(&prefix[..9])
+}
+
+/// Delete every row-cache entry whose key starts with `prefix`.
+fn rowcache_purge_prefix(prefix: &[u8]) -> u64 {
     let view = match rowcache_view() {
         Some(v) => v,
         None => return 0,
     };
-    let prefix = rc_key_for(datoid, 0, &[]);
-    let prefix = &prefix[..5]; // tag byte + database oid
     let mut doomed: Vec<Vec<u8>> = Vec::new();
     let mut cursor = 0u64;
     loop {
@@ -5941,6 +6121,20 @@ pub extern "C-unwind" fn pg_keyspace_invalidation_main(arg: pg_sys::Datum) {
     let mut serving = false;
     let mut announced = false;
 
+    // The table-change feed. The epoch names this worker's ownership of the
+    // database's slot: a new process, or a worker taking the database over, starts
+    // a new one, and so does anything that breaks continuity below (a rebuilt
+    // slot, a slot dropped and created again). A subscriber that sees the epoch
+    // change knows it cannot vouch for what it missed.
+    let feed_channel = table_feed_channel();
+    if feed_channel.is_none() {
+        log!(
+            "pg_keyspace invalidation {k}: pg_keyspace.tenant contains ':', which cannot \
+             scope a channel, so the table-change feed for database '{dbname}' is off"
+        );
+    }
+    let mut feed = table_feed::Feed::new(&dbname, poll.as_millis() as u64, new_feed_epoch());
+
     // The drain loop runs several times a second; the catalogue and the
     // database list change on human timescales. Re-asking at drain speed would
     // put a `count(*)` and a `pg_database` scan in front of every pass for no
@@ -6018,6 +6212,7 @@ pub extern "C-unwind" fn pg_keyspace_invalidation_main(arg: pg_sys::Datum) {
                 return;
             }
             serving = true;
+            feed.restart(new_feed_epoch());
         }
         if !announced {
             log!(
@@ -6032,6 +6227,7 @@ pub extern "C-unwind" fn pg_keyspace_invalidation_main(arg: pg_sys::Datum) {
         // pass never applies a partial view of a gap and then reports success.
         if slot_wal_status(&slot).as_deref() == Some("lost") {
             recover_lost_slot(datoid, &slot);
+            feed.restart(new_feed_epoch());
             continue;
         }
 
@@ -6066,6 +6262,12 @@ pub extern "C-unwind" fn pg_keyspace_invalidation_main(arg: pg_sys::Datum) {
                 // database out from under it.
                 s.lease_until_us.store(t + lease_us, Ordering::Release);
             }
+        }
+        // After the pass has applied its changes, so a reader that sees a table
+        // announced reads rows the cache is already coherent with. Every pass that
+        // read the slot publishes, empty ones included: that is the heartbeat.
+        if let (Some(tables), Some(channel)) = (&d.tables, &feed_channel) {
+            publish_table_changes(&mut feed, channel, tables);
         }
         if d.reconciled > 0 {
             log!(
@@ -7419,24 +7621,13 @@ mod supacache {
         // Before anything else, including the no-bus early return: a caller who
         // may not publish is told so, not quietly told nobody was listening.
         let scoped = publish_scope(channel);
-        let bus = match BUS.get() {
-            Some(b) => b,
-            // The in-process bus (standalone daemon) has no shared backing, and
-            // an unconfigured cluster has no bus at all. Either way there is no
-            // subscriber a backend could reach.
-            None => return 0,
-        };
-        let lock = PS_EXT_LOCK.load(Ordering::Acquire);
-        if lock.is_null() {
-            error!("supacache.publish(): the pub/sub bus is not initialised in this cluster");
+        match push_external(scoped.as_bytes(), message) {
+            Push::NoBus => 0,
+            Push::NoLock => {
+                error!("supacache.publish(): the pub/sub bus is not initialised in this cluster")
+            }
+            Push::Delivered(n) => n,
         }
-        // Held across the push only. Contends with other `supacache.publish()`
-        // callers and with nothing else: no slot worker ever produces into the
-        // rings this lane uses.
-        unsafe { pg_sys::LWLockAcquire(lock, pg_sys::LWLockMode::LW_EXCLUSIVE) };
-        let n = bus.publish_external(scoped.as_bytes(), message, |p, c| server::glob_match(p, c));
-        unsafe { pg_sys::LWLockRelease(lock) };
-        n.unwrap_or(0) as i64
     }
 
     /// The endpoint a peer's relay worker calls. **Not** for applications.
@@ -7468,20 +7659,13 @@ mod supacache {
                  supacache.publish()"
             );
         }
-        let bus = match BUS.get() {
-            Some(b) => b,
-            None => return 0,
-        };
-        let lock = PS_EXT_LOCK.load(Ordering::Acquire);
-        if lock.is_null() {
-            error!(
+        match push_external(channel.as_bytes(), message) {
+            Push::NoBus => 0,
+            Push::NoLock => error!(
                 "supacache.publish_relayed(): the pub/sub bus is not initialised in this cluster"
-            );
+            ),
+            Push::Delivered(n) => n,
         }
-        unsafe { pg_sys::LWLockAcquire(lock, pg_sys::LWLockMode::LW_EXCLUSIVE) };
-        let n = bus.publish_external(channel.as_bytes(), message, |p, c| server::glob_match(p, c));
-        unsafe { pg_sys::LWLockRelease(lock) };
-        n.unwrap_or(0) as i64
     }
 
     /// Health of the cross-worker pub/sub bus.

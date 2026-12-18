@@ -186,6 +186,8 @@ sleep 1
 kill $SUBPID 2>/dev/null; wait $SUBPID 2>/dev/null
 echo "        messages captured: $(grep -c '^{"v":1' $CAP)"
 
+chk "the capture holds messages for both databases (so the isolation checks below are not vacuous)" "1" \
+    "$([ "$(grep -c '"db":"postgres"' $CAP)" -ge 1 ] && [ "$(grep -c '"db":"otherdb"' $CAP)" -ge 1 ] && echo 1 || echo 0)"
 chk "no message for db postgres names a table written only in otherdb" "0" \
     "$(grep '"db":"postgres"' $CAP | grep -c 'tc_other')"
 chk "no message for db otherdb names a table written only in postgres" "0" \
