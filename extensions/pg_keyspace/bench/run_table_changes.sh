@@ -89,7 +89,7 @@ su postgres -c "$PGBIN/initdb -D $PGDATA -U postgres" >/dev/null 2>&1
   echo "pg_keyspace.rowcache_decode_ms = 200"
   echo "pg_keyspace.rowcache_refill = on"
   echo "pg_keyspace.rowcache_readthrough = on"
-  echo "pg_keyspace.rowcache_invalidation_workers = 2"
+  echo "pg_keyspace.rowcache_invalidation_workers = 3"
   # The scope the feed is published under. A login whose tenant is `ta` and
   # which subscribes to `supacache:table_changes` meets it.
   echo "pg_keyspace.tenant = 'ta'"
@@ -108,6 +108,12 @@ restart
 Q "CREATE EXTENSION pg_keyspace" >/dev/null
 Q "CREATE DATABASE otherdb" >/dev/null
 Q "CREATE EXTENSION pg_keyspace" otherdb >/dev/null
+# A database with the extension and NO registered table. The table-change feed
+# must still run there: a project that declares no cached table still needs the
+# response cache invalidated.
+Q "CREATE DATABASE bare" >/dev/null
+Q "CREATE EXTENSION pg_keyspace" bare >/dev/null
+Q "CREATE TABLE public.tc_bare(id int primary key, v text)" bare >/dev/null
 restart
 
 Q "CREATE TABLE public.tc_a(id bigint primary key, v text)" >/dev/null
@@ -181,17 +187,26 @@ sleep 1.5
 Q "INSERT INTO public.tc_other VALUES (9,'o')" otherdb >/dev/null
 chk "a write in the other database names public.tc_other in db otherdb" "0" \
     "$(wait_named otherdb public.tc_other 8; echo $?)"
+Q "INSERT INTO public.tc_bare VALUES (1,'b')" bare >/dev/null
+chk "a database with the extension and no registered table still names public.tc_bare" "0" \
+    "$(wait_named bare public.tc_bare 8; echo $?)"
 sleep 1
 
 kill $SUBPID 2>/dev/null; wait $SUBPID 2>/dev/null
 echo "        messages captured: $(grep -c '^{"v":1' $CAP)"
 
-chk "the capture holds messages for both databases (so the isolation checks below are not vacuous)" "1" \
-    "$([ "$(grep -c '"db":"postgres"' $CAP)" -ge 1 ] && [ "$(grep -c '"db":"otherdb"' $CAP)" -ge 1 ] && echo 1 || echo 0)"
+chk "the capture holds messages for all three databases (so the isolation checks below are not vacuous)" "1" \
+    "$([ "$(grep -c '"db":"postgres"' $CAP)" -ge 1 ] && [ "$(grep -c '"db":"otherdb"' $CAP)" -ge 1 ] && [ "$(grep -c '"db":"bare"' $CAP)" -ge 1 ] && echo 1 || echo 0)"
 chk "no message for db postgres names a table written only in otherdb" "0" \
     "$(grep '"db":"postgres"' $CAP | grep -c 'tc_other')"
 chk "no message for db otherdb names a table written only in postgres" "0" \
     "$(grep '"db":"otherdb"' $CAP | grep -c 'tc_a\|tc_nopk\|tc_src\|tc_dst\|tc_fn')"
+chk "no message for db bare names a table of another database" "0" \
+    "$(grep '"db":"bare"' $CAP | grep -c 'tc_a\|tc_nopk\|tc_src\|tc_dst\|tc_fn\|tc_other')"
+chk "no message for another database names public.tc_bare" "0" \
+    "$(grep -v '"db":"bare"' $CAP | grep -c tc_bare)"
+chk "the unregistered database publishes heartbeats (more than one message)" "1" \
+    "$([ "$(grep -c '"db":"bare"' $CAP)" -ge 3 ] && echo 1 || echo 0)"
 chk "every message is format version 1 with an epoch and a seq" "0" \
     "$(grep '^{"v":1' $CAP | grep -vc '"epoch":"[0-9a-f]\{16\}","seq":[0-9]\+,"interval_ms":[0-9]\+,"all":\(true\|false\),"tables":\[')"
 # seq is consecutive within one (db, epoch). A gap here means a message was
