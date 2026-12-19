@@ -630,6 +630,16 @@ jobs:
           sudo -E env "PATH=$PATH" "PGRX_HOME=$HOME/.pgrx" \
             bash extensions/pg_keyspace/bench/run_table_changes.sh
 
+      # The feed's epoch across pool hand-overs: two participating databases on
+      # a pool of one keep one epoch with consecutive seq, no gap reaches the
+      # server's 5 s liveness floor, and only a lost slot starts a new epoch.
+      - name: Table-change feed epoch across pool hand-overs
+        env:
+          PGKS_BUILD_PROFILE: debug
+        run: |
+          sudo -E env "PATH=$PATH" "PGRX_HOME=$HOME/.pgrx" \
+            bash extensions/pg_keyspace/bench/run_table_changes_pool.sh
+
       # The #130 shape, with real entrants: concurrent registrations into
       # databases that have no catalogue yet, while a pool of workers probes the
       # same databases and races to create the same slots.
