@@ -188,6 +188,12 @@ done
 # cost nothing: no slot, no WAL retained, no turn in the cycle.
 chk "proj_d has no extension and registered nothing, so it has no slot" "0" \
     "$(Q "SELECT count(*) FROM pg_replication_slots WHERE slot_name='$(slot_of proj_d)'")"
+# A database nobody has visited yet reads as unknown; a pool worker leases it,
+# finds no extension and no registration, and marks it idle.
+for _ in $(seq 1 60); do
+  [ "$(Q "SELECT state FROM supacache.pg_stat_keyspace_rowcache_databases WHERE datname='proj_d'")" = "idle" ] && break
+  sleep 1
+done
 chk "and the directory marks it idle rather than participating" "idle" \
     "$(Q "SELECT state FROM supacache.pg_stat_keyspace_rowcache_databases WHERE datname='proj_d'")"
 

@@ -6156,6 +6156,7 @@ pub extern "C-unwind" fn pg_keyspace_invalidation_main(arg: pg_sys::Datum) {
     let mut probed_at = 0i64;
     let mut discovered_at = store::now_micros();
     let mut participates = false;
+    let mut retired_checked = false;
 
     while !BackgroundWorker::sigterm_received() {
         health_beat(health);
@@ -6167,6 +6168,9 @@ pub extern "C-unwind" fn pg_keyspace_invalidation_main(arg: pg_sys::Datum) {
             probed_at = now;
             let (regs, installed) = rcdb_probe_self();
             participates = regs > 0 || installed;
+            if participates {
+                retired_checked = false;
+            }
             let state = if participates { DB_PARTICIPATING } else { DB_IDLE };
             if let Some(s) = rcdb_publish(datoid, &dbname, state) {
                 s.registrations.store(regs, Ordering::Release);
@@ -6179,9 +6183,14 @@ pub extern "C-unwind" fn pg_keyspace_invalidation_main(arg: pg_sys::Datum) {
             // retains WAL until it is consumed, and one kept for a database
             // nobody caches any more pins WAL for the whole cluster with
             // nothing to show for it.
-            if serving {
+            // `serving` only says THIS worker created or resumed the slot. A worker
+            // that leased the database after the extension was dropped has never
+            // served it, and the slot an earlier worker left behind is still there,
+            // so it is dropped once per visit regardless.
+            if serving || !retired_checked {
                 drop_decode_slot(&slot);
                 serving = false;
+                retired_checked = true;
             }
             // Somebody else needs a worker more than this database does.
             if rcdb_waiting(datoid) {
