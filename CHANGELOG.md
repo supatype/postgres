@@ -1,5 +1,12 @@
 # Changelog
 
+## [20.3.0](https://github.com/supatype/postgres/compare/v20.2.0...v20.3.0) (2026-12-19)
+
+
+### Features
+
+* **pg_keyspace:** announce changed tables and invalidate cached rows on TRUNCATE ([#229](https://github.com/supatype/postgres/issues/229)) ([cc1b1d2](https://github.com/supatype/postgres/commit/cc1b1d2fab83451cccf02c47332405fb1e7a75d4))
+
 ## [20.2.0](https://github.com/supatype/postgres/compare/v20.1.3...v20.2.0) (2026-12-17)
 
 
