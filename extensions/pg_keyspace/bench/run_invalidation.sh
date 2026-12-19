@@ -1,14 +1,18 @@
 #!/usr/bin/env bash
-# slice 3 — the keys-only logical-decoding invalidation worker.
+# slice 3: the keys-only logical-decoding invalidation worker.
 #
 # The Mode B row cache holds RAW pre-policy tuples, so it must be dropped the
 # instant the underlying row changes. A logical replication slot whose output
 # plugin (supacache_keys) emits ONLY `<I|U|D> <relid> <pk>` drives that: the
 # worker learns *which* keys changed and drops them, and no column value ever
-# leaves the plugin ("decoding worker stores WAL values" — impossible here).
+# leaves the plugin ("decoding worker stores WAL values" is impossible here).
 #
 # Requires: wal_level=logical, pg_keyspace.rowcache_decode=on, the supacache_keys
-# plugin installed, and the invalidation worker running.
+# plugin installed, and the invalidation worker running. On PostgreSQL releases
+# that have the output_plugin_libraries setting (17.12 and later security
+# releases) that setting must also name supacache_keys, or no logical slot can
+# be created: the worker then exits and restarts every second, nothing is ever
+# drained, and every check below fails for that reason alone.
 set -u
 PGPORT=${PGPORT:-5434}
 LOG=${LOG:-/tmp/pgks17/server.log}
@@ -18,7 +22,26 @@ chk() { if [ "$2" = "$3" ]; then printf "  PASS  %-50s\n" "$1"; pass=$((pass+1))
         else printf "  FAIL  %-50s exp=[%s] got=[%s]\n" "$1" "$2" "$3"; fail=$((fail+1)); fi; }
 plan() { $A -c "EXPLAIN (COSTS OFF) $1" 2>/dev/null | head -1; }
 
-echo "# slice 3 — keys-only invalidation"
+# Fail loudly on the one environment mistake that otherwise reads as four
+# unrelated check failures (see the header).
+OPL="$($A -c "SELECT setting FROM pg_settings WHERE name='output_plugin_libraries'" 2>/dev/null)"
+if [ -n "$OPL" ] && ! echo "$OPL" | grep -q supacache_keys; then
+  echo "  ERROR  output_plugin_libraries is '$OPL' and does not name supacache_keys;"
+  echo "         set output_plugin_libraries = 'supacache_keys' and restart, then rerun"
+  exit 2
+fi
+
+# Wait until the database is coherent, i.e. a worker has a slot and has drained
+# it. The cache fails closed until then, so every plan assertion needs it.
+wait_coherent() {
+  for _ in $(seq 1 60); do
+    [ "$($A -c "SELECT coherent FROM supacache.rowcache_coherence()" 2>/dev/null)" = "t" ] && return 0
+    sleep 1
+  done
+  return 1
+}
+
+echo "# slice 3: keys-only invalidation"
 
 $A >/dev/null 2>&1 <<'SQL'
 DROP TABLE IF EXISTS public.inval CASCADE;
@@ -27,7 +50,8 @@ INSERT INTO public.inval VALUES (1,'one','sec1'),(2,'two','sec2');
 SELECT supacache.rowcache_register('public.inval', 1);
 SQL
 # Let the worker drain the setup INSERTs' own decode records first (they would
-# otherwise invalidate what we cache next) — you cache a row that already exists.
+# otherwise invalidate what we cache next): you cache a row that already exists.
+wait_coherent
 sleep 1
 $A >/dev/null 2>&1 <<'SQL'
 SELECT supacache.rowcache_put('public.inval', 1);

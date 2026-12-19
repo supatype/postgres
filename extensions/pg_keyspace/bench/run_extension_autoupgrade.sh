@@ -27,15 +27,19 @@ PORT=${PGKS_PG_PORT:-5471}
 RESP=${PGKS_RESP_PORT:-6471}
 PROFILE=${PGKS_BUILD_PROFILE:-release}
 OLD_VER=0.1.0
-NEW_VER=0.6.2
+NEW_VER=0.7.0
 # The upgrade is a chain of scripts (#120 added the second step, supacache.publish
 # the third). Postgres walks it on its own, so the worker still issues one ALTER
 # EXTENSION -- but section 6 needs to know which file to remove to break the walk.
-CHAIN="0.1.0--0.2.0 0.2.0--0.3.0 0.3.0--0.4.0 0.4.0--0.5.0 0.5.0--0.6.0 0.6.0--0.6.1 0.6.1--0.6.2"
+CHAIN="0.1.0--0.2.0 0.2.0--0.3.0 0.3.0--0.4.0 0.4.0--0.5.0 0.5.0--0.6.0 0.6.0--0.6.1 0.6.1--0.6.2 0.6.2--0.7.0"
 pass=0; fail=0
 chk() {
   if [ "$2" = "$3" ]; then echo "PASS  $1"; pass=$((pass+1));
-  else echo "FAIL  $1"; echo "        expected: [$2]"; echo "        actual:   [$3]"; fail=$((fail+1)); fi
+  else echo "FAIL  $1"; echo "        expected: [$2]"; echo "        actual:   [$3]"; fail=$((fail+1))
+    # The log is truncated on every restart, so the first failure is the only
+    # moment it still holds what happened before it.
+    if [ -z "${dumped:-}" ]; then dumped=1; echo "        --- server log at the first failure"; tail -40 $PGDATA/log 2>/dev/null | cut -c1-240 | sed "s/^/        /"; fi
+  fi
 }
 Q() { $PGBIN/psql -h /tmp -p $PORT -U postgres -d postgres -tAc "$1" 2>&1; }
 start_pg() { su postgres -c "$PGBIN/pg_ctl -D $PGDATA -l $PGDATA/log -o \"-p $PORT -k /tmp\" -w start" >/dev/null 2>&1; }
@@ -124,6 +128,21 @@ echo "########## 1. a cluster as an older image left it ##########"
 # Preconditions. If this is not a real 0.1.0 install then section 2 proves
 # nothing -- an upgrade from a catalogue that already had the views would pass
 # every assertion below while repairing nothing.
+# pg_ctl -w and wait_ready return as soon as the server accepts connections, but
+# each worker decides whether the extension is installed a moment AFTER that, at
+# its own startup. A CREATE EXTENSION that lands in between is found by worker 0
+# and upgraded on the spot, which is correct behaviour and exactly what this
+# section must not be sitting on top of: the precondition below is "the workers
+# have already looked, and found nothing". Wait for both to say they are serving.
+for _ in $(seq 1 60); do
+  [ "$(grep -c 'RESP listening' $PGDATA/log 2>/dev/null)" -ge 2 ] && break
+  sleep 0.5
+done
+chk "both RESP workers started before the extension existed" "2" "$(grep -c 'RESP listening' $PGDATA/log 2>/dev/null | tr -d '[:space:]')"
+# decode is off here, so no invalidation worker may exist at all: nothing of the
+# row-cache path (slots, the table-change feed, participation) runs on this
+# server, and nothing in it can restart a worker.
+chk "no invalidation worker runs with decode off" "0" "$(Q "SELECT count(*) FROM pg_stat_activity WHERE backend_type ILIKE '%invalidation%'")"
 Q "CREATE EXTENSION pg_keyspace VERSION '$OLD_VER'" >/dev/null
 chk "the extension is installed at $OLD_VER" "$OLD_VER" "$(extver)"
 chk "it has the 18 functions the shipped images carried" "18" "$(nfuncs)"

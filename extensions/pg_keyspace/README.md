@@ -956,17 +956,19 @@ drains them:
 
 ```ini
 pg_keyspace.rowcache_invalidation_workers = 1   # the pool size: YOU set this
-pg_keyspace.rowcache_lease_ms = 5000            # a turn, when databases outnumber workers
-pg_keyspace.rowcache_max_databases = 32         # directory size; 128 bytes each
+pg_keyspace.rowcache_lease_ms = 2000            # a turn, when databases outnumber workers
+pg_keyspace.rowcache_max_databases = 32         # directory size; 192 bytes each
 ```
 
 The pool is bounded by that setting and **not** by how many databases exist.
 It is the same trade the autovacuum launcher makes, and the reason this is a pool
 rather than a worker per database: otherwise a cluster's process count becomes a
 function of its tenant count, which is the thing per-project-database
-provisioning can least afford. Databases are picked up **lazily**: one with no
-registrations gets no slot, no worker and no turn, so a cluster with fifty
-databases and two that cache pays for two.
+provisioning can least afford. Databases are picked up **lazily**: one that does not have
+the extension installed and has no registrations gets no slot, no worker and no
+turn, so a cluster with fifty databases and two that have `pg_keyspace` pays for
+two. A database that has the extension installed participates even with no
+registered table, because the table-change feed (below) needs its slot.
 
 `supacache.pg_stat_keyspace_rowcache_databases` is where this is visible: one
 row per database, with its state, its slot, how long since it was last
@@ -1161,8 +1163,8 @@ hands the slot on after `pg_keyspace.rowcache_lease_ms`. The window is then the
 > ⌈participating databases ÷ pool size⌉ × (lease + relaunch)
 
 So it grows linearly with the number of databases you cache and shrinks
-linearly with the pool size. With the defaults (a pool of 1 and a 5 s lease),
-three participating databases put each of them roughly 18 s behind rather than
+linearly with the pool size. With the defaults (a pool of 1 and a 2 s lease),
+three participating databases put each of them roughly 9 s behind rather than
 200 ms. That is a knob, not a wall: raise the pool (bounded by
 `max_worker_processes`) and the window comes back down.
 
@@ -1187,12 +1189,74 @@ Concretely:
 - `UPDATE` then an immediate `SELECT` **in another session** can return the
   previous row for up to that window. `DELETE` likewise: the deleted row can
   still be served until the invalidation lands.
+- `TRUNCATE` drops every cached row of the truncated table. The decode plugin
+  has a truncate callback and emits `T <relid>` for each relation; the worker
+  deletes all of that relation's cached rows. (Before this, `TRUNCATE` left the
+  cached rows served from an empty table.)
 
 Two operational consequences worth planning for. The decode slot is **retained
 across shutdown** so invalidation can resume, which means a stopped worker pins
 WAL from its `restart_lsn`: set `max_slot_wal_keep_size`. And if the slot is
 lost, the worker exits and the cache keeps serving whatever it holds with no
 further invalidation, so alert on the worker being alive rather than assuming.
+
+#### The table-change feed
+
+Besides dropping cached rows, the invalidation worker tells subscribers **which
+tables changed**. After every drain pass it publishes one JSON message on the
+RESP pub/sub channel `supacache:table_changes`, in every database that has a
+decode slot (that is, a database with the extension installed or at least one
+registered table):
+
+```json
+{"v":1,"db":"postgres","epoch":"9f2c4a1b7e3d5c60","seq":42,"interval_ms":200,"all":false,"tables":["public.company","public.job_post"]}
+```
+
+| field | meaning |
+|---|---|
+| `db` | `current_database()` of the slot's database. Ignore messages for any other `db`. |
+| `epoch` | 16 hex characters. Kept in shared memory per database, so a hand-over between pooled workers continues the same epoch at the next `seq`; the slot keeps every change across a hand-over, so nothing is lost. A new epoch starts only when changes may have been missed: the slot was lost and recovered, the slot was recreated, or the server restarted. |
+
+| `seq` | 1 for the first message of an epoch, then +1 per message. A gap means a message was missed. |
+| `interval_ms` | the worker's poll period (`pg_keyspace.rowcache_decode_ms`, default 200), so a subscriber can tell when the feed has gone quiet. |
+| `tables` | distinct tables with a committed `INSERT`, `UPDATE`, `DELETE` or `TRUNCATE` in the pass, as `format('%I.%I', nspname, relname)`, sorted. Leaf partitions also name their partitioned ancestors. Includes tables with no primary key. |
+| `all` | `true` when the worker cannot name every changed table: more than 256 distinct tables in one pass, a table that no longer resolves, or a change line it could not read. `tables` is then `[]`. Treat it as "everything changed". |
+
+A pass that saw no changes still publishes, with `tables: []`. That is the
+heartbeat. The guarantee is that every committed write to any table in the
+database appears in the `tables` of some message, or in a message with
+`all: true`, **or the feed stops**. A subscriber treats a silent feed as down.
+The feed also stops, deliberately, when the pass could not read the slot, when
+there is no shared bus, and while a pooled worker is serving another database
+(see the cycling note above); the epoch and `seq` carry on when it resumes.
+
+Messages are published after the pass has applied its changes, so a reader that
+has seen a table named reads data the cache is already coherent with. The bound
+is the same one the row cache has: one worker pass plus delivery. It is not
+read-your-writes.
+
+**What a deployment has to set.**
+
+- `wal_level = logical` and `pg_keyspace.rowcache_decode = on`: the feed is a
+  product of the decode worker, so it exists exactly where the row cache's
+  invalidation does.
+- The extension installed in the database (`CREATE EXTENSION pg_keyspace`). A
+  database with the extension participates whether or not it has a registered
+  table, so a deployment that only wants the feed registers nothing. A database
+  without the extension gets no slot and no feed.
+- `max_replication_slots` and `max_worker_processes` large enough for one slot
+  per such database and the invalidation pool.
+- `pg_keyspace.tenant`, only if subscribers are tenant-scoped. With it set (in
+  `postgresql.conf` or by `ALTER DATABASE ... SET`; a role-level setting is not
+  seen by the worker) the worker publishes to `{tenant}:supacache:table_changes`,
+  which is where a RESP login whose tenant equals that value lands when it
+  subscribes to `supacache:table_changes`. With it unset the worker publishes to
+  the unscoped name, which only an exempt login (an empty tenant) subscribes to.
+  A tenant containing `:` cannot scope a channel and turns the feed off for the
+  worker, with a log line.
+
+The worker resolves relids to names with one read-only query per pass, so the
+feed adds no transaction ids: an idle database is still idle.
 
 ##### Removing it from a database
 
@@ -1796,7 +1860,7 @@ Set them in `postgresql.conf`. Most are read at server start (`postmaster`);
 | `pg_keyspace.rowcache_mb` | 64 | Mode B row-cache segment size (never RESP-addressable) |
 | `pg_keyspace.rowcache_partitions` | 8 | partitions the row-cache segment is carved into, and writer locks it has; divides `rowcache_mb`, does not multiply it |
 | `pg_keyspace.rowcache_invalidation_workers` | 1 | bounded pool draining the per-database decode slots; below the number of participating databases, invalidation cycles |
-| `pg_keyspace.rowcache_lease_ms` | 5000 | how long one pooled worker holds a database before handing it on (only bites when cycling) |
+| `pg_keyspace.rowcache_lease_ms` | 2000 | how long one pooled worker holds a database before handing it on (only bites when cycling) |
 | `pg_keyspace.rowcache_max_databases` | 32 | databases the row cache can serve at once; registration is refused rather than uninvalidated beyond it |
 | `pg_keyspace.rowcache_decode` | `off` | keys-only Mode B invalidation worker (needs `wal_level=logical`) |
 | `pg_keyspace.rowcache_refill` | `off` | on: re-cache a changed hot key; off: drop-only (lazy) |
