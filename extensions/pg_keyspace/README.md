@@ -956,8 +956,8 @@ drains them:
 
 ```ini
 pg_keyspace.rowcache_invalidation_workers = 1   # the pool size: YOU set this
-pg_keyspace.rowcache_lease_ms = 5000            # a turn, when databases outnumber workers
-pg_keyspace.rowcache_max_databases = 32         # directory size; 128 bytes each
+pg_keyspace.rowcache_lease_ms = 2000            # a turn, when databases outnumber workers
+pg_keyspace.rowcache_max_databases = 32         # directory size; 192 bytes each
 ```
 
 The pool is bounded by that setting and **not** by how many databases exist.
@@ -1163,8 +1163,8 @@ hands the slot on after `pg_keyspace.rowcache_lease_ms`. The window is then the
 > ⌈participating databases ÷ pool size⌉ × (lease + relaunch)
 
 So it grows linearly with the number of databases you cache and shrinks
-linearly with the pool size. With the defaults (a pool of 1 and a 5 s lease),
-three participating databases put each of them roughly 18 s behind rather than
+linearly with the pool size. With the defaults (a pool of 1 and a 2 s lease),
+three participating databases put each of them roughly 9 s behind rather than
 200 ms. That is a knob, not a wall: raise the pool (bounded by
 `max_worker_processes`) and the window comes back down.
 
@@ -1215,7 +1215,8 @@ registered table):
 | field | meaning |
 |---|---|
 | `db` | `current_database()` of the slot's database. Ignore messages for any other `db`. |
-| `epoch` | 16 hex characters, fixed while one worker owns that database's slot. A new worker process, a worker taking the database over, or a rebuilt slot starts a new epoch. |
+| `epoch` | 16 hex characters. Kept in shared memory per database, so a hand-over between pooled workers continues the same epoch at the next `seq`; the slot keeps every change across a hand-over, so nothing is lost. A new epoch starts only when changes may have been missed: the slot was lost and recovered, the slot was recreated, or the server restarted. |
+
 | `seq` | 1 for the first message of an epoch, then +1 per message. A gap means a message was missed. |
 | `interval_ms` | the worker's poll period (`pg_keyspace.rowcache_decode_ms`, default 200), so a subscriber can tell when the feed has gone quiet. |
 | `tables` | distinct tables with a committed `INSERT`, `UPDATE`, `DELETE` or `TRUNCATE` in the pass, as `format('%I.%I', nspname, relname)`, sorted. Leaf partitions also name their partitioned ancestors. Includes tables with no primary key. |
@@ -1227,7 +1228,7 @@ database appears in the `tables` of some message, or in a message with
 `all: true`, **or the feed stops**. A subscriber treats a silent feed as down.
 The feed also stops, deliberately, when the pass could not read the slot, when
 there is no shared bus, and while a pooled worker is serving another database
-(see the cycling note above).
+(see the cycling note above); the epoch and `seq` carry on when it resumes.
 
 Messages are published after the pass has applied its changes, so a reader that
 has seen a table named reads data the cache is already coherent with. The bound
@@ -1859,7 +1860,7 @@ Set them in `postgresql.conf`. Most are read at server start (`postmaster`);
 | `pg_keyspace.rowcache_mb` | 64 | Mode B row-cache segment size (never RESP-addressable) |
 | `pg_keyspace.rowcache_partitions` | 8 | partitions the row-cache segment is carved into, and writer locks it has; divides `rowcache_mb`, does not multiply it |
 | `pg_keyspace.rowcache_invalidation_workers` | 1 | bounded pool draining the per-database decode slots; below the number of participating databases, invalidation cycles |
-| `pg_keyspace.rowcache_lease_ms` | 5000 | how long one pooled worker holds a database before handing it on (only bites when cycling) |
+| `pg_keyspace.rowcache_lease_ms` | 2000 | how long one pooled worker holds a database before handing it on (only bites when cycling) |
 | `pg_keyspace.rowcache_max_databases` | 32 | databases the row cache can serve at once; registration is refused rather than uninvalidated beyond it |
 | `pg_keyspace.rowcache_decode` | `off` | keys-only Mode B invalidation worker (needs `wal_level=logical`) |
 | `pg_keyspace.rowcache_refill` | `off` | on: re-cache a changed hot key; off: drop-only (lazy) |

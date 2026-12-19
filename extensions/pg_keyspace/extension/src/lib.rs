@@ -20,7 +20,7 @@ use pgrx::guc::{GucContext, GucFlags, GucRegistry, GucSetting};
 use pgrx::prelude::*;
 use pgrx::{AnyElement, FromDatum, IntoDatum, PgBuiltInOids, PgOid};
 use std::ffi::{CStr, CString};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicPtr, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -211,7 +211,7 @@ static GUC_ROWCACHE_PARTITIONS: GucSetting<i32> = GucSetting::<i32>::new(8);
 static GUC_ROWCACHE_INVALIDATION_WORKERS: GucSetting<i32> = GucSetting::<i32>::new(1);
 /// How long one pool worker holds a database before handing its slot on, when
 /// there are more participating databases than workers.
-static GUC_ROWCACHE_LEASE_MS: GucSetting<i32> = GucSetting::<i32>::new(5_000);
+static GUC_ROWCACHE_LEASE_MS: GucSetting<i32> = GucSetting::<i32>::new(2_000);
 /// Entries in the shared row-cache database directory.
 static GUC_ROWCACHE_MAX_DATABASES: GucSetting<i32> = GucSetting::<i32>::new(32);
 
@@ -846,6 +846,15 @@ struct DbSlot {
     /// will never arrive, so the cache for this database is NOT trustworthy
     /// until it has been purged and the slot rebuilt.
     slot_lost: AtomicU32,
+    /// The table-change feed's position for this database: the epoch (0 = none
+    /// yet) and the `seq` of the last message published under it.
+    ///
+    /// Kept here, with the database, rather than in whichever pool worker happens
+    /// to be serving it. A hand-over between workers loses nothing (the slot keeps
+    /// the changes), so the next worker continues the same epoch at `seq + 1`.
+    /// Only one worker serves a database at a time, so these are not contended.
+    feed_epoch: AtomicU64,
+    feed_seq: AtomicU64,
     /// Database name, for the stats views. Fixed width because this is shared
     /// memory; written once, before `datoid` is published.
     datname: [u8; DB_NAME_MAX],
@@ -861,7 +870,7 @@ const DB_PARTICIPATING: u32 = 1;
 const DB_IDLE: u32 = 2;
 
 const DB_NAME_MAX: usize = 64;
-const DB_STRIDE: usize = 128;
+const DB_STRIDE: usize = 192;
 
 fn rcdb_count() -> usize {
     GUC_ROWCACHE_MAX_DATABASES.get().clamp(1, 1024) as usize
@@ -936,6 +945,8 @@ fn rcdb_publish(datoid: u32, datname: &str, state: u32) -> Option<&'static DbSlo
         free.owner_pid.store(0, Ordering::Release);
         free.lease_until_us.store(0, Ordering::Release);
         free.slot_lost.store(0, Ordering::Release);
+        free.feed_epoch.store(0, Ordering::Release);
+        free.feed_seq.store(0, Ordering::Release);
         // Published LAST: an entry is visible to a lock-free reader only once
         // everything it describes is already written.
         free.datoid.store(datoid, Ordering::Release);
@@ -2054,7 +2065,7 @@ pub extern "C-unwind" fn _PG_init() {
          registrations and how current each one is. A database that cannot be \
          recorded cannot be served, so registration is REFUSED rather than \
          accepted into a cache nothing would invalidate -- the failure this \
-         directory exists to prevent. Cheap: 128 bytes per entry.",
+         directory exists to prevent. Cheap: 192 bytes per entry.",
         &GUC_ROWCACHE_MAX_DATABASES,
         1,
         1024,
@@ -4936,8 +4947,10 @@ fn rowcache_slot_base() -> String {
 }
 
 /// Create the keys-only replication slot if it does not exist yet. Requires
-/// `wal_level = logical`; returns Err with the reason otherwise.
-fn ensure_decode_slot(slot: &str) -> Result<(), String> {
+/// `wal_level = logical`; returns Err with the reason otherwise, and `Ok(true)`
+/// when THIS call created it (the table-change feed starts a new epoch then:
+/// whatever committed before the slot existed was never seen).
+fn ensure_decode_slot(slot: &str) -> Result<bool, String> {
     use std::panic::AssertUnwindSafe;
     // Check in its own transaction and let it commit first: pg_create_logical_
     // replication_slot refuses to run once the transaction has been assigned an
@@ -4952,7 +4965,7 @@ fn ensure_decode_slot(slot: &str) -> Result<(), String> {
         .unwrap_or(false)
     }));
     if exists {
-        return Ok(());
+        return Ok(false);
     }
     // Create under an advisory lock, re-checking existence while holding it.
     //
@@ -5010,7 +5023,7 @@ fn ensure_decode_slot(slot: &str) -> Result<(), String> {
     // removes the self-inflicted race, which is the one this design creates by
     // needing a slot per database.
     BackgroundWorker::transaction(AssertUnwindSafe(|| {
-        let outcome: Result<Result<(), String>, pgrx::spi::Error> = Spi::connect(|client| {
+        let outcome: Result<Result<bool, String>, pgrx::spi::Error> = Spi::connect(|client| {
             client.select(
                 "SELECT pg_advisory_xact_lock($1, $2)",
                 None,
@@ -5031,7 +5044,7 @@ fn ensure_decode_slot(slot: &str) -> Result<(), String> {
                 .flatten()
                 .unwrap_or(false);
             if taken {
-                return Ok(Ok(()));
+                return Ok(Ok(false));
             }
             let room = client
                 .select(
@@ -5057,7 +5070,7 @@ fn ensure_decode_slot(slot: &str) -> Result<(), String> {
                 None,
                 &[arg(slot, PgBuiltInOids::TEXTOID.oid())],
             )?;
-            Ok(Ok(()))
+            Ok(Ok(true))
         });
         match outcome {
             Ok(inner) => inner,
@@ -5355,7 +5368,7 @@ fn resolve_changed_tables(
 }
 
 /// A fresh epoch for the table-change feed: 8 random bytes as 16 hex characters.
-fn new_feed_epoch() -> String {
+fn new_feed_epoch() -> u64 {
     let mut b = [0u8; 8];
     let ok = unsafe { pg_sys::pg_strong_random(b.as_mut_ptr() as *mut c_void, b.len()) };
     if !ok {
@@ -5364,7 +5377,17 @@ fn new_feed_epoch() -> String {
         let t = store::now_micros() as u64 ^ (u64::from(std::process::id()) << 32);
         b = t.to_le_bytes();
     }
-    table_feed::epoch_text(b)
+    // 0 means "no epoch yet" in the directory entry, so it is never an epoch.
+    u64::from_be_bytes(b).max(1)
+}
+
+/// Start a new epoch for a database's feed: changes may have been missed, so a
+/// subscriber must not assume continuity. The next message under it is `seq` 1.
+fn feed_reset(datoid: u32) {
+    if let Some(s) = rcdb_find(datoid) {
+        s.feed_epoch.store(0, Ordering::Release);
+        s.feed_seq.store(0, Ordering::Release);
+    }
 }
 
 /// The channel the table-change feed is published on, or `None` when
@@ -5385,12 +5408,31 @@ fn table_feed_channel() -> Option<String> {
 ///
 /// With no bus nothing is published and `seq` does not advance: a subscriber that
 /// hears nothing treats the feed as down, which is the truth.
-fn publish_table_changes(feed: &mut table_feed::Feed, channel: &str, tables: &Tables) {
+fn publish_table_changes(
+    db: &DbSlot,
+    feed: &mut table_feed::Feed,
+    channel: &str,
+    tables: &Tables,
+) {
     if BUS.get().is_none() || PS_EXT_LOCK.load(Ordering::Acquire).is_null() {
         return;
     }
+    // The position is the database's, not this worker's: take it up where the
+    // previous worker left it. No epoch yet (new shared memory, or a reset) means
+    // this message opens a new one.
+    let mut epoch = db.feed_epoch.load(Ordering::Acquire);
+    if epoch == 0 {
+        epoch = new_feed_epoch();
+        db.feed_epoch.store(epoch, Ordering::Release);
+        db.feed_seq.store(0, Ordering::Release);
+    }
+    feed.resume(
+        table_feed::epoch_text(epoch.to_be_bytes()),
+        db.feed_seq.load(Ordering::Acquire),
+    );
     let message = feed.next_message(tables);
     push_external(channel.as_bytes(), message.as_bytes());
+    db.feed_seq.store(feed.seq(), Ordering::Release);
 }
 
 /// Consume everything up to `upto` on the decode slot, releasing its WAL.
@@ -5937,6 +5979,9 @@ fn rowcache_purge_prefix(prefix: &[u8]) -> u64 {
 /// stale row served as truth, with a healthy-looking slot in front of it.
 fn recover_lost_slot(datoid: u32, slot: &str) {
     use std::panic::AssertUnwindSafe;
+    // Changes were lost in the gap, so the table-change feed cannot claim
+    // continuity: new epoch.
+    feed_reset(datoid);
     if let Some(s) = rcdb_find(datoid) {
         s.slot_lost.store(1, Ordering::Release);
     }
@@ -6145,7 +6190,7 @@ pub extern "C-unwind" fn pg_keyspace_invalidation_main(arg: pg_sys::Datum) {
              scope a channel, so the table-change feed for database '{dbname}' is off"
         );
     }
-    let mut feed = table_feed::Feed::new(&dbname, poll.as_millis() as u64, new_feed_epoch());
+    let mut feed = table_feed::Feed::new(&dbname, poll.as_millis() as u64, String::new());
 
     // The drain loop runs several times a second; the catalogue and the
     // database list change on human timescales. Re-asking at drain speed would
@@ -6205,7 +6250,9 @@ pub extern "C-unwind" fn pg_keyspace_invalidation_main(arg: pg_sys::Datum) {
         }
 
         if !serving {
-            if let Err(why) = ensure_decode_slot(&slot) {
+            let created = match ensure_decode_slot(&slot) {
+                Ok(c) => c,
+                Err(why) => {
                 // No slot means no invalidation, and no invalidation must NOT
                 // read as a healthy cache: leaving `last_drained_us` alone is
                 // what makes this database fail closed rather than serve rows
@@ -6232,9 +6279,16 @@ pub extern "C-unwind" fn pg_keyspace_invalidation_main(arg: pg_sys::Datum) {
                     rowcache_pool_relaunch(k);
                 }
                 return;
-            }
+                }
+            };
             serving = true;
-            feed.restart(new_feed_epoch());
+            // A slot created just now starts from the current WAL position, so
+            // whatever committed before it was never seen: new epoch. A slot that
+            // already existed (a hand-over, a restart) resumes exactly where it
+            // stopped and the feed carries on in the same epoch.
+            if created {
+                feed_reset(datoid);
+            }
         }
         if !announced {
             log!(
@@ -6249,7 +6303,6 @@ pub extern "C-unwind" fn pg_keyspace_invalidation_main(arg: pg_sys::Datum) {
         // pass never applies a partial view of a gap and then reports success.
         if slot_wal_status(&slot).as_deref() == Some("lost") {
             recover_lost_slot(datoid, &slot);
-            feed.restart(new_feed_epoch());
             continue;
         }
 
@@ -6288,8 +6341,10 @@ pub extern "C-unwind" fn pg_keyspace_invalidation_main(arg: pg_sys::Datum) {
         // After the pass has applied its changes, so a reader that sees a table
         // announced reads rows the cache is already coherent with. Every pass that
         // read the slot publishes, empty ones included: that is the heartbeat.
-        if let (Some(tables), Some(channel)) = (&d.tables, &feed_channel) {
-            publish_table_changes(&mut feed, channel, tables);
+        if let (Some(tables), Some(channel), Some(db)) =
+            (&d.tables, &feed_channel, rcdb_find(datoid))
+        {
+            publish_table_changes(db, &mut feed, channel, tables);
         }
         if d.reconciled > 0 {
             log!(
@@ -8331,7 +8386,7 @@ mod supacache {
                 "pg_keyspace: the row-cache database directory is full at {} entries, so \
                  database '{here}' cannot be served and a table registered here would be \
                  cached with nothing to invalidate it. Refused. Raise \
-                 pg_keyspace.rowcache_max_databases (it costs 128 bytes per entry) and \
+                 pg_keyspace.rowcache_max_databases (it costs 192 bytes per entry) and \
                  restart.",
                 rcdb_count()
             );

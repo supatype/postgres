@@ -97,13 +97,23 @@ impl Feed {
         }
     }
 
-    /// Begin a new epoch. Called whenever the worker cannot vouch for continuity
-    /// with what it published before, such as after a lost slot was rebuilt: the
-    /// changes in the gap were never seen, and a new epoch is how a subscriber
-    /// learns that.
-    pub fn restart(&mut self, epoch: String) {
+    /// Continue the sequence a previous worker left off: the next message carries
+    /// `seq + 1` under `epoch`.
+    ///
+    /// A hand-over of a database between pool workers loses nothing, because the
+    /// slot keeps the changes and the next worker resumes from it. The position
+    /// therefore lives with the database, not the worker, and every worker that
+    /// serves it picks it up here. A new epoch is for when changes may really have
+    /// been missed (a lost or recreated slot, new shared memory), and a subscriber
+    /// that sees one has to discard what it knows.
+    pub fn resume(&mut self, epoch: String, seq: u64) {
         self.epoch = epoch;
-        self.seq = 0;
+        self.seq = seq;
+    }
+
+    /// The `seq` of the last message built.
+    pub fn seq(&self) -> u64 {
+        self.seq
     }
 
     /// The next message, for a pass that saw `tables`. Advances `seq`.
@@ -199,13 +209,20 @@ mod tests {
     }
 
     #[test]
-    fn a_restart_begins_a_new_epoch_at_seq_one() {
+    fn resume_continues_the_position_another_worker_left_off() {
         let mut f = Feed::new("d", 200, "aaaaaaaaaaaaaaaa".to_string());
-        f.next_message(&Tables::All);
-        f.next_message(&Tables::All);
-        f.restart("bbbbbbbbbbbbbbbb".to_string());
+        f.resume("bbbbbbbbbbbbbbbb".to_string(), 7);
         let m = f.next_message(&Tables::All);
-        assert!(m.contains("\"epoch\":\"bbbbbbbbbbbbbbbb\",\"seq\":1,"), "{m}");
+        assert!(m.contains("\"epoch\":\"bbbbbbbbbbbbbbbb\",\"seq\":8,"), "{m}");
+        assert_eq!(f.seq(), 8);
+    }
+
+    #[test]
+    fn a_fresh_epoch_starts_at_seq_one() {
+        let mut f = Feed::new("d", 200, "aaaaaaaaaaaaaaaa".to_string());
+        f.resume("cccccccccccccccc".to_string(), 0);
+        let m = f.next_message(&Tables::All);
+        assert!(m.contains("\"epoch\":\"cccccccccccccccc\",\"seq\":1,"), "{m}");
     }
 
     #[test]
