@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # A lost replication slot must make that database's cache INCOHERENT and then
-# rebuild it — never resume over the gap (#120).
+# rebuild it; it never resumes over the gap (#120).
 #
 # One slot per participating database is the design's operational hazard. A slot
 # retains WAL until it is consumed, so with one database the risk was singular
