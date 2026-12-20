@@ -640,6 +640,17 @@ jobs:
           sudo -E env "PATH=$PATH" "PGRX_HOME=$HOME/.pgrx" \
             bash extensions/pg_keyspace/bench/run_table_changes_pool.sh
 
+      # A database that installs the extension after the server started, the
+      # shape of every managed database: it must get its slot and its feed
+      # without a restart. Before 0.7.1 the worker had marked it idle and never
+      # looked again.
+      - name: Table-change feed after a late CREATE EXTENSION
+        env:
+          PGKS_BUILD_PROFILE: debug
+        run: |
+          sudo -E env "PATH=$PATH" "PGRX_HOME=$HOME/.pgrx" \
+            bash extensions/pg_keyspace/bench/run_table_changes_late_install.sh
+
       # The #130 shape, with real entrants: concurrent registrations into
       # databases that have no catalogue yet, while a pool of workers probes the
       # same databases and races to create the same slots.

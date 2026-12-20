@@ -970,6 +970,15 @@ turn, so a cluster with fifty databases and two that have `pg_keyspace` pays for
 two. A database that has the extension installed participates even with no
 registered table, because the table-change feed (below) needs its slot.
 
+Installing the extension after the server started is enough on its own. A
+worker probes each database once and marks one without the extension idle, and
+it does not look at an idle database again. So `CREATE EXTENSION pg_keyspace`
+(and `ALTER EXTENSION pg_keyspace UPDATE`) ends by calling
+`supacache.rowcache_announce_database()`, which marks the database as
+participating when the transaction commits. A pooled worker picks it up within
+about a second, with no restart. Nothing rechecks idle databases on a timer, so
+a database that never installs the extension costs nothing.
+
 `supacache.pg_stat_keyspace_rowcache_databases` is where this is visible: one
 row per database, with its state, its slot, how long since it was last
 invalidated, and the window it is judged against.
@@ -1216,7 +1225,6 @@ registered table):
 |---|---|
 | `db` | `current_database()` of the slot's database. Ignore messages for any other `db`. |
 | `epoch` | 16 hex characters. Kept in shared memory per database, so a hand-over between pooled workers continues the same epoch at the next `seq`; the slot keeps every change across a hand-over, so nothing is lost. A new epoch starts only when changes may have been missed: the slot was lost and recovered, the slot was recreated, or the server restarted. |
-
 | `seq` | 1 for the first message of an epoch, then +1 per message. A gap means a message was missed. |
 | `interval_ms` | the worker's poll period (`pg_keyspace.rowcache_decode_ms`, default 200), so a subscriber can tell when the feed has gone quiet. |
 | `tables` | distinct tables with a committed `INSERT`, `UPDATE`, `DELETE` or `TRUNCATE` in the pass, as `format('%I.%I', nspname, relname)`, sorted. Leaf partitions also name their partitioned ancestors. Includes tables with no primary key. |
