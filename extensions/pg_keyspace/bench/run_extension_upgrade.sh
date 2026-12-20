@@ -227,7 +227,7 @@ chk "a fresh CREATE EXTENSION gets $NEW_VER" "$NEW_VER" \
 Q "$CATALOGUE_SQL" upgraded > /tmp/pgks_cat_upgraded.txt
 Q "$CATALOGUE_SQL" fresh    > /tmp/pgks_cat_fresh.txt
 # Guard: an empty or error-filled dump would make the diff below pass vacuously.
-chk "the upgraded catalogue dumped $((42 + 11 + 1)) objects" "54" \
+chk "the upgraded catalogue dumped $((43 + 11 + 1)) objects" "55" \
     "$(grep -c '^\(function\|relation\|schema\)|' /tmp/pgks_cat_upgraded.txt)"
 chk "the fresh catalogue dumped the same number" \
     "$(grep -c '^\(function\|relation\|schema\)|' /tmp/pgks_cat_upgraded.txt)" \
@@ -285,7 +285,7 @@ ZERO_ARG=$(Q "SELECT p.proname FROM pg_proc p JOIN pg_depend d ON d.classid='pg_
 # An exact count, in the same spirit as the 18 above: a sweep that quietly
 # stopped finding functions would probe nothing and pass. Bump it deliberately
 # when a zero-argument function is added.
-chk "the sweep found all 18 zero-argument functions" "18" \
+chk "the sweep found all 19 zero-argument functions" "19" \
     "$(echo "$ZERO_ARG" | grep -c .)"
 for f in $ZERO_ARG; do probe "SELECT * FROM supacache.$f()" "$f()"; done
 # The rest take arguments, so they are named with values that are safe to pass:
