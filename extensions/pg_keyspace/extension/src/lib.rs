@@ -8266,6 +8266,48 @@ mod supacache {
     // worker maintains the cache live. It stores the RAW heap-tuple bytes
     // so the scan node re-applies RLS + mask above it (never post-policy output).
 
+    /// Tell the invalidation pool that the database this runs in now has the
+    /// extension, so a worker comes for it without waiting for a restart.
+    ///
+    /// CREATE EXTENSION and ALTER EXTENSION UPDATE call it from the install
+    /// script. A worker probes each database once and marks one without the
+    /// extension idle, and nothing probes an idle database again: discovery
+    /// records only databases it has never seen. A managed database gets the
+    /// extension after the server started, so it stayed idle, with no slot and
+    /// no table-change feed, until the next restart.
+    ///
+    /// Publishing it as participating is what `rcdb_waiting` reads, so a pool
+    /// worker parked on another database hands over to it. It is published at
+    /// COMMIT, not here: a worker that arrived while the install was still
+    /// open would probe, find no committed extension, and mark the database
+    /// idle again for good. A rolled-back install publishes nothing. No recheck
+    /// of idle databases runs anywhere, so this costs nothing unless the
+    /// extension is installed. False when the row cache has no shared memory,
+    /// so there is nothing to tell.
+    #[pg_extern]
+    fn rowcache_announce_database() -> bool {
+        if RC_DB_BASE.load(Ordering::Acquire).is_null() {
+            return false;
+        }
+        // xid-ok: runs inside CREATE/ALTER EXTENSION, which writes the catalogue anyway
+        let here = Spi::get_one::<String>("SELECT current_database()::text")
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let datoid = rc_db();
+        pgrx::register_xact_callback(pgrx::PgXactCallbackEvent::Commit, move || {
+            if rcdb_publish(datoid, &here, DB_PARTICIPATING).is_none() {
+                log!(
+                    "pg_keyspace: the row-cache database directory is full at {} entries, so \
+                     database '{here}' will not be invalidated or get a table-change feed. \
+                     Raise pg_keyspace.rowcache_max_databases and restart.",
+                    rcdb_count()
+                );
+            }
+        });
+        true
+    }
+
     /// Register `tbl`'s primary-key attribute number so the planner hook will
     /// consider substituting cached rows for `pk = Const` lookups on it.
     #[pg_extern]
@@ -9526,6 +9568,11 @@ COMMENT ON VIEW supacache.pg_stat_keyspace_pubsub IS
   'pg_keyspace: pub/sub messages NOT delivered. Every column is a cumulative loss counter; PUBLISH cannot report these to the client.';
 COMMENT ON VIEW supacache.pg_stat_keyspace_topology IS
   'pg_keyspace: worker layout the persisted keyspace was written under vs the one running now, and what a change between them costs.';
+
+-- Last, so a worker that comes for this database finds everything installed:
+-- tell the invalidation pool the database now participates, rather than leave
+-- it idle until the next restart (rowcache_announce_database).
+SELECT supacache.rowcache_announce_database();
 "#,
     name = "pg_stat_keyspace_views",
     finalize
