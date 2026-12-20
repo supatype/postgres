@@ -57,7 +57,7 @@ Default superuser is `supatype_admin` (set via `POSTGRES_USER`).
 | [pg_guard](extensions/pg_guard/) | Role and extension privilege enforcement (bundled) |
 | [pg_keyspace](extensions/pg_keyspace/) | RESP (Redis/Valkey-compatible) keyspace in shared memory + PostgREST row cache (bundled, opt-in) |
 | [supatype_mask](extensions/supatype_mask/) | Per-column read masking and write rejection, enforced in the planner (bundled) |
-| [pg_topics](extensions/pg_topics/) | A table as a Kafka topic for stock Kafka clients (not in the image: shipped as a standalone package) |
+| [pg_topics](extensions/pg_topics/) | A table as a Kafka topic for stock Kafka clients (bundled and preloaded, active for the project database; also shipped as a standalone package) |
 
 ### Installing an extension on your own PostgreSQL
 
@@ -102,7 +102,7 @@ scripts/package-extension.sh pg_keyspace 17 amd64 dist
 ### Auto-loaded libraries
 
 ```
-shared_preload_libraries = 'pg_stat_statements, pg_cron, pg_net, plan_filter, safeupdate, supatype_mask'
+shared_preload_libraries = 'pg_stat_statements, pg_cron, pg_net, plan_filter, safeupdate, pg_topics, supatype_mask'
 session_preload_libraries = 'pg_guard'
 ```
 
@@ -118,6 +118,16 @@ shared_preload_libraries = '..., pg_keyspace, supatype_mask'
 See [config/pg_keyspace.conf](config/pg_keyspace.conf) for the settings, and
 [extensions/pg_keyspace/README.md](extensions/pg_keyspace/README.md) for what it
 serves.
+
+`pg_topics` is bundled and preloaded, and idle until `pg_topics.databases` names a database.
+At container start the entrypoint writes that setting to `POSTGRES_DB`, so topics work on the
+project database with no configuration. Set `SUPATYPE_TOPICS_ENABLED=off` to leave it idle, or
+`SUPATYPE_TOPICS_DATABASES` to name other databases (each must exist). Its Kafka listener is off
+(`pg_topics.port = 0`), so nothing new is reachable from outside the container; topics are used
+through the `topic.*` SQL functions. `CREATE EXTENSION pg_topics` creates them. See
+[config/pg_topics.conf](config/pg_topics.conf) for the settings and why, and
+[extensions/pg_topics/docs/configuration.md](extensions/pg_topics/docs/configuration.md) for
+every GUC.
 
 ---
 

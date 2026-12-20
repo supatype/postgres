@@ -59,6 +59,15 @@ RUN cd /src/pg_keyspace/plugin \
   && make PG_CONFIG=/usr/lib/postgresql/${PG_MAJOR}/bin/pg_config \
   && install -Dm755 supacache_keys.so /out/usr/lib/postgresql/${PG_MAJOR}/lib/supacache_keys.so
 
+# pg_topics: the Kafka-protocol broker built into PostgreSQL. Same toolchain and pgrx pin as
+# pg_keyspace above (both are 0.20.1); the extension crate reaches ../core and ../vendor, so the
+# whole tree is copied. The pg${PG_MAJOR} feature is named for the same reason as above.
+COPY extensions/pg_topics/ /src/pg_topics/
+RUN cd /src/pg_topics/extension \
+  && cargo pgrx package --pg-config /usr/lib/postgresql/${PG_MAJOR}/bin/pg_config \
+       --no-default-features --features pg${PG_MAJOR} \
+  && cp -a target/release/pg_topics-pg${PG_MAJOR}/usr /out/
+
 # ---------------------------------------------------------------------------
 # Runtime image
 # ---------------------------------------------------------------------------
@@ -140,6 +149,7 @@ COPY config/pg_ident.conf /etc/postgresql/pg_ident.conf
 COPY config/pg_guard.conf /etc/postgresql-custom/pg_guard.conf
 COPY config/supatype_mask.conf /etc/postgresql-custom/supatype_mask.conf
 COPY config/pg_keyspace.conf /etc/postgresql-custom/pg_keyspace.conf
+COPY config/pg_topics.conf /etc/postgresql-custom/pg_topics.conf
 COPY config/pg_cron.conf /etc/postgresql-custom/pg_cron.conf
 COPY config/extension-custom-scripts/ /etc/postgresql-custom/extension-custom-scripts/
 

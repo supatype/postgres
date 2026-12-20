@@ -939,6 +939,13 @@ jobs:
       - name: The keyspace warning appears only when the keyspace is off
         run: sh tests/keyspace-conf/check.sh supatype-postgres:test pg_ksconf
 
+      # pg_topics is preloaded and active for the project database with no operator setting. The
+      # script boots the image, publishes keyed events, commits a group offset, then restarts and
+      # kill -9s the container, and asserts every event and the offset survived, offsets are gap
+      # free and in publish order, the stamper still stamps afterwards, and nothing listens on 9092.
+      - name: pg_topics keeps its events and offsets across a restart and a crash
+        run: sh tests/pg-topics-durability/check.sh supatype-postgres:test pg_topics_durability
+
       # With a credential loaded, an unauthenticated client could still PING, KEYS, SCAN and
       # FLUSHALL, because only keyed commands were gated (0.9.2 release test). The script checks
       # the full gate, SUPATYPE_KEYSPACE_PASSWORD across a password change, require_auth with no

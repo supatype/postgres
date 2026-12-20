@@ -86,6 +86,57 @@ supatype_write_cron_database() {
 	fi
 }
 
+readonly SUPATYPE_TOPICS_CONF=/etc/postgresql-custom/pg_topics.conf
+
+# Point pg_topics at this stack's database, and keep its Kafka listener off.
+#
+# pg_topics starts its workers only for the databases pg_topics.databases names, and reads the
+# list at postmaster start, so it has to be right before any server starts, the bootstrap's
+# temporary one included. For the same reason as pg_cron above it is written here from POSTGRES_DB
+# rather than baked in. A name that does not exist makes that database's workers restart every
+# 5 seconds, so the default is the database the stock entrypoint is about to create or has made.
+#
+# The listener is closed with pg_topics.port = 0 on every start, whatever the environment says:
+# the extension binds 0.0.0.0 when it listens, which is not a default this image should ship.
+supatype_topics_enabled() {
+	case "${SUPATYPE_TOPICS_ENABLED:-on}" in
+		0|false|FALSE|off|OFF|no|NO) return 1 ;;
+		*) return 0 ;;
+	esac
+}
+
+supatype_write_topics_conf() {
+	local dbs=''
+	local fenced
+	fenced="$(supatype_keyspace_bool "${SUPATYPE_TOPICS_FAILOVER_IS_FENCED:-on}")"
+	if supatype_topics_enabled; then
+		dbs="${SUPATYPE_TOPICS_DATABASES:-${POSTGRES_DB:-${POSTGRES_USER:-postgres}}}"
+	fi
+	# A single quote would end the literal and leave a file Postgres refuses to start on.
+	local quoted="'${dbs//\'/\'\'}'"
+	local content
+	content=$(printf '%s\n%s\n%s\n%s' \
+		"# Written at container start from SUPATYPE_TOPICS_*; edits do not survive." \
+		"pg_topics.databases = $quoted" \
+		"pg_topics.failover_is_fenced = $fenced" \
+		"pg_topics.port = 0")
+
+	# The second pass after the gosu re-exec runs as `postgres`, which cannot write here and has
+	# nothing to do: the first pass already wrote it.
+	if [ -f "$SUPATYPE_TOPICS_CONF" ] && [ "$(cat "$SUPATYPE_TOPICS_CONF")" = "$content" ]; then
+		return 0
+	fi
+	if ! { printf '%s\n' "$content" > "$SUPATYPE_TOPICS_CONF"; } 2>/dev/null; then
+		supatype_warn "could not write $SUPATYPE_TOPICS_CONF; pg_topics keeps whatever databases it is already pointed at."
+		return 0
+	fi
+	if [ -n "$dbs" ]; then
+		supatype_note "pg_topics enabled for database(s): ${dbs} (Kafka listener off)"
+	else
+		supatype_note "pg_topics idle: no database named"
+	fi
+}
+
 readonly SUPATYPE_KEYSPACE_CONF=/etc/postgresql-custom/pg_keyspace.conf
 
 # Whether this server binary knows a setting at all.
@@ -159,7 +210,7 @@ supatype_write_keyspace_conf() {
 	local slot_wal_keep="${SUPATYPE_KEYSPACE_SLOT_WAL_KEEP:-512MB}"
 	local output_plugins="${SUPATYPE_KEYSPACE_OUTPUT_PLUGIN_LIBRARIES:-supacache_keys}"
 	local require_mask="${SUPATYPE_KEYSPACE_REQUIRE_MASK:-on}"
-	local preload="${SUPATYPE_SHARED_PRELOAD_LIBRARIES:-pg_stat_statements, pg_cron, pg_net, plan_filter, safeupdate, pg_keyspace, supatype_mask}"
+	local preload="${SUPATYPE_SHARED_PRELOAD_LIBRARIES:-pg_stat_statements, pg_cron, pg_net, plan_filter, safeupdate, pg_topics, pg_keyspace, supatype_mask}"
 
 	# Read-through without the decoder is the one combination that serves wrong answers rather than
 	# merely wasting memory: it warms a row on a primary-key miss, and with no invalidation worker
@@ -485,6 +536,7 @@ if [ "${1-}" = 'postgres' ] && ! _pg_want_help "$@"; then
 	# cron.database_name is read at postmaster start and never re-read, and pg_keyspace cannot be
 	# loaded at all without being in shared_preload_libraries first.
 	supatype_write_cron_database
+	supatype_write_topics_conf
 	supatype_write_keyspace_conf
 
 	if [ "$(id -u)" = '0' ]; then
