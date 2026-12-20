@@ -1,5 +1,12 @@
 # Changelog
 
+## [20.3.1](https://github.com/supatype/postgres/compare/v20.3.0...v20.3.1) (2026-12-20)
+
+
+### Bug Fixes
+
+* **pg_keyspace:** pick up a database that installs the extension after start ([#231](https://github.com/supatype/postgres/issues/231)) ([a439667](https://github.com/supatype/postgres/commit/a439667e983e3b52e3e820e846c4573021aa2827))
+
 ## [20.3.0](https://github.com/supatype/postgres/compare/v20.2.0...v20.3.0) (2026-12-19)
 
 
