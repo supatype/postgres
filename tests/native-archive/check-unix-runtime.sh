@@ -25,15 +25,14 @@ source "$(dirname "${BASH_SOURCE[0]}")/checks.sh"
 export LD_LIBRARY_PATH="$root/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export DYLD_LIBRARY_PATH="$root/lib${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
 
-extensions=(plpgsql pgcrypto unaccent vector supatype_mask pgjwt pg_stat_statements pg_cron pg_net pg_keyspace)
+extensions=(plpgsql pgcrypto unaccent vector supatype_mask pgjwt pg_stat_statements pg_cron pg_net pg_keyspace pg_topics)
 # PostGIS is in the Linux archive only; the macOS one does not bundle GEOS and PROJ yet.
 if [ "$(uname -s)" = Linux ]; then
 	extensions+=(postgis postgis_topology)
 fi
 # The image's preload list with pg_keyspace in front, the order the CLI uses: pg_keyspace first and
-# supatype_mask last, so the mask stays outermost. pg_topics is left out: the archive does not carry
-# it (it ships as its own package), and native dev does not preload it.
-image=$(image_preload pg_topics)
+# supatype_mask last, so the mask stays outermost. pg_topics is in it, as in the image.
+image=$(image_preload)
 preload="pg_keyspace,${image}"
 
 # pg <program> [args]: one of the archive's programs.
@@ -51,11 +50,31 @@ trap stop EXIT
 
 step "initdb" pg initdb -D "$data" -U postgres --auth=trust --encoding=UTF8 --no-locale || exit 1
 
-# pg_keyspace's settings are the ones pgServerOptions in the CLI's postgres-ctl.ts passes.
+# pg_keyspace's and pg_topics' settings are the ones pgServerOptions in the CLI's postgres-ctl.ts
+# passes: pg_topics runs its workers in the project's database, with no Kafka listener.
 start_server "$preload" -c pg_keyspace.port="$keyspace_port" -c pg_keyspace.durability=ephemeral \
-	-c pg_keyspace.keys=50000 -c pg_keyspace.ring_mb=8 -c pg_keyspace.rowcache_mb=1 || exit 1
+	-c pg_keyspace.keys=50000 -c pg_keyspace.ring_mb=8 -c pg_keyspace.rowcache_mb=1 \
+	-c pg_topics.databases=postgres -c pg_topics.port=0 || exit 1
 
 run_sql_checks "${extensions[@]}" -- plan_filter safeupdate || exit 1
+
+# A topic's events are only numbered while pg_topics' stamper runs in the database, so the library
+# loading is not enough: the worker the CLI's settings ask for has to be up.
+stamper=no
+for _ in $(seq 1 30); do
+	if [ "$(psql_run "SELECT count(*) > 0 FROM pg_stat_activity WHERE backend_type = 'pg_topics stamper'" 2>/dev/null)" = t ]; then
+		stamper=yes
+		break
+	fi
+	sleep 1
+done
+if [ "$stamper" = yes ]; then
+	echo "ok      pg_topics stamper runs in postgres"
+else
+	echo "FAIL    pg_topics stamper never started in postgres"
+	tail -20 "$data/server.log" | sed 's/^/        /'
+	failed=$((failed + 1))
+fi
 
 if [ "$failed" -ne 0 ]; then
 	echo "$failed check(s) failed for $root"

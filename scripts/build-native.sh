@@ -34,7 +34,7 @@ PGRX_VERSION="${PGRX_VERSION:-0.20.1}"
 
 # Every Debian/Ubuntu package a Linux build needs, here and nowhere else (CI runs this script).
 # bison and flex because PostgreSQL's configure refuses to run without them; git and curl
-# because the sources are fetched; clang and libclang for pgrx's bindgen (pg_keyspace); patchelf
+# because the sources are fetched; clang and libclang for pgrx's bindgen (pg_keyspace, pg_topics); patchelf
 # to point the archive at the libraries bundled into it; libcurl for pg_net; GEOS, PROJ, libxml2
 # and json-c for PostGIS.
 LINUX_PACKAGES=(
@@ -58,9 +58,9 @@ Usage: $(basename "$0") --target TARGET [--ccache] [--stage-only | --package-onl
 
 Build PostgreSQL ${PG_VERSION} from source and produce a self-contained archive,
 supatype-pg-${PG_MAJOR}-TARGET.tar.gz and its .sha256, in the repository root. The in-repo
-extensions (pg_guard, supatype_mask, pg_keyspace) are bundled, and so are the
-upstream extensions scripts/build-native-extensions.sh pins. pg_keyspace needs a
-Rust toolchain; everything else needs what Step 1 installs (apt or Homebrew).
+extensions (pg_guard, supatype_mask, pg_keyspace, pg_topics) are bundled, and so are
+the upstream extensions scripts/build-native-extensions.sh pins. pg_keyspace and
+pg_topics need a Rust toolchain; everything else needs what Step 1 installs (apt or Homebrew).
 
 Options:
   --target TARGET   linux-amd64    Native Linux x86-64
@@ -81,7 +81,7 @@ Environment overrides:
   INSTALL_PREFIX    Installation prefix inside archive (default: /usr/local/supatype-pg)
   BUILD_DIR         Scratch directory for source and build (default: ./pg-build)
   JOBS              Parallel make jobs (default: auto-detected)
-  PGRX_VERSION      cargo-pgrx version for pg_keyspace (default: 0.20.1)
+  PGRX_VERSION      cargo-pgrx version for pg_keyspace and pg_topics (default: 0.20.1)
   (The upstream extension pins and their overrides are in build-native-extensions.sh.)
 EOF
 }
@@ -263,7 +263,7 @@ build_extensions() {
     # A native archive without the masking library is a database whose field rules do not
     # hold, so this must be loud rather than a silent skip. Without pg_keyspace it is only
     # smaller: `supatype dev` falls back to the Valkey sidecar.
-    warn "Extensions cannot be cross-compiled, so pg_guard, supatype_mask, pg_keyspace and every"
+    warn "Extensions cannot be cross-compiled, so pg_guard, supatype_mask, pg_keyspace, pg_topics and every"
     warn "upstream extension are skipped. The archive will NOT enforce field-level masking and"
     warn "realtime cannot stream database changes. Do not ship it."
     return 0
@@ -282,6 +282,7 @@ build_extensions() {
   BUILD_DIR="${BUILD_DIR}" JOBS="${JOBS}" \
     bash "${SCRIPT_DIR}/build-native-extensions.sh" "${PG_CONFIG}" "${HOST_PLATFORM}"
   build_keyspace
+  build_topics
 }
 
 # `cargo pgrx package` builds against --pg-config directly, but still requires PGRX_HOME to
@@ -295,37 +296,49 @@ write_pgrx_home() {
   printf '[configs]\npg%s = "%s"\n' "$1" "${PG_CONFIG}" >"${PGRX_HOME}/config.toml"
 }
 
-# pgrx lays the package tree under target/release/pg_keyspace-pg<major> at the paths pg_config
+# pgrx lays the package tree under target/release/<name>-pg<major> at the paths pg_config
 # reports, which for a staged build are the staged paths (pg_config is relocatable), and those
-# are where the library and its SQL go. install_keyspace_package <pg-major>.
-install_keyspace_package() {
-  local pkglib ext root
+# are where the library and its SQL go. install_pgrx_package <name> <pg-major>.
+install_pgrx_package() {
+  local name=$1 pkglib ext root
   pkglib="$("${PG_CONFIG}" --pkglibdir)"
   ext="$("${PG_CONFIG}" --sharedir)/extension"
-  root="${KEYSPACE_DIR}/extension/target/release/pg_keyspace-pg$1"
-  find "${root}${pkglib}" \( -name pg_keyspace.so -o -name pg_keyspace.dylib \) -exec cp {} "${pkglib}/" \;
-  cp "${root}${ext}/pg_keyspace.control" "${root}${ext}"/pg_keyspace--*.sql "${ext}/"
+  root="${REPO_ROOT}/extensions/${name}/extension/target/release/${name}-pg$2"
+  find "${root}${pkglib}" \( -name "${name}.so" -o -name "${name}.dylib" \) -exec cp {} "${pkglib}/" \;
+  cp "${root}${ext}/${name}.control" "${root}${ext}/${name}"--*.sql "${ext}/"
 }
 
-# pg_keyspace (Rust/pgrx) and its keys-only logical decoding plugin, supacache_keys.
-build_keyspace() {
-  info "=== Step 8: pg_keyspace ==="
-  [[ -d "${KEYSPACE_DIR}" ]] || die "extensions/pg_keyspace not found; repo may be incomplete."
+# Builds one in-repo pgrx extension into the staged Postgres. build_pgrx_extension <name>.
+build_pgrx_extension() {
+  local name=$1 pg_major
+  [[ -d "${REPO_ROOT}/extensions/${name}" ]] || die "extensions/${name} not found; repo may be incomplete."
   command -v cargo >/dev/null 2>&1 \
-    || die "cargo not found. Install Rust (https://rustup.rs); pg_keyspace is a pgrx extension."
+    || die "cargo not found. Install Rust (https://rustup.rs); ${name} is a pgrx extension."
   if ! command -v cargo-pgrx >/dev/null 2>&1; then
     info "Installing cargo-pgrx ${PGRX_VERSION}..."
     cargo install cargo-pgrx --version "${PGRX_VERSION}" --locked
   fi
   # Read from the Postgres actually built, since PG_VERSION is an override, not a constant.
-  local pg_major
   pg_major="$("${PG_CONFIG}" --version | awk '{print $2}' | cut -d. -f1)"
   write_pgrx_home "${pg_major}"
-  ( cd "${KEYSPACE_DIR}/extension" && cargo pgrx package --pg-config "${PG_CONFIG}" \
+  ( cd "${REPO_ROOT}/extensions/${name}/extension" && cargo pgrx package --pg-config "${PG_CONFIG}" \
       --no-default-features --features "pg${pg_major}" )
-  install_keyspace_package "${pg_major}"
+  install_pgrx_package "${name}" "${pg_major}"
+}
+
+# pg_keyspace (Rust/pgrx) and its keys-only logical decoding plugin, supacache_keys.
+build_keyspace() {
+  info "=== Step 8: pg_keyspace ==="
+  build_pgrx_extension pg_keyspace
   info "supacache_keys"
   build_pgxs "${KEYSPACE_DIR}/plugin"
+}
+
+# pg_topics (Rust/pgrx), so a schema's Topics run in native dev as they do in the image. Idle
+# until pg_topics.databases names a database, which the CLI sets to the project's.
+build_topics() {
+  info "=== Step 8b: pg_topics ==="
+  build_pgrx_extension pg_topics
 }
 
 # Native builds only. On Linux, bundling copies every non-glibc library the archive loads into
