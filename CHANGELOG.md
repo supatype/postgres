@@ -1,5 +1,12 @@
 # Changelog
 
+## [20.4.1](https://github.com/supatype/postgres/compare/v20.4.0...v20.4.1) (2026-12-21)
+
+
+### Bug Fixes
+
+* **native:** leave pg_topics out of the native archive runtime checks ([#235](https://github.com/supatype/postgres/issues/235)) ([3cc9dbe](https://github.com/supatype/postgres/commit/3cc9dbecd5bbcda192929cba103a40210a3343af))
+
 ## [20.4.0](https://github.com/supatype/postgres/compare/v20.3.1...v20.4.0) (2026-12-21)
 
 
