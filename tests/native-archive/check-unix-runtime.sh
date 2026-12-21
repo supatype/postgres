@@ -3,9 +3,9 @@
 # everything native dev relies on: the extensions it creates, the libraries it preloads, and
 # wal2json logical decoding for realtime.
 #
-# The server is started with every library the image preloads (config/postgresql.conf), plus
-# pg_keyspace with the CLI's dev settings, which is what native dev has to start it with for each
-# of them to work. A library left outside the server's $libdir is not a missing
+# The server is started with every library the image preloads (config/postgresql.conf) that the
+# archive carries, plus pg_keyspace with the CLI's dev settings, which is what native dev has to
+# start it with for each of them to work. A library left outside the server's $libdir is not a missing
 # feature there: the postmaster refuses to start at all, so a published archive with every
 # extension library in lib/ instead of lib/postgresql/ took native dev down with it.
 #
@@ -31,9 +31,9 @@ if [ "$(uname -s)" = Linux ]; then
 	extensions+=(postgis postgis_topology)
 fi
 # The image's preload list with pg_keyspace in front, the order the CLI uses: pg_keyspace first and
-# supatype_mask last, so the mask stays outermost.
-# shellcheck disable=SC2119 # every library the image preloads, none dropped
-image=$(image_preload)
+# supatype_mask last, so the mask stays outermost. pg_topics is left out: the archive does not carry
+# it (it ships as its own package), and native dev does not preload it.
+image=$(image_preload pg_topics)
 preload="pg_keyspace,${image}"
 
 # pg <program> [args]: one of the archive's programs.
