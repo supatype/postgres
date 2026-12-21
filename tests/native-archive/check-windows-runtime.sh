@@ -23,8 +23,9 @@ export PGPASSWORD=smoke-test-password
 # the CLI creates when the archive carries it, and the rest the image carries that build on
 # Windows. pg_net does not (it has no Windows event loop) and pg_keyspace does not (no pgrx target).
 extensions=(plpgsql pgcrypto unaccent vector supatype_mask pgjwt pg_stat_statements pg_cron postgis postgis_topology)
-# Preloaded the way config/postgresql.conf preloads them for the image, less pg_net.
-preload=$(image_preload pg_net)
+# Preloaded the way config/postgresql.conf preloads them for the image, less pg_net, and less
+# pg_topics, which the archive does not carry (it ships as its own package).
+preload=$(image_preload pg_net pg_topics)
 
 # pg <program> [args]: one of the archive's programs, with only Windows on PATH.
 pg() {
