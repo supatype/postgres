@@ -1,5 +1,12 @@
 # Changelog
 
+## [20.4.2](https://github.com/supatype/postgres/compare/v20.4.1...v20.4.2) (2026-12-21)
+
+
+### Bug Fixes
+
+* **ci:** give the Windows archive check a port the OS hands out ([#237](https://github.com/supatype/postgres/issues/237)) ([4b1560d](https://github.com/supatype/postgres/commit/4b1560d64424c79171100564274d8a067500267d))
+
 ## [20.4.1](https://github.com/supatype/postgres/compare/v20.4.0...v20.4.1) (2026-12-21)
 
 
