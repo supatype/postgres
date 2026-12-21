@@ -272,7 +272,8 @@ their results. A failure of these two does not fail the suite.
 Records:
 
 - A value must be valid JSON. A batch with any other value fails with
-  `INVALID_RECORD`, for the whole partition batch.
+  `INVALID_RECORD`, for the whole partition batch. So does a value that breaks
+  a CHECK constraint on the queue table.
 - `Fetch` returns the value as PostgreSQL `jsonb` prints it. Field order
   and white space can change, and duplicate JSON keys collapse. A
   signature over the raw bytes does not match.
