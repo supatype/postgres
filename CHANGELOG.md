@@ -1,5 +1,12 @@
 # Changelog
 
+## [20.4.0](https://github.com/supatype/postgres/compare/v20.3.1...v20.4.0) (2026-12-21)
+
+
+### Features
+
+* **image:** bundle pg_topics, preloaded and active for the project database ([#233](https://github.com/supatype/postgres/issues/233)) ([7d79399](https://github.com/supatype/postgres/commit/7d793994b332ce27fb5a65ab40bf02567951a451))
+
 ## [20.3.1](https://github.com/supatype/postgres/compare/v20.3.0...v20.3.1) (2026-12-20)
 
 
