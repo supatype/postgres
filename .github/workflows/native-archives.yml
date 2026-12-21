@@ -308,10 +308,24 @@ jobs:
       - name: Build PostgreSQL ${{ env.PG_VERSION }} and extensions
         run: bash scripts/build-native-windows.sh staging
 
+      # A fixed port fails on some runners: Windows reserves port ranges for Hyper-V and WinNAT
+      # (`netsh int ipv4 show excludedportrange`), and binding inside one is "Permission denied",
+      # which stopped the 20.4.1 release. A port the OS hands out for an ephemeral bind is never in
+      # an excluded range, so the check asks for one.
+      - name: Pick a free port for the check
+        id: port
+        shell: pwsh
+        run: |
+          $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+          $listener.Start()
+          $port = $listener.LocalEndpoint.Port
+          $listener.Stop()
+          "port=$port" >> $env:GITHUB_OUTPUT
+
       # The tree is started with only the Windows system directories on PATH, so a DLL it lacks
       # cannot be found in MSYS2 instead and hide the gap, as it would on any build machine.
       - name: Start the archive and create its extensions
-        run: bash tests/native-archive/check-windows-runtime.sh staging 55432
+        run: bash tests/native-archive/check-windows-runtime.sh staging ${{ steps.port.outputs.port }}
 
       # ------------------------------------------------------------------ #
       # Package
