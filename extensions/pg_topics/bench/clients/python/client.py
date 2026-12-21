@@ -65,6 +65,15 @@ def produce(topic, count, mode="json", compression="none", keys="", partition=-1
     print("left", left, flush=True)
 
 
+def produce_shapes(topic):
+    p = Producer({**base(), "linger.ms": 200, "acks": "all", "message.timeout.ms": 10000, "retries": 0})
+    for partition, name, value in [(0, "good0", '{"i": 1}'), (1, "good1", '{"i": 2}'),
+                                   (1, "bad1", '{"i": "one"}'), (2, "bad2", '{"extra": 1}')]:
+        p.produce(topic, value=value.encode(), partition=partition,
+                  on_delivery=lambda err, msg, name=name: print("shape", name, err.name() if err else "ok", flush=True))
+    p.flush(30)
+
+
 def produce_headers(topic):
     p = Producer(base())
     p.produce(topic, value=b'{"h": 1}', partition=0, on_delivery=report,
@@ -410,7 +419,7 @@ if __name__ == "__main__":
     {"produce": produce, "consume": consume, "offsets": offsets, "latency": latency, "metadata": metadata,
      "traffic": traffic, "raw": raw, "pipeline": pipeline, "member": member, "idempotent": idempotent, "transactional": transactional,
      "group_offsets": group_offsets, "commit": commit, "committed": committed,
-     "produce_partition": produce_partition, "produce_headers": produce_headers, "headers": headers,
+     "produce_partition": produce_partition, "produce_shapes": produce_shapes, "produce_headers": produce_headers, "headers": headers,
      "create_topic": create_topic, "create_topic_validate_only": create_topic_validate_only,
      "delete_topic": delete_topic,
      "legacy_alter": legacy_alter, "incremental_alter": incremental_alter, "cluster_id": cluster_id,

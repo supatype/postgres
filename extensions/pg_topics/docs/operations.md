@@ -108,7 +108,7 @@ Each worker restarts 5 seconds after it stops.
 | Error | Cause and fix |
 |---|---|
 | `TOPIC_AUTHORIZATION_FAILED` | The topic name is wrong, or the role has no rights on it. The name is `schema.table_q`. |
-| `INVALID_RECORD` | A value is not valid JSON, or a key is longer than 40 characters or not UTF-8. The whole batch fails. |
+| `INVALID_RECORD` | A value is not valid JSON, a key is longer than 40 characters or not UTF-8, or the queue table has a CHECK constraint that the value breaks (SQLSTATE 23514). The whole partition batch fails. |
 | `CORRUPT_MESSAGE` | A header name is not valid UTF-8. |
 | `MESSAGE_TOO_LARGE` | A batch is larger than `pg_topics.max_message_bytes`. Lower the `batch.size` of the client, or raise the setting. |
 | `REQUEST_TIMED_OUT` | The stamper did not give the records offsets in time. The records are stored. A retry from an idempotent producer gets the first offsets back. Check `stamp_backlog`. |

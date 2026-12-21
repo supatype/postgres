@@ -132,6 +132,21 @@ Each Kafka client holds one PostgreSQL connection and one thread in the listener
 - For a short retention, use a short `partition_interval`, such as `1 hour`. Retention can then drop data closer to the limit. Many small partitions cost more planning time for queries on the whole topic.
 - Put the WAL on a fast disk. Every `durable` commit waits for a WAL flush.
 
+## The event-shape CHECK
+
+A Supatype topic's queue table carries a CHECK generated from the declared event shape, so SQL, the SDK and Kafka producers are all held to it. A record that breaks it is refused by PostgreSQL with `check_violation` (SQLSTATE 23514). The Kafka listener answers `INVALID_RECORD` for that partition. The other partitions of the same produce request are not affected, because each partition is written under its own savepoint. Inside one partition the whole batch fails, as it does for a value that is not JSON, so a producer should expect every record of that batch to be reported as failed. `bench/run_check_violation.sh` checks this with librdkafka.
+
+`bench/run_validator_cost.sh` measures what the CHECK costs. It builds two topics on one cluster, one with the CHECK the schema engine generates for `{ id: uuid, total: number, note?: string }` and one without. It drives both with `topic.publish` from pgbench (one client, one row per call) and with a single `INSERT` of 200,000 rows, which is the shape of a batch the listener writes. Runs alternate with and without the CHECK, three times each, and the median is kept. `synchronous_commit` is off so the commit flush does not hide the CPU.
+
+| Path | Without the CHECK | With the CHECK | Cost per row |
+|---|---|---|---|
+| Batch `INSERT` of 200,000 rows | 54,418 rows/s | 19,329 rows/s | 33 microseconds |
+| `topic.publish`, one client | 1,255 rows/s | 950 rows/s | 256 microseconds (see below) |
+
+At 10,000 rows a second the batch path costs about a third of one core for the validator, and one backend still wrote 19,329 rows/s with the CHECK on, so the target holds with headroom. One `topic.publish` client is limited by its own round trip to about 1,000 calls a second whether or not the CHECK is there, so 10,000 rows/s by that path needs about ten clients (not measured).
+
+These runs came from a debug build of the extension in a Debian container under Docker Desktop on WSL2, on a machine that was also running other containers, and they were noisy: an earlier run of the publish path gave 472 and 303 rows/s. The validator is plain SQL inside PostgreSQL, so the build of the extension does not change its cost, but treat the publish row as an upper bound on the overhead and the batch row as the better estimate. Rerun `bench/run_validator_cost.sh` on the target hardware before quoting either number.
+
 ## The test machine
 
 The numbers in this guide come from one machine. It has an AMD Ryzen 9 5900X with 12 cores, 31 GiB of RAM, Windows WSL2, PostgreSQL 17.11 and a release build of pg_topics. The Kafka clients were the Java tools from `confluentinc/cp-kafka:7.7.1` in Docker Desktop. Docker Desktop adds one network hop through Windows. Records were about 200 bytes of JSON unless the table says otherwise.
