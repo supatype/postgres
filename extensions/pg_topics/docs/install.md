@@ -210,6 +210,12 @@ Version 0.1.2 fixes the partition worker's connect error path so the extension b
 18, again without changing the SQL catalogue. An install at 0.1.1 moves to it through
 `pg_topics--0.1.1--0.1.2.sql`.
 
+Version 0.1.3 adds a tombstone table to each sync, so a record older than a tombstone no longer
+makes the deleted row again. An install at 0.1.2 moves to it through `pg_topics--0.1.2--0.1.3.sql`,
+which adds two functions and replaces `topic.attach`. It makes no table: each sync attached before
+0.1.3 makes its tombstone table `<topic>t` on its next batch. Until then, a tombstone applied
+before the upgrade is not remembered.
+
 ## Remove pg_topics
 
 Warning: removing the extension deletes every offset, consumer group and topic setting. Export any data that you need first.

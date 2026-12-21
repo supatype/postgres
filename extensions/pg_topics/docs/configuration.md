@@ -120,7 +120,7 @@ Retention never drops a partition that still has a row with no offset. It attach
 
 A detach must wait for every older snapshot in the database to end. So one long query anywhere in the database stops retention on every topic until the query ends. `topic.oldest_xact` shows the oldest open transaction.
 
-Retention applies only to the queue table. The sync base table and the error table keep every row until you delete it.
+Retention applies only to the queue table. The sync base table and the error table keep every row until you delete it. The sync clears its tombstone table itself (see [How a record becomes a row](#how-a-record-becomes-a-row)).
 
 ### Backlog limit
 
@@ -254,7 +254,7 @@ SELECT topic.create_table_topic('shop.orders',
     sync_key => 'order_id');
 ```
 
-Both make the topic `shop.orders_q` if it does not exist, and an error table `shop.orders_qe`. The base table must:
+Both make the topic `shop.orders_q` if it does not exist, an error table `shop.orders_qe` and a tombstone table `shop.orders_qt`. The base table must:
 
 - have the `sync_key` column, `NOT NULL`. Make it unique, for example the primary key. `create_table_topic` makes it the primary key.
 - have a column `event_at timestamptz NOT NULL`.
@@ -272,7 +272,10 @@ The sync reads the `value` of each record as a JSON object:
 - On an insert, a missing field is NULL. On an update, a missing field keeps the current value.
 - `event_at` gets the `published_at` of the record. A record that is older than the `event_at` of the row does not overwrite it. So records on different bands can arrive in any order.
 - A record with a key and a NULL value, a tombstone, deletes the row. For a tombstone, the record key is the sync key value. The JSON value `null` is not a tombstone.
-- A tombstone deletes the row, and the sync keeps no trace of the delete. So a record for the same key with an older `published_at` that arrives after the tombstone makes the row again. This can happen when a long transaction publishes the record before the tombstone and commits after it.
+- The sync remembers each tombstone it applies in the tombstone table `shop.orders_qt`: one row per key with the tombstone's `published_at`, band and offset. A record for that key that is older than the tombstone does not make the row again, even when it arrives in a later batch or from `retry_errors`. This happens when a long transaction publishes the record before the tombstone and commits after it, or when the two are on different bands. Older means an earlier `published_at`, and for the same `published_at` a lower band, or the same band and a lower offset. A newer record makes the row again.
+- The sync forgets a tombstone once no older record can reach it: when the tombstone is older than every partition of the queue and every row of the error table. So the tombstone table holds at most one row for each key deleted within the retention of the queue, or since the oldest row of the error table when that is older. Clear old rows from the error table to let the sync forget.
+- The key column of the tombstone table has the type of the sync key column. If you change that type, or point the sync with `set_sync` at a table whose key has another type, the sync stops with a `WARNING`. Change the type of `shop.orders_qt.key` to match, then run `topic.set_sync_enabled('shop.orders_q', true)`.
+- If you drop the tombstone table, the next batch makes it again, empty. The deletes it remembered are then lost, so an older record can make one of those rows again.
 
 ### When a record fails
 
@@ -320,7 +323,7 @@ The table sync shows up as a group named `__pg_topics_sync:<schema>.<table>`. Yo
 
 ## Backups and restore
 
-Queue tables, base tables, error tables and the control tables are normal tables. So `pg_dump` and physical backups cover them. `pg_dump` includes the rows of the control tables.
+Queue tables, base tables, error tables, tombstone tables and the control tables are normal tables. So `pg_dump` and physical backups cover them. `pg_dump` includes the rows of the control tables.
 
 Warning: stamp every record before a `pg_dump`. Check that this returns 0 for each topic:
 
