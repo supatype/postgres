@@ -1,6 +1,6 @@
 # pg_topics
 
-`pg_topics` is a PostgreSQL 17 extension that turns a table into a Kafka
+`pg_topics` is a PostgreSQL 17 and 18 extension that turns a table into a Kafka
 topic. A stock Kafka client, such as the Java client, librdkafka or
 Confluent JS, can produce and consume on a port that the extension opens.
 A SQL user can do the same work with plain functions, inside their own
