@@ -160,8 +160,12 @@ closed_since() {
   tail -n +"$1" "$PGDATA/log" | grep 'a client connection closed' | grep -vc '(os error [0-9]*)$' || true
 }
 
-members_of() {
-  psql_as postgres "SELECT count(*) FROM topic.topic_group_members WHERE group_name = '$1'"
+# One statement, so one snapshot. Read in two queries, a member that joins between them pairs
+# the Stable of the old generation with the member count of the new one.
+stable_with() {
+  psql_as postgres "SELECT g.state = 'Stable' AND count(m.member_id) = $2
+                    FROM topic.topic_groups g LEFT JOIN topic.topic_group_members m USING (group_name)
+                    WHERE g.group_name = '$1' GROUP BY g.state"
 }
 
 member ka alice.mix_q mixa
@@ -169,7 +173,7 @@ wait_for "[ \"\$(assigned ka)\" = 0,1,2,3,4,5 ] && [ \"\$(group_row mixa | cut -
 mark=$(log_lines)
 sql_member mixa zz 10000 5000 sa follow &
 chk "a librdkafka leader and a SQL member with no metadata in one group both reach Stable" yes \
-  "$(within 30 "[ \"\$(group_row mixa | cut -d'|' -f1)\" = Stable ] && [ \"\$(members_of mixa)\" = 2 ] && grep -q '^synced .* NONE' '$WORK/sa.out' && [ \"\$(tail -n1 '$WORK/sa.out')\" = 'heartbeat NONE' ]" && echo yes || echo no)"
+  "$(within 30 "[ \"\$(stable_with mixa 2)\" = t ] && grep -q '^synced .* NONE' '$WORK/sa.out' && [ \"\$(tail -n1 '$WORK/sa.out')\" = 'heartbeat NONE' ]" && echo yes || echo no)"
 chk "the listener kept the librdkafka leader session, and the leader did not crash" "0 0" "$(closed_since "$mark") $(grep -c 'Assertion\|Traceback' "$WORK/ka.out" || true)"
 stop ka
 touch "$WORK/stop-sa"
@@ -178,7 +182,7 @@ mark=$(log_lines)
 sql_member mixb aa 10000 5000 sb json &
 wait_for "grep -q '^synced' '$WORK/sb.out'"
 member kb alice.mix_q mixb
-within 30 "[ \"\$(group_row mixb | cut -d'|' -f1)\" = Stable ] && [ \"\$(members_of mixb)\" = 2 ]" || true
+within 30 "[ \"\$(stable_with mixb 2)\" = t ]" || true
 settled=$(group_row mixb | cut -d'|' -f1,2)
 sleep 4
 chk "a SQL leader that writes JSON assignments and a librdkafka follower stay Stable in one generation" \
