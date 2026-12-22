@@ -48,7 +48,7 @@ chk "2 idle synced topics use fewer than 20 transaction ids in 3 s" yes "$([ "$x
 psql_as postgres "DROP TABLE public.casks_qe;
                   SELECT topic.publish('public.casks_q', '{\"cask_id\": 1, \"n\": \"bad\"}')" >/dev/null
 chk "the sync worker stops syncing and logs a WARNING when the error table is gone" yes \
-  "$(wait_for "grep -q 'topic.sync_topic: public.casks_q stops syncing, because its base table or the column cask_id is gone, or its error table has another owner or is gone' '$PGDATA/log'" && echo yes || echo no)"
+  "$(wait_for "grep -q 'topic.sync_topic: public.casks_q stops syncing, because its base table or the column cask_id is gone, or its error table or its tombstone table has another owner or is gone, or the key column of its tombstone table has another type' '$PGDATA/log'" && echo yes || echo no)"
 chk "casks_q has sync_enabled turned off" f \
   "$(psql_as postgres "SELECT sync_enabled FROM topic.topic_config WHERE topic = 'casks_q'")"
 psql_as postgres "SELECT topic.publish('public.bottles_q', '{\"bottle_id\": 1, \"n\": -1}')" >/dev/null
@@ -107,7 +107,7 @@ echo "BEGIN; SELECT 1 FROM public.bottles WHERE bottle_id = 5 FOR UPDATE;" >&8
 wait_for "[ \"\$(psql_as postgres \"SELECT count(*) FROM pg_stat_activity WHERE state = 'idle in transaction' AND usename = 'postgres'\")\" = 1 ]"
 psql_as postgres "SELECT topic.publish('public.bottles_q', '{\"bottle_id\": 5, \"n\": -5}')" >/dev/null
 chk "the sync worker logs the lock timeout on the held row" yes \
-  "$(wait_for "grep -q 'pg_topics sync worker: canceling statement due to lock timeout. The sync worker tries again in 1 s.' '$PGDATA/log'" && echo yes || echo no)"
+  "$(wait_for "grep -q 'topic.sync_topic: public.bottles_q stops at a record: canceling statement due to lock timeout. topic.health() shows the record, and the sync tries it again.' '$PGDATA/log'" && echo yes || echo no)"
 sleep 1.5
 chk "a record that waits for a row lock does not go to the error table" 0 \
   "$(psql_as postgres "SELECT count(*) FROM public.bottles_qe")"

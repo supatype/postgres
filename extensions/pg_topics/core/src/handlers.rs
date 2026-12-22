@@ -55,7 +55,7 @@ const FETCH_SQL: &str = "SELECT f.log_offset, f.key, f.value::text, h.keys, h.va
 
 pub fn error_code(sqlstate: &str) -> i16 {
     match sqlstate {
-        "22P02" | "22021" | "22001" | "22P05" => ResponseError::InvalidRecord.code(),
+        "22P02" | "22021" | "22001" | "22P05" | "23514" => ResponseError::InvalidRecord.code(),
         "42501" => ResponseError::TopicAuthorizationFailed.code(),
         "PT001" => ResponseError::OffsetOutOfRange.code(),
         "PT002" => ResponseError::OutOfOrderSequenceNumber.code(),
@@ -865,6 +865,7 @@ mod tests {
             ("22021", ResponseError::InvalidRecord),
             ("22001", ResponseError::InvalidRecord),
             ("22P05", ResponseError::InvalidRecord),
+            ("23514", ResponseError::InvalidRecord),
             ("42501", ResponseError::TopicAuthorizationFailed),
             ("PT001", ResponseError::OffsetOutOfRange),
             ("PT002", ResponseError::OutOfOrderSequenceNumber),

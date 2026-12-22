@@ -262,9 +262,10 @@ chk "tenant_a's topic survives the attempt to drop it from tenant_b's trigger" t
   "$(psql_as postgres "SELECT to_regclass('tenant_a.mine_q') IS NOT NULL")"
 for t in breset_q bsetrole_q; do
   wait_for "[ \"\$(unstamped tenant_b.$t)\" = 0 ]"
-  out=$(psql_as postgres "SELECT topic.sync_topic('tenant_b', '$t')" || true)
+  out=$(psql_as postgres "SELECT topic.sync_topic('tenant_b', '$t');
+    SELECT sync_stalled_error FROM topic.topic_config WHERE schema_name = 'tenant_b' AND topic = '$t'" || true)
   echo "RED: sync of tenant_b.$t -- $out"
-  chk "the escape on the base table of tenant_b.$t fails during the sync" yes \
+  chk "the escape on the base table of tenant_b.$t fails during the sync, which stops at the record and reports the error" yes \
     "$(grep -qF "$restricted" <<<"$out" && echo yes || echo no)"
   chk "the failed sync of tenant_b.$t keeps its position, writes no base row and no error row" "0|0|0" \
     "$(psql_as postgres "SELECT concat_ws('|', (SELECT committed_offset FROM topic.topic_offsets
@@ -275,7 +276,7 @@ done
 chk "the stamper logs the refused escape and tries again" yes \
   "$([ "$(grep -cF "pg_topics stamper: $restricted. The stamper tries again in 1 s." "$PGDATA/log")" -ge 2 ] && echo yes || echo no)"
 chk "the sync worker logs the refused escape and tries again" yes \
-  "$([ "$(grep -cF "pg_topics sync worker: $restricted. The sync worker tries again in 1 s." "$PGDATA/log")" -ge 2 ] && echo yes || echo no)"
+  "$([ "$(grep -cF "stops at a record: $restricted. topic.health() shows the record, and the sync tries it again." "$PGDATA/log")" -ge 2 ] && echo yes || echo no)"
 chk "no tenant statement ran as a superuser" 0 "$(psql_as postgres "SELECT count(*) FROM tenant_b.seen WHERE super")"
 
 hold_as() {

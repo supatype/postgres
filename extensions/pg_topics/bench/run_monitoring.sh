@@ -85,6 +85,23 @@ chk "error_rows counts the record that failed to sync" "public:mon_bottles_q:1:1
   "$(psql_as postgres "SELECT schema_name || ':' || topic || ':' || rows || ':' || recent
                        FROM topic.error_rows() WHERE topic = 'mon_bottles_q'")"
 
+psql_as postgres "SELECT topic.create_table_topic('public.mon_stall', '{\"id\": \"int\", \"name\": \"text\"}', 'id', 1);
+  CREATE FUNCTION public.mon_refuse() RETURNS trigger LANGUAGE plpgsql AS \$\$
+  BEGIN IF NEW.name = 'refuse' THEN RAISE EXCEPTION 'refused by the harness'; END IF; RETURN NEW; END \$\$;
+  CREATE TRIGGER mon_refuse BEFORE INSERT ON public.mon_stall FOR EACH ROW EXECUTE FUNCTION public.mon_refuse();
+  SELECT topic.publish('public.mon_stall_q', '{\"id\": 1, \"name\": \"a\"}');
+  SELECT topic.publish('public.mon_stall_q', '{\"id\": 2, \"name\": \"refuse\"}');
+  SELECT topic.publish('public.mon_stall_q', '{\"id\": 3, \"name\": \"c\"}')" >/dev/null
+wait_for "[ \"\$(psql_as postgres \"SELECT sync_stalled_since IS NOT NULL FROM topic.health() WHERE topic = 'mon_stall_q'\")\" = t ]"
+out=$(psql_as postgres "SELECT ok || ':' || sync_stalled_at_offset || ':' || sync_stalled_error FROM topic.health() WHERE topic = 'mon_stall_q'")
+echo "RED: health() while the sync of public.mon_stall_q stops at a record its trigger refuses -- $out"
+chk "health() reports ok=false and the stalled record and error while the sync is stopped" "false:1:refused by the harness" "$out"
+chk "the sync writes the record before the stalled one and none after it" "1" \
+  "$(psql_as postgres "SELECT string_agg(id::text, ',' ORDER BY id) FROM public.mon_stall")"
+psql_as postgres "DROP TRIGGER mon_refuse ON public.mon_stall" >/dev/null
+chk "health() clears the stall and reports ok=true once the record is written" yes \
+  "$(wait_for "[ \"\$(psql_as postgres \"SELECT ok || ':' || (sync_stalled_since IS NULL) FROM topic.health() WHERE topic = 'mon_stall_q'\")\" = true:true ]" && echo yes || echo no)"
+
 psql_as postgres "SELECT topic.create_topic('public.mon_gone_q', 1)" >/dev/null
 psql_as postgres "SET session_replication_role = replica; ALTER TABLE public.mon_gone_q RENAME TO mon_gone_renamed" >/dev/null
 out=$(psql_as postgres "SELECT topic || ':' || ok FROM topic.health() WHERE topic = 'mon_gone_q'" || true)

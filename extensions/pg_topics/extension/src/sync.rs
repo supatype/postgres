@@ -11,8 +11,21 @@ const SAVEPOINTS: usize = 50;
 struct Target {
     enabled: bool,
     errors_owner: Option<pg_sys::Oid>,
+    /// The owner of the tombstone table, when its key column has the type of the sync key column.
+    tombstones_owner: Option<pg_sys::Oid>,
+    /// True when there is no table with the tombstone table's name.
+    tombstones_missing: bool,
     key: Option<String>,
     base: Option<(pg_sys::Oid, pg_sys::Oid, String)>,
+}
+
+impl Target {
+    /// The base table, when the error and tombstone tables belong to its owner.
+    fn writable(&self) -> Option<&(pg_sys::Oid, pg_sys::Oid, String)> {
+        self.base.as_ref().filter(|(owner, _, _)| {
+            self.errors_owner == Some(*owner) && self.tombstones_owner == Some(*owner)
+        })
+    }
 }
 
 fn sync_target(who: &str, schema_name: &str, topic: &str) -> spi::Result<Target> {
@@ -24,9 +37,15 @@ fn sync_target(who: &str, schema_name: &str, topic: &str) -> spi::Result<Target>
                          WHERE e.oid = pg_catalog.to_regclass(pg_catalog.format('%I.%I', t.schema_name, t.topic || 'e'))),
                         t.sync_key, c.oid, c.relowner, c.relkind::text,
                         c.oid::pg_catalog.regclass::text,
-                        EXISTS (SELECT FROM pg_catalog.pg_attribute a WHERE a.attrelid = c.oid
-                                AND a.attname = t.sync_key AND a.attnum > 0 AND NOT a.attisdropped)
+                        k.attnum IS NOT NULL,
+                        (SELECT m.relowner FROM pg_catalog.pg_class m JOIN pg_catalog.pg_attribute a
+                           ON a.attrelid = m.oid AND a.attname = 'key' AND NOT a.attisdropped
+                         WHERE m.oid = pg_catalog.to_regclass(pg_catalog.format('%I.%I', t.schema_name, t.topic || 't'))
+                           AND m.relkind = 'r' AND a.atttypid = k.atttypid AND a.atttypmod = k.atttypmod),
+                        pg_catalog.to_regclass(pg_catalog.format('%I.%I', t.schema_name, t.topic || 't')) IS NULL
                  FROM topic.topic_config t LEFT JOIN pg_catalog.pg_class c ON c.oid = t.sync_table
+                 LEFT JOIN pg_catalog.pg_attribute k ON k.attrelid = c.oid AND k.attname = t.sync_key
+                                                     AND k.attnum > 0 AND NOT k.attisdropped
                  WHERE t.schema_name = $1 AND t.topic = $2",
                 Some(1),
                 &[text_arg(schema_name), text_arg(topic)],
@@ -48,10 +67,26 @@ fn sync_target(who: &str, schema_name: &str, topic: &str) -> spi::Result<Target>
         Ok(Target {
             enabled: row.get::<bool>(1)?.unwrap_or(false),
             errors_owner: row.get::<pg_sys::Oid>(2)?,
+            tombstones_owner: row.get::<pg_sys::Oid>(9)?,
+            tombstones_missing: row.get::<bool>(10)?.unwrap_or(false),
             key: row.get::<String>(3)?,
             base,
         })
     })
+}
+
+/// Makes the tombstone table of a sync that has none: a sync attached before pg_topics 0.1.3, or
+/// one whose tombstone table was dropped. The caller holds the sync lock.
+fn make_tombstone_table(schema_name: &str, topic: &str) -> spi::Result<()> {
+    Spi::run_with_args(
+        "SELECT topic.ensure_tombstone_table(t.schema_name, t.topic, t.sync_table, t.sync_key,
+                                             pg_catalog.pg_get_userbyid(c.relowner), false)
+         FROM topic.topic_config t JOIN pg_catalog.pg_class c ON c.oid = t.sync_table
+         WHERE t.schema_name = $1 AND t.topic = $2 AND c.relkind IN ('r', 'p')
+           AND EXISTS (SELECT FROM pg_catalog.pg_attribute a WHERE a.attrelid = c.oid
+                       AND a.attname = t.sync_key AND a.attnum > 0 AND NOT a.attisdropped)",
+        &[text_arg(schema_name), text_arg(topic)],
+    )
 }
 
 fn columns(base: pg_sys::Oid) -> spi::Result<Vec<String>> {
@@ -64,8 +99,67 @@ fn columns(base: pg_sys::Oid) -> spi::Result<Vec<String>> {
     .unwrap_or_default())
 }
 
-fn merge_sql(base: &str, key: &str, columns: &[String], source: &str) -> String {
+/// The tables one batch writes: the base table, its sync key column and its tombstone table.
+struct Tables<'a> {
+    base: &'a str,
+    key: &'a str,
+    tombstones: &'a str,
+}
+
+/// The newest record per sync key in `source`. `buried` is true when the tombstone table holds a
+/// tombstone for the key at or after the record. Records are ordered by `published_at`, then
+/// band, then offset, the order `event_at` follows on the base table.
+fn newest_per_key(tables: &Tables, source: &str) -> String {
+    let Tables {
+        base,
+        key,
+        tombstones,
+    } = tables;
     let k = quote_identifier(key);
+    format!(
+        "WITH r AS (
+             SELECT DISTINCT ON ((s.p).{k}) s.*,
+                    EXISTS (SELECT FROM {tombstones} m WHERE m.key = (s.p).{k}
+                            AND (m.published_at, m.band, m.log_offset) >= (s.published_at, s.band, s.log_offset)) AS buried
+             FROM (
+                 SELECT u.band, u.log_offset, u.value, u.published_at,
+                        pg_catalog.jsonb_populate_record(NULL::{base},
+                            coalesce(u.value, pg_catalog.jsonb_build_object({lit}, u.key))) AS p
+                 FROM {source} u) s
+             ORDER BY (s.p).{k}, s.published_at DESC, s.band DESC, s.log_offset DESC)",
+        lit = quote_literal(key),
+    )
+}
+
+/// Records each tombstone that wins for its key and is not older than the row it deletes, so a
+/// record older than the tombstone that arrives in a later batch does not make the row again.
+fn remember_sql(tables: &Tables, source: &str) -> String {
+    let k = quote_identifier(tables.key);
+    format!(
+        "{newest}
+         INSERT INTO {tombstones} AS m (key, published_at, band, log_offset)
+         SELECT (r.p).{k}, r.published_at, r.band, r.log_offset FROM r
+         WHERE r.value IS NULL AND (r.p).{k} IS NOT NULL
+           AND NOT EXISTS (SELECT FROM {base} t WHERE t.{k} = (r.p).{k} AND t.event_at > r.published_at)
+         ON CONFLICT (key) DO UPDATE
+         SET published_at = EXCLUDED.published_at, band = EXCLUDED.band, log_offset = EXCLUDED.log_offset
+         WHERE (m.published_at, m.band, m.log_offset) < (EXCLUDED.published_at, EXCLUDED.band, EXCLUDED.log_offset)",
+        newest = newest_per_key(tables, source),
+        tombstones = tables.tombstones,
+        base = tables.base,
+    )
+}
+
+/// The statements that apply one batch, in order: remember its tombstones, then merge it.
+fn apply_sql(tables: &Tables, columns: &[String], source: &str) -> [String; 2] {
+    [
+        remember_sql(tables, source),
+        merge_sql(tables, columns, source),
+    ]
+}
+
+fn merge_sql(tables: &Tables, columns: &[String], source: &str) -> String {
+    let (base, k) = (tables.base, quote_identifier(tables.key));
     let quoted: Vec<String> = columns.iter().map(quote_identifier).collect();
     let set = columns
         .iter()
@@ -84,20 +178,45 @@ fn merge_sql(base: &str, key: &str, columns: &[String], source: &str) -> String 
         .collect::<Vec<_>>()
         .join(", ");
     format!(
-        "WITH r AS (
-             SELECT DISTINCT ON ((s.p).{k}) s.* FROM (
-                 SELECT u.band, u.log_offset, u.value, u.published_at,
-                        pg_catalog.jsonb_populate_record(NULL::{base},
-                            coalesce(u.value, pg_catalog.jsonb_build_object({lit}, u.key))) AS p
-                 FROM {source} u) s
-             ORDER BY (s.p).{k}, s.published_at DESC, s.band DESC, s.log_offset DESC)
+        "{newest}
          MERGE INTO {base} t USING r ON t.{k} = (r.p).{k}
          WHEN MATCHED AND r.value IS NULL AND t.event_at <= r.published_at THEN DELETE
          WHEN MATCHED AND t.event_at <= r.published_at THEN UPDATE SET {set}, event_at = r.published_at
-         WHEN NOT MATCHED AND r.value IS NOT NULL THEN INSERT ({names}, event_at) VALUES ({values}, r.published_at)",
-        lit = quote_literal(key),
+         WHEN NOT MATCHED AND r.value IS NOT NULL AND NOT r.buried
+             THEN INSERT ({names}, event_at) VALUES ({values}, r.published_at)",
+        newest = newest_per_key(tables, source),
         names = quoted.join(", "),
     )
+}
+
+/// Forgets the tombstones that no record can still come in behind: those older than every
+/// partition of the queue and every row of the error table, the only places a record that
+/// reaches the sync later comes from. A later record is newer than such a tombstone, so it would
+/// win against it anyway, and forgetting it changes no outcome. This bounds the table by the
+/// keys deleted inside the queue's retention, or since the oldest error row when that is older.
+fn forget_tombstones(
+    writer: pg_sys::Oid,
+    schema_name: &str,
+    topic: &str,
+    tombstones: &str,
+) -> spi::Result<()> {
+    let Some(floor) = read_one::<TimestampWithTimeZone>(
+        "SELECT topic.sync_tombstone_floor($1, $2)",
+        vec![text_arg(schema_name), text_arg(topic)],
+    )?
+    else {
+        return Ok(());
+    };
+    let errors = quote_qualified_identifier(schema_name, &format!("{topic}e"));
+    as_owner(writer, || {
+        Spi::run_with_args(
+            &format!(
+                "DELETE FROM {tombstones}
+                 WHERE published_at < LEAST($1, (SELECT min(published_at) FROM {errors}))"
+            ),
+            &[arg(floor, PgBuiltInOids::TIMESTAMPTZOID.oid())],
+        )
+    })
 }
 
 fn bad_record(code: PgSqlErrorCode) -> bool {
@@ -109,7 +228,27 @@ fn bad_record(code: PgSqlErrorCode) -> bool {
     .any(|class| (*class as isize ^ code as isize) & 0xFFF == 0)
 }
 
-fn savepoint<R>(f: impl FnOnce() -> spi::Result<R>) -> Result<R, String> {
+/// Why a statement in a savepoint failed.
+enum Failure {
+    /// A data or constraint error, SQLSTATE class 22 or 23: the record goes to the error table.
+    Record(String),
+    /// Any other error: the sync stops at the record.
+    Stall(PgSqlErrorCode, String),
+}
+
+impl Failure {
+    /// Raises a stall again, for callers that do not stop at a record.
+    fn record_only(self) -> String {
+        match self {
+            Failure::Record(e) => e,
+            Failure::Stall(code, e) => {
+                ereport!(ERROR, code, e);
+            }
+        }
+    }
+}
+
+fn savepoint<R>(f: impl FnOnce() -> spi::Result<R>) -> Result<R, Failure> {
     let (cx, owner) = unsafe { (pg_sys::CurrentMemoryContext, pg_sys::CurrentResourceOwner) };
     let restore = move || unsafe {
         pg_sys::MemoryContextSwitchTo(cx);
@@ -137,10 +276,16 @@ fn savepoint<R>(f: impl FnOnce() -> spi::Result<R>) -> Result<R, String> {
         | CaughtError::RustPanic {
             ereport: report, ..
         }) = e;
-        if !bad_record(report.sql_error_code()) {
-            ereport!(ERROR, report.sql_error_code(), report.message().to_owned());
+        let code = report.sql_error_code();
+        if code == PgSqlErrorCode::ERRCODE_QUERY_CANCELED {
+            ereport!(ERROR, code, report.message().to_owned());
         }
-        Err(report.message().to_string())
+        let message = report.message().to_string();
+        Err(if bad_record(code) {
+            Failure::Record(message)
+        } else {
+            Failure::Stall(code, message)
+        })
     })
     .execute()
 }
@@ -156,28 +301,50 @@ fn lock(schema_name: &str, topic: &str, wait: bool) -> spi::Result<bool> {
     )? == Some(true))
 }
 
+/// The result of one call of the sync on one topic.
+pub(crate) struct Synced {
+    pub(crate) done: i32,
+    /// The sync stopped at a record on an error outside SQLSTATE class 22 and 23.
+    pub(crate) stalled: bool,
+}
+
 #[pg_extern]
 #[search_path(pg_catalog, pg_temp)]
 fn sync_topic(schema_name: &str, topic: &str, max_rows: default!(i32, 1000)) -> spi::Result<i32> {
+    Ok(sync_batch(schema_name, topic, max_rows)?.done)
+}
+
+/// Syncs one batch of a topic into its base table. The sync worker calls this directly, so it can
+/// wait before it tries a stalled topic again.
+pub(crate) fn sync_batch(schema_name: &str, topic: &str, max_rows: i32) -> spi::Result<Synced> {
+    let idle = || {
+        Ok(Synced {
+            done: 0,
+            stalled: false,
+        })
+    };
     let reader = queue_owner("topic.sync_topic", schema_name, topic)?;
-    let target = sync_target("topic.sync_topic", schema_name, topic)?;
+    let mut target = sync_target("topic.sync_topic", schema_name, topic)?;
     if !target.enabled {
-        return Ok(0);
+        return idle();
     }
-    let errors_owner = target.errors_owner;
-    let Some((writer, base, base_name)) = target
-        .base
-        .filter(|(owner, _, _)| errors_owner == Some(*owner))
-    else {
+    if target.tombstones_missing && target.base.is_some() {
+        if !lock(schema_name, topic, false)? {
+            return idle();
+        }
+        make_tombstone_table(schema_name, topic)?;
+        target = sync_target("topic.sync_topic", schema_name, topic)?;
+    }
+    let Some((writer, base, base_name)) = target.writable().cloned() else {
         Spi::run_with_args(
             "UPDATE topic.topic_config SET sync_enabled = false WHERE schema_name = $1 AND topic = $2",
             &[text_arg(schema_name), text_arg(topic)],
         )?;
         warning!(
-            "topic.sync_topic: {schema_name}.{topic} stops syncing, because its base table or the column {} is gone, or its error table has another owner or is gone",
+            "topic.sync_topic: {schema_name}.{topic} stops syncing, because its base table or the column {} is gone, or its error table or its tombstone table has another owner or is gone, or the key column of its tombstone table has another type",
             target.key.unwrap_or_default()
         );
-        return Ok(0);
+        return idle();
     };
     let group = format!("__pg_topics_sync:{schema_name}.{topic}");
     let names = || vec![text_arg(schema_name), text_arg(topic), text_arg(&group)];
@@ -198,11 +365,11 @@ fn sync_topic(schema_name: &str, topic: &str, max_rows: default!(i32, 1000)) -> 
         })
     };
     if read_positions()?.2 != Some(true) || !lock(schema_name, topic, false)? {
-        return Ok(0);
+        return idle();
     }
     let (bands, positions, ahead) = read_positions()?;
     if ahead != Some(true) {
-        return Ok(0);
+        return idle();
     }
     let cols = columns(base)?;
     let key = target.key.unwrap_or_default();
@@ -228,11 +395,16 @@ fn sync_topic(schema_name: &str, topic: &str, max_rows: default!(i32, 1000)) -> 
     })?
     .unwrap_or_default();
     if records.is_empty() {
-        return Ok(0);
+        return idle();
     }
-    let merge = merge_sql(
-        &base_name,
-        &key,
+    let tombstones = quote_qualified_identifier(schema_name, &format!("{topic}t"));
+    let tables = Tables {
+        base: &base_name,
+        key: &key,
+        tombstones: &tombstones,
+    };
+    let statements = apply_sql(
+        &tables,
         &cols,
         "(SELECT band, log_offset, key, value::jsonb AS value, published_at
           FROM pg_catalog.jsonb_to_recordset($1::jsonb)
@@ -240,16 +412,18 @@ fn sync_topic(schema_name: &str, topic: &str, max_rows: default!(i32, 1000)) -> 
     );
     let apply = |batch: &[String]| {
         let json = format!("[{}]", batch.join(","));
-        savepoint(|| as_owner(writer, || Spi::run_with_args(&merge, &[text_arg(&json)])))
+        savepoint(|| {
+            as_owner(writer, || {
+                statements
+                    .iter()
+                    .try_for_each(|sql| Spi::run_with_args(sql, &[text_arg(&json)]))
+            })
+        })
     };
-    let done = if apply(&records).is_ok() {
-        records.len()
-    } else {
-        let done = records.len().min(SAVEPOINTS);
-        let (failed, errors): (Vec<String>, Vec<String>) = records[..done]
-            .iter()
-            .filter_map(|r| apply(std::slice::from_ref(r)).err().map(|e| (r.clone(), e)))
-            .unzip();
+    let outcome = apply_batch(&records, apply);
+    let done = outcome.done;
+    {
+        let (failed, errors) = (outcome.failed, outcome.errors);
         if !failed.is_empty() {
             let errors_table = quote_qualified_identifier(schema_name, &format!("{topic}e"));
             as_owner(writer, || {
@@ -274,8 +448,7 @@ fn sync_topic(schema_name: &str, topic: &str, max_rows: default!(i32, 1000)) -> 
                 )
             })?;
         }
-        done
-    };
+    }
     let mut args = names();
     args.push(text_arg(&format!("[{}]", records[..done].join(","))));
     Spi::run_with_args(
@@ -286,7 +459,97 @@ fn sync_topic(schema_name: &str, topic: &str, max_rows: default!(i32, 1000)) -> 
          WHERE o.schema_name = $1 AND o.topic = $2 AND o.group_name = $3 AND o.band = n.band",
         &args,
     )?;
-    Ok(done as i32)
+    forget_tombstones(writer, schema_name, topic, &tombstones)?;
+    if let Some((_, e)) = &outcome.stall {
+        warning!("topic.sync_topic: {schema_name}.{topic} stops at a record: {e}. topic.health() shows the record, and the sync tries it again.");
+    }
+    report_stall(
+        schema_name,
+        topic,
+        outcome
+            .stall
+            .as_ref()
+            .map(|(i, e)| (records[*i].as_str(), e.as_str())),
+    )?;
+    Ok(Synced {
+        done: done as i32,
+        stalled: outcome.stall.is_some(),
+    })
+}
+
+/// What one batch of the sync did.
+#[derive(Default)]
+struct Outcome {
+    /// How many records from the front of the batch the sync is past.
+    done: usize,
+    /// The records that failed with a data or constraint error, and their errors.
+    failed: Vec<String>,
+    errors: Vec<String>,
+    /// The index of the record the sync stopped at, and the error.
+    stall: Option<(usize, String)>,
+}
+
+/// Applies the batch in one savepoint. When that fails, applies its first SAVEPOINTS records one
+/// savepoint each, and stops at the first record that fails with an error outside class 22 or 23.
+fn apply_batch(records: &[String], apply: impl Fn(&[String]) -> Result<(), Failure>) -> Outcome {
+    if apply(records).is_ok() {
+        return Outcome {
+            done: records.len(),
+            ..Outcome::default()
+        };
+    }
+    let mut outcome = Outcome::default();
+    for (i, record) in records.iter().take(SAVEPOINTS).enumerate() {
+        match apply(std::slice::from_ref(record)) {
+            Ok(()) => {}
+            Err(Failure::Record(e)) => {
+                outcome.failed.push(record.clone());
+                outcome.errors.push(e);
+            }
+            Err(Failure::Stall(_, e)) => {
+                outcome.done = i;
+                outcome.stall = Some((i, e));
+                return outcome;
+            }
+        }
+    }
+    outcome.done = records.len().min(SAVEPOINTS);
+    outcome
+}
+
+/// Records where the sync stopped, keeping `sync_stalled_since` while it stops at the same record,
+/// or clears the stall once the sync position of its band is past the stalled record.
+fn report_stall(schema_name: &str, topic: &str, stall: Option<(&str, &str)>) -> spi::Result<()> {
+    let Some((record, error)) = stall else {
+        return Spi::run_with_args(
+            "UPDATE topic.topic_config c
+             SET sync_stalled_since = NULL, sync_stalled_band = NULL, sync_stalled_at_offset = NULL,
+                 sync_stalled_error = NULL
+             WHERE c.schema_name = $1 AND c.topic = $2 AND c.sync_stalled_since IS NOT NULL
+               AND EXISTS (SELECT FROM topic.topic_offsets o
+                           WHERE o.schema_name = c.schema_name AND o.topic = c.topic
+                             AND o.group_name = '__pg_topics_sync:' || c.schema_name || '.' || c.topic
+                             AND o.band = c.sync_stalled_band AND o.committed_offset > c.sync_stalled_at_offset)",
+            &[text_arg(schema_name), text_arg(topic)],
+        );
+    };
+    Spi::run_with_args(
+        "UPDATE topic.topic_config c
+         SET sync_stalled_since = CASE WHEN c.sync_stalled_band = u.band AND c.sync_stalled_at_offset = u.log_offset
+                                       THEN c.sync_stalled_since ELSE pg_catalog.clock_timestamp() END,
+             sync_stalled_band = u.band, sync_stalled_at_offset = u.log_offset, sync_stalled_error = $4
+         FROM pg_catalog.jsonb_to_record($3::jsonb) AS u(band smallint, log_offset bigint)
+         WHERE c.schema_name = $1 AND c.topic = $2
+           AND (c.sync_stalled_since IS NULL OR c.sync_stalled_band IS DISTINCT FROM u.band
+                OR c.sync_stalled_at_offset IS DISTINCT FROM u.log_offset
+                OR c.sync_stalled_error IS DISTINCT FROM $4)",
+        &[
+            text_arg(schema_name),
+            text_arg(topic),
+            text_arg(record),
+            text_arg(error),
+        ],
+    )
 }
 
 #[pg_extern(security_definer)]
@@ -311,22 +574,35 @@ fn retry_errors(
             )
         );
     }
+    lock(schema_name, topic, true)?;
+    if sync_target("topic.retry_errors", schema_name, topic)?.tombstones_missing {
+        make_tombstone_table(schema_name, topic)?;
+    }
     let target = sync_target("topic.retry_errors", schema_name, topic)?;
-    let Some((writer, base, base_name)) = target.base else {
+    let tombstones_owner = target.tombstones_owner;
+    let Some((writer, base, base_name)) = target
+        .base
+        .filter(|(owner, _, _)| tombstones_owner == Some(*owner))
+    else {
         error!(
-            "topic.retry_errors: {schema_name}.{topic} has no base table with its sync key column"
+            "topic.retry_errors: {schema_name}.{topic} has no base table with its sync key column, or its tombstone table {topic}t has another owner, another key type or is gone"
         );
     };
-    lock(schema_name, topic, true)?;
     read_one::<String>(
         "SELECT pg_catalog.set_config('row_security', 'off', true)",
         vec![],
     )?;
     let cols = columns(base)?;
     let errors_table = quote_qualified_identifier(schema_name, &format!("{topic}e"));
-    let merge = merge_sql(
-        &base_name,
-        &target.key.unwrap_or_default(),
+    let key = target.key.unwrap_or_default();
+    let tombstones = quote_qualified_identifier(schema_name, &format!("{topic}t"));
+    let tables = Tables {
+        base: &base_name,
+        key: &key,
+        tombstones: &tombstones,
+    };
+    let statements = apply_sql(
+        &tables,
         &cols,
         &format!(
             "(SELECT band, log_offset, key, value, published_at FROM {errors_table}
@@ -359,7 +635,13 @@ fn retry_errors(
                 arg(band, PgBuiltInOids::INT2OID.oid()),
                 arg(offset, PgBuiltInOids::INT8OID.oid()),
             ];
-            match savepoint(|| Spi::run_with_args(&merge, &args)) {
+            match savepoint(|| {
+                statements
+                    .iter()
+                    .try_for_each(|sql| Spi::run_with_args(sql, &args))
+            })
+            .map_err(Failure::record_only)
+            {
                 Ok(()) => {
                     ok.0.push(band);
                     ok.1.push(offset);
@@ -513,7 +795,8 @@ mod tests {
         assert_eq!(sync(), Some(1));
         Spi::run(&format!(
             r#"INSERT INTO public.bottles_q (band, value, published_at)
-               VALUES (0, '{{"bottle_id": "{U1}", "name": "old"}}', clock_timestamp() - interval '1 minute')"#
+               VALUES (0, '{{"bottle_id": "{U1}", "name": "old"}}', {t})"#,
+            t = earlier(1)
         ))
         .unwrap();
         assert_eq!(sync(), Some(1));
@@ -533,7 +816,8 @@ mod tests {
         for name in ["first", "second"] {
             Spi::run(&format!(
                 r#"INSERT INTO public.bottles_q (band, value, published_at)
-                   VALUES (0, '{{"bottle_id": "{U1}", "name": "{name}"}}', now() - interval '1 minute')"#
+                   VALUES (0, '{{"bottle_id": "{U1}", "name": "{name}"}}', {t})"#,
+                t = earlier(1)
             ))
             .unwrap();
             assert_eq!(sync(), Some(1));
@@ -556,6 +840,202 @@ mod tests {
         assert_eq!(
             one::<i64>("SELECT count(*) FROM public.bottles_q WHERE value IS NULL"),
             Some(1)
+        );
+    }
+
+    /// A published_at `steps` tenths of the way back from now() to the start of the current day
+    /// partition. It orders like "minutes ago" and still has a partition just after midnight.
+    fn earlier(steps: u32) -> String {
+        let day = "date_bin('1 day', now(), timestamptz '2000-01-01 00:00:00+00')";
+        format!("({day} + (now() - {day}) * (1 - {steps} / 10.0))")
+    }
+
+    fn insert(band: i16, key: &str, value: &str, steps: u32) {
+        Spi::run(&format!(
+            "INSERT INTO public.bottles_q (band, key, value, published_at)
+             VALUES ({band}, {key}, {value}, {})",
+            earlier(steps)
+        ))
+        .unwrap();
+    }
+
+    #[pg_test]
+    fn sync_keeps_a_key_deleted_when_an_older_record_comes_after_its_tombstone() {
+        bottles();
+        insert(
+            0,
+            "NULL",
+            &format!(r#"'{{"bottle_id": "{U1}", "name": "first"}}'"#),
+            3,
+        );
+        assert_eq!(sync(), Some(1));
+        insert(1, &format!("'{U1}'"), "NULL", 1);
+        assert_eq!(sync(), Some(1));
+        assert_eq!(row(U1), Some("none".into()));
+        insert(
+            0,
+            "NULL",
+            &format!(r#"'{{"bottle_id": "{U1}", "name": "stale"}}'"#),
+            2,
+        );
+        assert_eq!(sync(), Some(1));
+        assert_eq!(row(U1), Some("none".into()));
+        assert_eq!(
+            one::<i64>("SELECT count(*) FROM public.bottles_qe"),
+            Some(0)
+        );
+        insert(
+            0,
+            "NULL",
+            &format!(r#"'{{"bottle_id": "{U1}", "name": "fresh"}}'"#),
+            0,
+        );
+        assert_eq!(sync(), Some(1));
+        assert_eq!(row(U1), Some("fresh".into()));
+    }
+
+    #[pg_test]
+    fn sync_remembers_a_tombstone_for_a_key_it_never_wrote() {
+        bottles();
+        insert(1, &format!("'{U1}'"), "NULL", 1);
+        assert_eq!(sync(), Some(1));
+        insert(
+            0,
+            "NULL",
+            &format!(r#"'{{"bottle_id": "{U1}", "name": "stale"}}'"#),
+            2,
+        );
+        assert_eq!(sync(), Some(1));
+        assert_eq!(row(U1), Some("none".into()));
+    }
+
+    #[pg_test]
+    fn sync_orders_a_tombstone_and_a_record_with_one_published_at_by_band_and_offset() {
+        bottles();
+        Spi::run(&format!(
+            r#"INSERT INTO public.bottles_q (band, key, value, published_at)
+               VALUES (1, '{U1}', NULL, {t}),
+                      (1, '{U2}', NULL, {t})"#,
+            t = earlier(1)
+        ))
+        .unwrap();
+        assert_eq!(sync(), Some(2));
+        Spi::run(&format!(
+            r#"INSERT INTO public.bottles_q (band, value, published_at)
+               VALUES (0, '{{"bottle_id": "{U1}", "name": "lower band"}}', {t}),
+                      (1, '{{"bottle_id": "{U2}", "name": "later offset"}}', {t})"#,
+            t = earlier(1)
+        ))
+        .unwrap();
+        assert_eq!(sync(), Some(2));
+        assert_eq!(row(U1), Some("none".into()));
+        assert_eq!(row(U2), Some("later offset".into()));
+    }
+
+    #[pg_test]
+    fn retry_errors_does_not_bring_back_a_deleted_key() {
+        bottles();
+        insert(
+            0,
+            "NULL",
+            &format!(r#"'{{"bottle_id": "{U1}", "abv": 40}}'"#),
+            2,
+        );
+        assert_eq!(sync(), Some(1));
+        assert_eq!(
+            one::<i64>("SELECT count(*) FROM public.bottles_qe"),
+            Some(1)
+        );
+        insert(1, &format!("'{U1}'"), "NULL", 1);
+        assert_eq!(sync(), Some(1));
+        Spi::run("ALTER TABLE public.bottles ALTER COLUMN name DROP NOT NULL").unwrap();
+        assert_eq!(
+            one::<String>(
+                "SELECT retried || ' ' || failed FROM topic.retry_errors('public.bottles_q')"
+            ),
+            Some("1 0".into())
+        );
+        assert_eq!(row(U1), Some("none".into()));
+    }
+
+    #[pg_test]
+    fn sync_forgets_a_tombstone_once_no_older_record_can_arrive() {
+        bottles();
+        insert(1, &format!("'{U1}'"), "NULL", 1);
+        assert_eq!(sync(), Some(1));
+        assert_eq!(
+            one::<i64>("SELECT count(*) FROM public.bottles_qt"),
+            Some(1)
+        );
+        Spi::run(&format!(
+            "INSERT INTO public.bottles_qt (key, published_at, band, log_offset)
+             VALUES ('{U2}', '2000-01-02', 0, 0), ('{U3}', '2000-01-04', 0, 0);
+             INSERT INTO public.bottles_qe (band, log_offset, seq, value, published_by, published_at, error)
+             VALUES (3, 0, 0, '{{}}', current_user, '2000-01-03', 'held')"
+        ))
+        .unwrap();
+        insert(
+            0,
+            "NULL",
+            &format!(r#"'{{"bottle_id": "{U4}", "name": "n"}}'"#),
+            0,
+        );
+        assert_eq!(sync(), Some(1));
+        assert_eq!(
+            one::<Vec<String>>(
+                "SELECT array_agg(key::text ORDER BY published_at) FROM public.bottles_qt"
+            ),
+            Some(vec![U3.to_string(), U1.to_string()])
+        );
+        Spi::run("DELETE FROM public.bottles_qe").unwrap();
+        insert(
+            0,
+            "NULL",
+            &format!(r#"'{{"bottle_id": "{U4}", "name": "m"}}'"#),
+            0,
+        );
+        assert_eq!(sync(), Some(1));
+        assert_eq!(
+            one::<Vec<String>>("SELECT array_agg(key::text) FROM public.bottles_qt"),
+            Some(vec![U1.to_string()])
+        );
+    }
+
+    #[pg_test]
+    fn sync_ignores_a_record_with_no_key_and_no_value() {
+        bottles();
+        publish("NULL");
+        assert_eq!(sync(), Some(1));
+        assert_eq!(
+            one::<i64>("SELECT (SELECT count(*) FROM public.bottles_qe) + (SELECT count(*) FROM public.bottles_qt)"),
+            Some(0)
+        );
+    }
+
+    #[pg_test]
+    fn sync_stops_when_the_tombstone_key_type_differs_and_remakes_a_dropped_tombstone_table() {
+        bottles();
+        publish(&format!(r#"'{{"bottle_id": "{U1}", "name": "Ardbeg"}}'"#));
+        Spi::run("ALTER TABLE public.bottles_qt ALTER COLUMN key TYPE text").unwrap();
+        assert_eq!(sync(), Some(0));
+        assert_eq!(
+            one::<bool>("SELECT sync_enabled FROM topic.topic_config WHERE topic = 'bottles_q'"),
+            Some(false)
+        );
+        Spi::run(
+            "ALTER TABLE public.bottles_qt ALTER COLUMN key TYPE uuid USING key::uuid;
+             SELECT topic.set_sync_enabled('public.bottles_q', true)",
+        )
+        .unwrap();
+        assert_eq!(sync(), Some(1));
+        Spi::run("DROP TABLE public.bottles_qt").unwrap();
+        publish(&format!("NULL, '{U1}'"));
+        assert_eq!(sync(), Some(1));
+        assert_eq!(row(U1), Some("none".into()));
+        assert_eq!(
+            one::<String>("SELECT key::text || ' ' || (pg_get_userbyid(c.relowner) = current_user) FROM public.bottles_qt, pg_class c
+                           WHERE c.oid = 'public.bottles_qt'::regclass"),
+            Some(format!("{U1} true"))
         );
     }
 
@@ -817,7 +1297,13 @@ mod tests {
         .unwrap();
         Spi::run("RESET ROLE").unwrap();
         Spi::run("SELECT topic.stamp_topic('pgt_sync_esc', 'kegs_q')").unwrap();
-        let escaped = error_of("SELECT topic.sync_topic('pgt_sync_esc', 'kegs_q')");
+        assert_eq!(
+            one::<i32>("SELECT topic.sync_topic('pgt_sync_esc', 'kegs_q')"),
+            Some(0)
+        );
+        let escaped = one::<String>(
+            "SELECT sync_stalled_error FROM topic.topic_config WHERE topic = 'kegs_q'",
+        );
         assert!(
             escaped
                 .as_deref()
@@ -856,26 +1342,83 @@ mod tests {
         }
     }
 
+    fn stall() -> Option<String> {
+        one::<String>(
+            "SELECT coalesce(sync_stalled_since::text, 'null') || ' ' || coalesce(sync_stalled_at_offset::text, 'null')
+                    || ' ' || coalesce(sync_stalled_error, 'null') || ' ' || ok
+             FROM topic.health() WHERE topic = 'bottles_q'",
+        )
+    }
+
     #[pg_test]
-    fn sync_fails_the_batch_on_an_error_that_is_not_about_the_record() {
+    fn sync_stops_and_reports_a_stall_on_an_error_that_is_not_about_the_record() {
         bottles();
-        publish(&format!(r#"'{{"bottle_id": "{U1}", "name": "Ardbeg"}}'"#));
+        for (id, name) in [(U1, "Ardbeg"), (U2, "refuse"), (U3, "Lagavulin")] {
+            insert(
+                0,
+                "NULL",
+                &format!(r#"'{{"bottle_id": "{id}", "name": "{name}"}}'"#),
+                1,
+            );
+        }
         Spi::run(
             "CREATE FUNCTION public.refuse() RETURNS trigger LANGUAGE plpgsql AS $$
-             BEGIN RAISE EXCEPTION 'refused by the test'; END $$;
-             CREATE TRIGGER refuse BEFORE INSERT ON public.bottles FOR EACH ROW EXECUTE FUNCTION public.refuse();
-             SELECT topic.stamp_topic('public', 'bottles_q')",
+             BEGIN IF NEW.name = 'refuse' THEN RAISE EXCEPTION 'refused by the test'; END IF; RETURN NEW; END $$;
+             CREATE TRIGGER refuse BEFORE INSERT ON public.bottles FOR EACH ROW EXECUTE FUNCTION public.refuse()",
         )
         .unwrap();
+        assert_eq!(stall(), Some("null null null false".into()));
+        assert_eq!(sync(), Some(1));
         assert_eq!(
-            error_of("SELECT topic.sync_topic('public', 'bottles_q')"),
-            Some("refused by the test".into())
+            (row(U1), row(U2), row(U3)),
+            (
+                Some("Ardbeg".into()),
+                Some("none".into()),
+                Some("none".into())
+            )
         );
         assert_eq!(
             one::<i64>("SELECT count(*) FROM public.bottles_qe"),
             Some(0)
         );
-        assert_eq!(position(), Some(0));
+        assert_eq!(position(), Some(1));
+        let first = stall().unwrap();
+        assert!(first.ends_with(" 1 refused by the test false"), "{first}");
+        assert_eq!(
+            one::<i16>(
+                "SELECT sync_stalled_band FROM topic.topic_config WHERE topic = 'bottles_q'"
+            ),
+            Some(0)
+        );
+        assert_eq!(sync(), Some(0));
+        assert_eq!(stall(), Some(first));
+        Spi::run("DROP TRIGGER refuse ON public.bottles").unwrap();
+        assert_eq!(sync(), Some(2));
+        assert_eq!(row(U3), Some("Lagavulin".into()));
+        assert_eq!(stall(), Some("null null null false".into()));
+    }
+
+    #[pg_test]
+    fn retry_errors_still_fails_on_an_error_that_is_not_about_the_record() {
+        bottles();
+        insert(
+            0,
+            "NULL",
+            &format!(r#"'{{"bottle_id": "{U1}", "abv": 40}}'"#),
+            1,
+        );
+        assert_eq!(sync(), Some(1));
+        Spi::run(
+            "ALTER TABLE public.bottles ALTER COLUMN name DROP NOT NULL;
+             CREATE FUNCTION public.refuse() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN RAISE EXCEPTION 'refused by the test'; END $$;
+             CREATE TRIGGER refuse BEFORE INSERT ON public.bottles FOR EACH ROW EXECUTE FUNCTION public.refuse()",
+        )
+        .unwrap();
+        assert_eq!(
+            error_of("SELECT count(*) FROM topic.retry_errors('public.bottles_q')"),
+            Some("refused by the test".into())
+        );
     }
 
     #[pg_test]

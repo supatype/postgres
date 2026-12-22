@@ -862,7 +862,7 @@ Open questions for the requester: none.
 ## 10. Known limits accepted for v1
 
 - `DETACH … CONCURRENTLY` needs a local superuser connection over the Unix socket. If `pg_hba.conf` forbids it, retention stops and `health()` shows headroom and backlog. Stamping continues.
-- A delete by tombstone leaves no marker, so an older update that arrives later on another band inserts the row again.
+- Fixed in 0.1.3: a delete by tombstone left no marker, so an older update that arrived later on another band inserted the row again. The sync now remembers each tombstone in the tombstone table `<topic>t` (docs/configuration.md, "How a record becomes a row").
 - A pending detach completes only with `DETACH … FINALIZE`, and FINALIZE waits for every older snapshot in the database. A long query anywhere in the database stops retention on that topic until the query ends.
 - The oldest expired partition that holds an unstamped row is attached again, and retention holds that topic for one `retention_interval` (`topic_config.retention_hold_until`). Newer expired partitions wait behind it. A late row therefore stays readable for at least one retention interval after it gets its offset.
 - The sync compares `event_at` only. Two records for one sync key with the same `published_at` in different bands can resolve in either order across batches. Inside one batch the tie goes to the higher `(band, log_offset)`.

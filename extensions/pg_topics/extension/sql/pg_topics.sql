@@ -33,6 +33,10 @@ CREATE TABLE topic.topic_config (
     sync_enabled       boolean  NOT NULL DEFAULT false,
     backlog_age        interval NOT NULL DEFAULT '0',
     stamped_at         timestamptz NOT NULL DEFAULT now(),
+    sync_stalled_since timestamptz,
+    sync_stalled_band  smallint,
+    sync_stalled_at_offset bigint,
+    sync_stalled_error text,
     PRIMARY KEY (schema_name, topic),
     CHECK ((sync_table IS NULL) = (sync_key IS NULL)),
     CHECK (NOT sync_enabled OR sync_table IS NOT NULL),
@@ -452,6 +456,86 @@ BEGIN
 END
 $$;
 
+-- The tombstone table <topic>t remembers, per sync key, the newest tombstone the sync applied, so a
+-- record older than that tombstone that arrives later does not make the row again. Its key column
+-- has the type of the sync key column, so it matches keys with the base table's own equality.
+CREATE FUNCTION topic.ensure_tombstone_table(s text, t text, base regclass, sync_key text, base_owner name, strict boolean)
+RETURNS void
+LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp
+AS $$
+DECLARE
+    key_type text;
+    found_kind "char";
+    found_owner name;
+    found_shape text[];
+    memory regclass := to_regclass(format('%I.%I', s, t || 't'));
+BEGIN
+    SELECT format_type(a.atttypid, a.atttypmod) INTO key_type
+    FROM pg_attribute a WHERE a.attrelid = base AND a.attname = sync_key AND a.attnum > 0 AND NOT a.attisdropped;
+    IF memory IS NULL THEN
+        EXECUTE format(
+            'CREATE TABLE %I.%I (
+                key          %s          NOT NULL PRIMARY KEY,
+                published_at timestamptz NOT NULL,
+                band         smallint    NOT NULL,
+                log_offset   bigint      NOT NULL
+            )', s, t || 't', key_type);
+        EXECUTE format('CREATE INDEX ON %I.%I (published_at)', s, t || 't');
+        EXECUTE format('ALTER TABLE %I.%I OWNER TO %I', s, t || 't', base_owner);
+        RETURN;
+    END IF;
+    SELECT k.relkind, r.rolname INTO found_kind, found_owner
+    FROM pg_class k JOIN pg_roles r ON r.oid = k.relowner WHERE k.oid = memory;
+    SELECT array_agg(a.attname || ' ' || format_type(a.atttypid, a.atttypmod)
+                      || CASE WHEN a.attnotnull THEN ' NOT NULL' ELSE '' END ORDER BY a.attnum)
+    INTO found_shape
+    FROM pg_attribute a WHERE a.attrelid = memory AND a.attnum > 0 AND NOT a.attisdropped;
+    IF found_kind IS DISTINCT FROM 'r' OR found_owner IS DISTINCT FROM base_owner
+       OR found_shape IS DISTINCT FROM ARRAY[
+           'key ' || key_type || ' NOT NULL', 'published_at timestamp with time zone NOT NULL',
+           'band smallint NOT NULL', 'log_offset bigint NOT NULL']
+       OR NOT EXISTS (SELECT FROM pg_constraint k WHERE k.conrelid = memory AND k.contype = 'p'
+                      AND pg_get_constraintdef(k.oid) = 'PRIMARY KEY (key)') THEN
+        IF strict THEN
+            RAISE EXCEPTION 'topic.attach: table %.% exists. Its shape or its owner does not match the tombstone table pg_topics expects.',
+                s, t || 't'
+                USING HINT = format('Drop it, or give it the columns key %s PRIMARY KEY, published_at timestamptz, band smallint and log_offset bigint, all NOT NULL, and the owner %s, then attach again.',
+                                    key_type, base_owner);
+        END IF;
+        RAISE WARNING 'topic: table %.% does not match the tombstone table pg_topics expects, so the sync of %.% stops at its next batch',
+            s, t || 't', s, t;
+    END IF;
+END
+$$;
+
+-- The oldest published_at a record that reaches the sync from the queue can still have. Every queue
+-- row lives in a partition, retention only drops partitions, and a new partition never starts
+-- before the current one, so this is the lowest bound of the partitions that exist, including one
+-- that retention is detaching and may attach again. NULL when a bound is not a plain timestamp, so
+-- the caller then forgets nothing.
+CREATE FUNCTION topic.sync_tombstone_floor(schema_name text, topic text) RETURNS timestamptz
+LANGUAGE plpgsql STABLE SET search_path = pg_catalog, pg_temp SET DateStyle = ISO SET TimeZone = UTC
+AS $$
+DECLARE
+    c topic.topic_config;
+    bounds text[];
+BEGIN
+    SELECT * INTO STRICT c FROM topic.topic_config t
+    WHERE t.schema_name = sync_tombstone_floor.schema_name AND t.topic = sync_tombstone_floor.topic;
+    SELECT array_agg(pg_get_expr(k.relpartbound, k.oid)) INTO bounds
+    FROM pg_inherits h JOIN pg_class k ON k.oid = h.inhrelid
+    WHERE h.inhparent = to_regclass(format('%I.%I', c.schema_name, c.topic));
+    IF c.detaching IS NOT NULL THEN
+        bounds := bounds || c.detaching_bound;
+    END IF;
+    IF bounds IS NULL OR EXISTS (SELECT FROM unnest(bounds) b
+                                 WHERE b IS NULL OR b !~ '^FOR VALUES FROM \(''[^'']+''\) TO ') THEN
+        RETURN NULL;
+    END IF;
+    RETURN (SELECT min(substring(b FROM '^FOR VALUES FROM \(''([^'']+)''\)')::timestamptz) FROM unnest(bounds) b);
+END
+$$;
+
 CREATE FUNCTION topic.attach(
     base regclass,
     sync_key text,
@@ -529,8 +613,9 @@ BEGIN
         EXECUTE format('CREATE INDEX ON %I.%I (failed_at)', s, t || 'e');
         EXECUTE format('ALTER TABLE %I.%I OWNER TO %I', s, t || 'e', base_owner);
     END IF;
+    PERFORM topic.ensure_tombstone_table(s, t, base, attach.sync_key, base_owner, true);
 
-    grp := '__pg_topics_sync:' || s || '.' || t;
+    grp :='__pg_topics_sync:' || s || '.' || t;
     UPDATE topic.topic_config c SET sync_table = base, sync_key = attach.sync_key, sync_enabled = true
     WHERE c.schema_name = s AND c.topic = t;
     INSERT INTO topic.topic_groups (group_name, owner_role) VALUES (grp, base_owner);
@@ -1539,7 +1624,10 @@ CREATE FUNCTION topic.health() RETURNS TABLE (
     listener_bound boolean,
     duplicate boolean,
     syncrep_waiting boolean,
-    ok boolean
+    ok boolean,
+    sync_stalled_since timestamptz,
+    sync_stalled_at_offset bigint,
+    sync_stalled_error text
 )
 LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp
 AS $$
@@ -1558,6 +1646,8 @@ AS $$
                AND listener.bound
                AND dd.schema_name IS NULL
                AND NOT syncrep.waiting
+               AND c.sync_stalled_since IS NULL,
+           c.sync_stalled_since, c.sync_stalled_at_offset, c.sync_stalled_error
     FROM topic.topic_config c
     LEFT JOIN topic.partition_headroom h ON h.schema_name = c.schema_name AND h.topic = c.topic
     LEFT JOIN duplicates dd ON dd.schema_name = c.schema_name AND dd.topic = c.topic
@@ -1585,6 +1675,8 @@ REVOKE EXECUTE ON FUNCTION topic.reap() FROM PUBLIC;
 REVOKE EXECUTE ON FUNCTION topic.check_duplicates(text, text, boolean) FROM PUBLIC;
 REVOKE EXECUTE ON FUNCTION topic.sync_topic(text, text, int) FROM PUBLIC;
 REVOKE EXECUTE ON FUNCTION topic.sync_base_owner(regclass, text) FROM PUBLIC;
+REVOKE EXECUTE ON FUNCTION topic.ensure_tombstone_table(text, text, regclass, text, name, boolean) FROM PUBLIC;
+REVOKE EXECUTE ON FUNCTION topic.sync_tombstone_floor(text, text) FROM PUBLIC;
 REVOKE EXECUTE ON FUNCTION topic.owned_topic(text) FROM PUBLIC;
 REVOKE EXECUTE ON FUNCTION topic.group_rebalance(text) FROM PUBLIC;
 REVOKE EXECUTE ON FUNCTION topic.expire_members(text) FROM PUBLIC;

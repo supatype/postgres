@@ -198,7 +198,7 @@ jobs:
         run: |
           failed=""
           for h in stamp_order stamper durability ordering stamper_split retention sync sql_consumer \
-                   kafka_basic listener_restart kafka_groups kafka_idempotent kafka_admin security \
+                   kafka_basic check_violation listener_restart kafka_groups kafka_idempotent kafka_admin security \
                    monitoring failover replicated band_spread client_matrix; do
             echo "::group::run_$h.sh"
             timeout 20m bash "bench/run_$h.sh" || failed="$failed run_$h.sh"
