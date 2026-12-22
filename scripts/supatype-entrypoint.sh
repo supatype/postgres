@@ -88,7 +88,32 @@ supatype_write_cron_database() {
 
 readonly SUPATYPE_TOPICS_CONF=/etc/postgresql-custom/pg_topics.conf
 
-# Point pg_topics at this stack's database, and keep its Kafka listener off.
+# Where secrets the server reads from a file are written at start. /dev/shm is a tmpfs in every
+# Docker and Kubernetes container, so a file here is in no image layer, no `docker commit` and no
+# volume, and is gone when the container stops. The tree is the postgres user's alone.
+readonly SUPATYPE_SHM_DIR=/dev/shm/supatype
+
+# supatype_write_private_file <path>: stdin into <path> under SUPATYPE_SHM_DIR, readable by the
+# postgres user alone. Fails (non-zero) rather than leaving a file the server cannot read.
+supatype_write_private_file() {
+	(
+		umask 077
+		mkdir -p "$(dirname "$1")"
+		cat > "$1"
+		if [ "$(id -u)" = '0' ]; then
+			chown -R postgres:postgres "$SUPATYPE_SHM_DIR"
+		fi
+		chmod 700 "$(dirname "$1")"
+		chmod 600 "$1"
+	)
+}
+
+# Where the listener's certificate pair is copied for the server to read.
+readonly SUPATYPE_TOPICS_TLS_DIR="$SUPATYPE_SHM_DIR/topics-tls"
+readonly SUPATYPE_TOPICS_TLS_CERT="$SUPATYPE_TOPICS_TLS_DIR/server.crt"
+readonly SUPATYPE_TOPICS_TLS_KEY="$SUPATYPE_TOPICS_TLS_DIR/server.key"
+
+# Point pg_topics at this stack's database, and open its Kafka listener only when asked to.
 #
 # pg_topics starts its workers only for the databases pg_topics.databases names, and reads the
 # list at postmaster start, so it has to be right before any server starts, the bootstrap's
@@ -96,8 +121,11 @@ readonly SUPATYPE_TOPICS_CONF=/etc/postgresql-custom/pg_topics.conf
 # rather than baked in. A name that does not exist makes that database's workers restart every
 # 5 seconds, so the default is the database the stock entrypoint is about to create or has made.
 #
-# The listener is closed with pg_topics.port = 0 on every start, whatever the environment says:
-# the extension binds 0.0.0.0 when it listens, which is not a default this image should ship.
+# The listener stays closed (pg_topics.port = 0) unless SUPATYPE_TOPICS_PORT names a port. It
+# binds 0.0.0.0 inside the container when it listens, so who can reach it is decided by where the
+# port is published, and it speaks TLS only, so a port needs SUPATYPE_TOPICS_TLS_CERT_FILE and
+# SUPATYPE_TOPICS_TLS_KEY_FILE. Clients log in with SASL PLAIN as a Postgres role and its password;
+# the listener checks that password over 127.0.0.1, which pg_hba.conf answers with scram-sha-256.
 supatype_topics_enabled() {
 	case "${SUPATYPE_TOPICS_ENABLED:-on}" in
 		0|false|FALSE|off|OFF|no|NO) return 1 ;;
@@ -105,21 +133,73 @@ supatype_topics_enabled() {
 	esac
 }
 
+# The listener port SUPATYPE_TOPICS_PORT asks for, on stdout: 0 when unset, or when pg_topics is
+# off. Anything but a port number stops the start: an ignored typo would look like a listener that
+# is on.
+supatype_topics_port() {
+	local port="${SUPATYPE_TOPICS_PORT:-0}"
+	case "$port" in
+		''|*[!0-9]*) supatype_topics_fail "SUPATYPE_TOPICS_PORT must be a port number, not '$port'" ;;
+	esac
+	port=$((10#$port))
+	if [ "$port" -gt 65535 ]; then
+		supatype_topics_fail "SUPATYPE_TOPICS_PORT must be at most 65535, not $port"
+	fi
+	if [ "$port" -ne 0 ] && [ "$port" -eq "${PGPORT:-5432}" ]; then
+		supatype_topics_fail "SUPATYPE_TOPICS_PORT is $port, the port Postgres itself listens on"
+	fi
+	if ! supatype_topics_enabled; then
+		if [ "$port" -ne 0 ]; then
+			supatype_warn "SUPATYPE_TOPICS_PORT is set but SUPATYPE_TOPICS_ENABLED is off; the Kafka listener stays closed."
+		fi
+		port=0
+	fi
+	echo "$port"
+}
+
+supatype_topics_fail() {
+	printf >&2 'error: %s\n' "$1"
+	exit 1
+}
+
+# Copy the listener's certificate and key where the postgres user can read them and nobody else
+# can. A host bind mount often makes the key root-owned and 0600, or world-readable; neither should
+# decide whether the listener starts or who reads the key.
+#
+# Runs on both passes. The first resolves the port, copies the pair and exports
+# SUPATYPE_TOPICS_LISTENER_PORT; the second, after the gosu re-exec, finds it set and keeps it, so
+# both render the same conf file.
+supatype_stage_topics_tls() {
+	if [ -n "${SUPATYPE_TOPICS_LISTENER_PORT:-}" ]; then
+		return 0
+	fi
+	local port
+	port="$(supatype_topics_port)"
+	export SUPATYPE_TOPICS_LISTENER_PORT="$port"
+	[ "$port" -ne 0 ] || return 0
+
+	local cert="${SUPATYPE_TOPICS_TLS_CERT_FILE:-}" key="${SUPATYPE_TOPICS_TLS_KEY_FILE:-}"
+	[ -n "$cert" ] || supatype_topics_fail "SUPATYPE_TOPICS_PORT is $port but SUPATYPE_TOPICS_TLS_CERT_FILE is unset; the Kafka listener speaks TLS only."
+	[ -n "$key" ] || supatype_topics_fail "SUPATYPE_TOPICS_PORT is $port but SUPATYPE_TOPICS_TLS_KEY_FILE is unset; the Kafka listener speaks TLS only."
+	[ -r "$cert" ] || supatype_topics_fail "SUPATYPE_TOPICS_TLS_CERT_FILE ($cert) cannot be read"
+	[ -r "$key" ] || supatype_topics_fail "SUPATYPE_TOPICS_TLS_KEY_FILE ($key) cannot be read"
+
+	if ! supatype_write_private_file "$SUPATYPE_TOPICS_TLS_CERT" < "$cert" ||
+		! supatype_write_private_file "$SUPATYPE_TOPICS_TLS_KEY" < "$key"; then
+		supatype_topics_fail "could not copy the Kafka listener's certificate to $SUPATYPE_TOPICS_TLS_DIR"
+	fi
+}
+
 supatype_write_topics_conf() {
 	local dbs=''
 	local fenced
 	fenced="$(supatype_keyspace_bool "${SUPATYPE_TOPICS_FAILOVER_IS_FENCED:-on}")"
+	local port="${SUPATYPE_TOPICS_LISTENER_PORT:-0}"
 	if supatype_topics_enabled; then
 		dbs="${SUPATYPE_TOPICS_DATABASES:-${POSTGRES_DB:-${POSTGRES_USER:-postgres}}}"
 	fi
-	# A single quote would end the literal and leave a file Postgres refuses to start on.
-	local quoted="'${dbs//\'/\'\'}'"
 	local content
-	content=$(printf '%s\n%s\n%s\n%s' \
-		"# Written at container start from SUPATYPE_TOPICS_*; edits do not survive." \
-		"pg_topics.databases = $quoted" \
-		"pg_topics.failover_is_fenced = $fenced" \
-		"pg_topics.port = 0")
+	content="$(supatype_render_topics_conf "$dbs" "$fenced" "$port")"
 
 	# The second pass after the gosu re-exec runs as `postgres`, which cannot write here and has
 	# nothing to do: the first pass already wrote it.
@@ -130,10 +210,27 @@ supatype_write_topics_conf() {
 		supatype_warn "could not write $SUPATYPE_TOPICS_CONF; pg_topics keeps whatever databases it is already pointed at."
 		return 0
 	fi
-	if [ -n "$dbs" ]; then
+	if [ -z "$dbs" ]; then
+		supatype_note "pg_topics idle: no database named"
+	elif [ "$port" -eq 0 ]; then
 		supatype_note "pg_topics enabled for database(s): ${dbs} (Kafka listener off)"
 	else
-		supatype_note "pg_topics idle: no database named"
+		supatype_note "pg_topics enabled for database(s): ${dbs}; Kafka listener on :${port} (TLS, SASL PLAIN), advertised as ${SUPATYPE_TOPICS_ADVERTISED_HOST:-localhost}"
+	fi
+}
+
+# supatype_render_topics_conf <databases> <fenced> <port>: the pg_topics configuration, on stdout.
+supatype_render_topics_conf() {
+	# A single quote would end a literal and leave a file Postgres refuses to start on.
+	local dbs="$1" host="${SUPATYPE_TOPICS_ADVERTISED_HOST:-localhost}"
+	echo "# Written at container start from SUPATYPE_TOPICS_*; edits do not survive."
+	echo "pg_topics.databases = '${dbs//\'/\'\'}'"
+	echo "pg_topics.failover_is_fenced = $2"
+	echo "pg_topics.port = $3"
+	if [ "$3" -ne 0 ]; then
+		echo "pg_topics.advertised_host = '${host//\'/\'\'}'"
+		echo "pg_topics.tls_cert_file = '${SUPATYPE_TOPICS_TLS_CERT}'"
+		echo "pg_topics.tls_key_file = '${SUPATYPE_TOPICS_TLS_KEY}'"
 	fi
 }
 
@@ -389,11 +486,9 @@ supatype_setup_keyspace() {
 	supatype keyspace-setup || true
 }
 
-# Where a password given as SUPATYPE_KEYSPACE_PASSWORD is written for the extension to read.
-# /dev/shm is a tmpfs in every Docker and Kubernetes container, so the file is in no image layer, no
-# `docker commit` and no volume, and is gone when the container stops. The directory is the postgres
-# user's alone, and the file is readable by nobody else.
-readonly SUPATYPE_KEYSPACE_PASSWORD_DIR=/dev/shm/supatype
+# Where a password given as SUPATYPE_KEYSPACE_PASSWORD is written for the extension to read (see
+# SUPATYPE_SHM_DIR).
+readonly SUPATYPE_KEYSPACE_PASSWORD_DIR="$SUPATYPE_SHM_DIR"
 
 # The RESP password, as a file pg_keyspace.password_file can name. The extension reads it, so the
 # password never passes through psql, a log or the conf file, and the server's processes do not
@@ -431,16 +526,7 @@ supatype_stage_keyspace_password() {
 # stops the start: the conf file would name a file that is not there, and the keyspace would refuse
 # every client with nothing at start-up saying why.
 supatype_write_keyspace_password() {
-	if ! (
-		umask 077
-		mkdir -p "$SUPATYPE_KEYSPACE_PASSWORD_DIR"
-		printf '%s' "$SUPATYPE_KEYSPACE_PASSWORD" > "$1"
-		if [ "$(id -u)" = '0' ]; then
-			chown postgres:postgres "$SUPATYPE_KEYSPACE_PASSWORD_DIR" "$1"
-		fi
-		chmod 700 "$SUPATYPE_KEYSPACE_PASSWORD_DIR"
-		chmod 600 "$1"
-	); then
+	if ! printf '%s' "$SUPATYPE_KEYSPACE_PASSWORD" | supatype_write_private_file "$1"; then
 		printf >&2 'error: could not write the keyspace password to %s\n' "$1"
 		exit 1
 	fi
@@ -531,6 +617,8 @@ if [ "${1-}" = 'postgres' ] && ! _pg_want_help "$@"; then
 
 	# Before the keyspace conf is written, which names the password file.
 	supatype_stage_keyspace_password
+	# Before the topics conf is written, which names the certificate copies.
+	supatype_stage_topics_tls
 
 	# Before anything starts a server, including the temporary one the migration path below uses:
 	# cron.database_name is read at postmaster start and never re-read, and pg_keyspace cannot be
