@@ -23,7 +23,7 @@ use kafka_protocol::messages::{
 };
 use kafka_protocol::protocol::StrBytes;
 use kafka_protocol::ResponseError;
-use postgres::{Client, Error, Transaction};
+use postgres::{Client, Error, GenericClient, Transaction};
 
 const TOPIC_RESOURCE: i8 = 2;
 const OP_SET: i8 = 0;
@@ -49,6 +49,65 @@ fn topic_error(e: Error, action: &str) -> Result<(i16, Option<String>), Error> {
             (ResponseError::UnknownServerError.code(), None)
         }
     })
+}
+
+/// The schema `supatype push` makes its queue tables in. Nothing made by a Kafka client belongs there.
+const MANAGED_SCHEMA: &str = "topics";
+/// The start of the table comment `supatype push` puts on a queue table it manages
+/// (`COMMENT_PREFIX` in supatype-schema-engine, src/generator/sql/topics.rs).
+const MANAGED_COMMENT_PREFIX: &str = "supatype:topic ";
+
+fn is_managed_comment(comment: Option<&str>) -> bool {
+    comment.is_some_and(|c| c.starts_with(MANAGED_COMMENT_PREFIX))
+}
+
+fn in_managed_schema(name: &str) -> bool {
+    name.split('.').next() == Some(MANAGED_SCHEMA) && name.contains('.')
+}
+
+/// POLICY_VIOLATION, not TOPIC_AUTHORIZATION_FAILED: Kafka clients show the broker's message with
+/// it, where an authorization failure reads as a missing grant and sends the caller to GRANT
+/// statements that cannot help.
+fn managed_refusal(action: &str) -> (i16, Option<String>) {
+    (
+        ResponseError::PolicyViolation.code(),
+        Some(format!(
+            "{action} is refused: this topic is managed by Supatype. Change the Topic declaration in your schema and run supatype push"
+        )),
+    )
+}
+
+fn managed_creation_refusal() -> (i16, Option<String>) {
+    (
+        ResponseError::PolicyViolation.code(),
+        Some(format!(
+            "CreateTopics is refused in the {MANAGED_SCHEMA} schema: it holds the topics Supatype manages. Declare a Topic in your schema and run supatype push, or create the topic in another schema"
+        )),
+    )
+}
+
+/// Whether the caller owns a Supatype-managed queue table of this name. A caller who does not own
+/// the table, or when there is none, gets false, so the answer for a topic the caller cannot see is
+/// the one for a topic that does not exist.
+fn is_managed_topic(db: &mut impl GenericClient, name: &str) -> Result<bool, Error> {
+    let row = db.query_opt(
+        "SELECT obj_description(k.oid, 'pg_class')
+         FROM pg_catalog.pg_class k
+         WHERE k.oid = to_regclass(format('%I.%I', split_part($1, '.', 1),
+                                          substr($1, length(split_part($1, '.', 1)) + 2)))
+           AND pg_has_role(topic.caller(), k.relowner, 'USAGE')",
+        &[&name],
+    )?;
+    let comment: Option<String> = row.map(|r| r.try_get(0)).transpose()?.flatten();
+    Ok(is_managed_comment(comment.as_deref()))
+}
+
+fn refuse_if_managed(
+    db: &mut impl GenericClient,
+    name: &str,
+    action: &str,
+) -> Result<Option<(i16, Option<String>)>, Error> {
+    Ok(is_managed_topic(db, name)?.then(|| managed_refusal(action)))
 }
 
 type ConfigError = (i16, String);
@@ -171,6 +230,12 @@ fn create_topic_one(
     validate_only: bool,
 ) -> Result<CreatableTopicResult, Error> {
     let base = CreatableTopicResult::default().with_name(t.name.clone());
+    if in_managed_schema(t.name.as_str()) {
+        let (code, msg) = managed_creation_refusal();
+        return Ok(base
+            .with_error_code(code)
+            .with_error_message(msg.map(StrBytes::from_string)));
+    }
     let band_count = match resolve_band_count(t.num_partitions) {
         Ok(band_count) => band_count,
         Err((code, msg)) => {
@@ -268,6 +333,15 @@ pub fn delete_topics(
 ) -> Result<DeleteTopicsResponse, Error> {
     let mut responses = Vec::with_capacity(req.topic_names.len());
     for name in &req.topic_names {
+        if let Some((code, msg)) = refuse_if_managed(db, name.as_str(), "DeleteTopics")? {
+            responses.push(
+                DeletableTopicResult::default()
+                    .with_name(Some(name.clone()))
+                    .with_error_code(code)
+                    .with_error_message(msg.map(StrBytes::from_string)),
+            );
+            continue;
+        }
         let (code, msg) = match db.execute("SELECT topic.drop_topic($1)", &[&name.as_str()]) {
             Ok(_) => (0, None),
             Err(e) => topic_error(e, "DeleteTopics")?,
@@ -396,6 +470,9 @@ fn alter_one(
             Some("pg_topics only alters topic configs".to_string()),
         ));
     }
+    if let Some(refused) = refuse_if_managed(db, r.resource_name.as_str(), "AlterConfigs")? {
+        return Ok(refused);
+    }
     let current = match db.query_one(
         "SELECT current_setting('pg_topics.max_message_bytes'), value
          FROM topic.describe_configs($1) WHERE name = 'pg_topics.replication_factor'",
@@ -432,6 +509,11 @@ fn incremental_alter_one(
             ResponseError::InvalidRequest.code(),
             Some("pg_topics only alters topic configs".to_string()),
         ));
+    }
+    if let Some(refused) =
+        refuse_if_managed(db, r.resource_name.as_str(), "IncrementalAlterConfigs")?
+    {
+        return Ok(refused);
     }
     let configs: Vec<(&str, i8, Option<&str>)> = r
         .configs
@@ -720,6 +802,41 @@ mod tests {
                 .0,
             ResponseError::InvalidConfig.code()
         );
+    }
+
+    #[test]
+    fn only_the_supatype_comment_marks_a_table_as_managed() {
+        assert!(is_managed_comment(Some(
+            "supatype:topic {\"key\":\"orderId\"}"
+        )));
+        assert!(is_managed_comment(Some("supatype:topic null")));
+        assert!(!is_managed_comment(None));
+        assert!(!is_managed_comment(Some("")));
+        assert!(!is_managed_comment(Some("supatype:topicality")));
+        assert!(!is_managed_comment(Some("my own supatype:topic note")));
+    }
+
+    #[test]
+    fn creating_is_refused_in_the_managed_schema_and_nowhere_else() {
+        assert!(in_managed_schema("topics.orders_q"));
+        assert!(!in_managed_schema("topics"));
+        assert!(!in_managed_schema("alice.orders_q"));
+        assert!(!in_managed_schema("topics2.orders_q"));
+        assert!(!in_managed_schema("alice.topics.orders_q"));
+    }
+
+    #[test]
+    fn a_managed_refusal_is_a_policy_violation_that_names_the_way_forward() {
+        let (code, msg) = managed_refusal("DeleteTopics");
+        assert_eq!(code, ResponseError::PolicyViolation.code());
+        let msg = msg.unwrap();
+        assert!(
+            msg.contains("DeleteTopics") && msg.contains("supatype push"),
+            "{msg}"
+        );
+        let (code, msg) = managed_creation_refusal();
+        assert_eq!(code, ResponseError::PolicyViolation.code());
+        assert!(msg.unwrap().contains("topics schema"));
     }
 
     #[test]
