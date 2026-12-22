@@ -276,7 +276,7 @@ done
 chk "the stamper logs the refused escape and tries again" yes \
   "$([ "$(grep -cF "pg_topics stamper: $restricted. The stamper tries again in 1 s." "$PGDATA/log")" -ge 2 ] && echo yes || echo no)"
 chk "the sync worker logs the refused escape and tries again" yes \
-  "$([ "$(grep -cF "pg_topics sync worker: $restricted. The sync worker tries again in 1 s." "$PGDATA/log")" -ge 2 ] && echo yes || echo no)"
+  "$([ "$(grep -cF "stops at a record: $restricted. topic.health() shows the record, and the sync tries it again." "$PGDATA/log")" -ge 2 ] && echo yes || echo no)"
 chk "no tenant statement ran as a superuser" 0 "$(psql_as postgres "SELECT count(*) FROM tenant_b.seen WHERE super")"
 
 hold_as() {
