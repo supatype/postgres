@@ -122,9 +122,18 @@ serves.
 `pg_topics` is bundled and preloaded, and idle until `pg_topics.databases` names a database.
 At container start the entrypoint writes that setting to `POSTGRES_DB`, so topics work on the
 project database with no configuration. Set `SUPATYPE_TOPICS_ENABLED=off` to leave it idle, or
-`SUPATYPE_TOPICS_DATABASES` to name other databases (each must exist). Its Kafka listener is off
-(`pg_topics.port = 0`), so nothing new is reachable from outside the container; topics are used
-through the `topic.*` SQL functions. `CREATE EXTENSION pg_topics` creates them. See
+`SUPATYPE_TOPICS_DATABASES` to name other databases (each must exist). Topics are used through the
+`topic.*` SQL functions, which `CREATE EXTENSION pg_topics` creates.
+
+Its Kafka listener is off (`pg_topics.port = 0`) unless `SUPATYPE_TOPICS_PORT` names a port. It
+speaks TLS only, so a port also needs `SUPATYPE_TOPICS_TLS_CERT_FILE` and
+`SUPATYPE_TOPICS_TLS_KEY_FILE` (the container stops at start without them), and
+`SUPATYPE_TOPICS_ADVERTISED_HOST` names the host clients reconnect to (default `localhost`).
+Clients log in with SASL PLAIN as a Postgres role and its password; the listener checks it by
+logging in over 127.0.0.1, which is why `pg_hba.conf` asks loopback for a password rather than
+trusting it, and why pg_cron runs its jobs in background workers (`cron.use_background_workers`)
+instead of connecting over loopback. The listener binds every address inside the container, so
+publish the port only where clients should reach it. See
 [config/pg_topics.conf](config/pg_topics.conf) for the settings and why, and
 [extensions/pg_topics/docs/configuration.md](extensions/pg_topics/docs/configuration.md) for
 every GUC.

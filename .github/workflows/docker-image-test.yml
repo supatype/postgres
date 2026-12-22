@@ -946,6 +946,14 @@ jobs:
       - name: pg_topics keeps its events and offsets across a restart and a crash
         run: sh tests/pg-topics-durability/check.sh supatype-postgres:test pg_topics_durability
 
+      # SUPATYPE_TOPICS_PORT with a certificate pair opens the Kafka listener. The Java client the
+      # extension's client matrix tests produces and consumes over SASL_SSL as a role with its
+      # password; a wrong password and a client without TLS are refused; loopback asks for a
+      # password (the listener refuses a trust login, so it could log nobody in before); and a port
+      # with no certificate stops the container.
+      - name: The Kafka listener logs a role in over TLS with its password, and nobody else
+        run: sh tests/pg-topics-kafka/check.sh supatype-postgres:test pg_topics_kafka
+
       # With a credential loaded, an unauthenticated client could still PING, KEYS, SCAN and
       # FLUSHALL, because only keyed commands were gated (0.9.2 release test). The script checks
       # the full gate, SUPATYPE_KEYSPACE_PASSWORD across a password change, require_auth with no
