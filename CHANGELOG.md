@@ -1,5 +1,18 @@
 # Changelog
 
+## [20.5.0](https://github.com/supatype/postgres/compare/v20.4.1...v20.5.0) (2026-12-22)
+
+
+### Features
+
+* **native:** bundle pg_topics in the Linux and macOS archives ([#244](https://github.com/supatype/postgres/issues/244)) ([bec3623](https://github.com/supatype/postgres/commit/bec36235e6ffe8307a27950c0475fe5c46461315))
+* **topics:** open pg_topics' Kafka listener from SUPATYPE_TOPICS_* and ask loopback for a password ([#241](https://github.com/supatype/postgres/issues/241)) ([88fc9de](https://github.com/supatype/postgres/commit/88fc9deaf422140c6038f7b50076ca8a1fe811fd))
+
+
+### Bug Fixes
+
+* **pg_topics:** tombstone memory in the sync, and stalled syncs in health() ([#240](https://github.com/supatype/postgres/issues/240)) ([93ade8c](https://github.com/supatype/postgres/commit/93ade8c94892889695d2403af05aff0a5186ddef))
+
 ## [20.4.1](https://github.com/supatype/postgres/compare/v20.4.0...v20.4.1) (2026-12-21)
 
 
