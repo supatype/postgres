@@ -267,7 +267,7 @@ chk "DeleteTopics on a managed topic is a POLICY_VIOLATION" "delete_topic POLICY
 chk "the managed topic is still there after the refused delete" 1 \
   "$(psql_as postgres "SELECT count(*) FROM topic.topic_config WHERE schema_name = 'alice' AND topic = 'managed_q'")"
 
-out=$(kafka_py alice alice-pw legacy_alter alice.managed_q retention.ms=1000)
+out=$(kafka_py alice alice-pw legacy_alter alice.managed_q retention.ms=1000 | grep -a "^legacy_alter")
 echo "RED: alice alters a managed topic with AlterConfigs -- $out"
 chk "AlterConfigs on a managed topic is a POLICY_VIOLATION" "legacy_alter POLICY_VIOLATION" "$out"
 out=$(kafka_py alice alice-pw incremental_alter alice.managed_q retention.ms set 1000)

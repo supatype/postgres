@@ -90,14 +90,21 @@ fn managed_creation_refusal() -> (i16, Option<String>) {
 /// the table, or when there is none, gets false, so the answer for a topic the caller cannot see is
 /// the one for a topic that does not exist.
 fn is_managed_topic(db: &mut impl GenericClient, name: &str) -> Result<bool, Error> {
-    let row = db.query_opt(
+    let found = db.query_opt(
         "SELECT obj_description(k.oid, 'pg_class')
          FROM pg_catalog.pg_class k
          WHERE k.oid = to_regclass(format('%I.%I', split_part($1, '.', 1),
                                           substr($1, length(split_part($1, '.', 1)) + 2)))
            AND pg_has_role(topic.caller(), k.relowner, 'USAGE')",
         &[&name],
-    )?;
+    );
+    let row = match found {
+        Ok(row) => row,
+        // to_regclass fails for a schema the caller has no USAGE on. The caller owns nothing there,
+        // so the topic is not theirs to manage and the usual path gives its usual answer.
+        Err(e) if e.as_db_error().is_some() => return Ok(false),
+        Err(e) => return Err(e),
+    };
     let comment: Option<String> = row.map(|r| r.try_get(0)).transpose()?.flatten();
     Ok(is_managed_comment(comment.as_deref()))
 }
