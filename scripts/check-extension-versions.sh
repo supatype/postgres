@@ -8,7 +8,8 @@
 #
 # 2. Shipped source changed, so the version changed. Without it, a fix to a published extension
 #    lands under a version number that was already published, and `apt` treats it as the package
-#    the user already has: the deb from the new release never installs, silently.
+#    the user already has: the deb from the new release never installs, silently. A version no
+#    release tag carries yet is still open, so further changes can land under it.
 #
 # "Shipped" is what goes into the package: extension/ (the pgrx crate, its SQL and its control),
 # core/ when the crate compiles it in, and plugin/ when a PGXS companion is built beside it.
@@ -106,7 +107,17 @@ if [[ -n "${BASE}" ]]; then
     # Either number moving counts as the bump. Only the control is canonical, but the one time the
     # crate was the thing that moved is the one time it was wrong, and that is a repair, not a
     # release: pg_keyspace's crate said 0.1.0 while the extension had been 0.6.0 for five releases.
-    if [[ -n "${before_control}" && "${before_control}" == "${after_control}" ]] \
+    # A version the base already carries but no release has shipped is still open: a second change
+    # can land under it, and the next release publishes both. Only a version some release tag
+    # carries is closed. Without this, every unreleased change to an extension needed its own bump.
+    released_tag="$(git describe --tags --abbrev=0 --match 'v[0-9]*' "${BASE}" 2>/dev/null || true)"
+    released_control=""
+    if [[ -n "${released_tag}" ]]; then
+      released_control="$(git show "${released_tag}:${control}" 2>/dev/null | control_version_text || true)"
+    fi
+    if [[ -n "${released_control}" && "${released_control}" != "${after_control}" ]]; then
+      echo "${ext} ${after_control} is not released yet (${released_tag} ships ${released_control})"
+    elif [[ -n "${before_control}" && "${before_control}" == "${after_control}" ]] \
        && [[ "${before_cargo}" == "${after_cargo}" ]]; then
       echo "FAIL ${ext}: shipped source changed but the version is still ${after_control}" >&2
       echo "     scripts/bump-extension-version.sh ${ext} <new version>" >&2

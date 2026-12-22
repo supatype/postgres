@@ -81,7 +81,8 @@ build_extensions() {
 	build_pgxs "${REPO_ROOT}/extensions/supatype_mask"
 
 	# pg_keyspace is not built: it is a pgrx extension and pgrx has no Windows target. `supatype
-	# dev` on Windows finds no library and starts the Valkey sidecar instead.
+	# dev` on Windows finds no library and starts the Valkey sidecar instead. pg_topics is not built
+	# for the same reason, so a schema that declares a Topic needs the Docker provider on Windows.
 
 	# pgvector, wal2json, pg_cron, pg_safeupdate, pg_plan_filter, pgjwt and PostGIS, pinned in
 	# the script every native build shares. bundle_dlls below picks up the DLLs PostGIS needs.

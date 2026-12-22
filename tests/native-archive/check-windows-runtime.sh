@@ -24,7 +24,8 @@ export PGPASSWORD=smoke-test-password
 # Windows. pg_net does not (it has no Windows event loop) and pg_keyspace does not (no pgrx target).
 extensions=(plpgsql pgcrypto unaccent vector supatype_mask pgjwt pg_stat_statements pg_cron postgis postgis_topology)
 # Preloaded the way config/postgresql.conf preloads them for the image, less pg_net, and less
-# pg_topics, which the archive does not carry (it ships as its own package).
+# pg_topics, which the Windows archive does not carry: like pg_keyspace it is pgrx, with no
+# Windows target.
 preload=$(image_preload pg_net pg_topics)
 
 # pg <program> [args]: one of the archive's programs, with only Windows on PATH.

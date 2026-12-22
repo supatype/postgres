@@ -1,0 +1,5 @@
+# pgrx extensions leave the server's own symbols unresolved until Postgres loads the library. The
+# macOS linker refuses that by default ("Undefined symbols for architecture arm64"), so the native
+# macOS archive could not build pg_topics. Same setting as pg_keyspace's.
+[target.'cfg(target_os="macos")']
+rustflags = ["-Clink-arg=-Wl,-undefined,dynamic_lookup"]
