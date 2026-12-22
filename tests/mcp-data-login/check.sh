@@ -8,8 +8,8 @@
 #
 # Usage: check.sh <container> [database]
 #   Needs POSTGRES_PASSWORD in the environment when the container's pg_hba asks for one over the
-#   socket. The login connects over 127.0.0.1, which the image's pg_hba trusts inside the
-#   container, so its own password is not needed here.
+#   socket. The login logs in over 127.0.0.1, which asks for a password, so the check gives
+#   supatype_mcp_data a throwaway one first, as the host that runs it would give it its own.
 set -eu
 
 container=$1
@@ -21,8 +21,12 @@ as_admin() {
 		-i "$container" psql -v ON_ERROR_STOP=1 -U supatype_admin -d "$db" -tAq -c "$1"
 }
 
+# Loopback asks for a password, so supatype_mcp_data gets a throwaway one for this run.
+login_pw="check-$$-$(date +%s)"
+as_admin "ALTER ROLE supatype_mcp_data PASSWORD '$login_pw'" > /dev/null || true
+
 as_mcp() {
-	docker exec -e PGOPTIONS="-c client_min_messages=warning" -i "$container" \
+	docker exec -e PGPASSWORD="$login_pw" -e PGOPTIONS="-c client_min_messages=warning" -i "$container" \
 		psql -v ON_ERROR_STOP=1 -h 127.0.0.1 -U supatype_mcp_data -d "$db" -tAq -c "$1"
 }
 
