@@ -5,6 +5,9 @@
  * retry_errors, no longer makes the deleted row again. attach makes the table. A sync attached
  * before this version gets its table from the sync itself on its next batch, so this script makes
  * no tenant table: a table made here would become a member of the extension.
+ *
+ * 0.1.3 also records where a sync stopped on an error outside SQLSTATE class 22 and 23, in
+ * four new topic_config columns, and topic.health() reports it in three new columns.
  */
 
 -- The tombstone table <topic>t remembers, per sync key, the newest tombstone the sync applied, so a
@@ -179,3 +182,51 @@ $$;
 
 REVOKE EXECUTE ON FUNCTION topic.ensure_tombstone_table(text, text, regclass, text, name, boolean) FROM PUBLIC;
 REVOKE EXECUTE ON FUNCTION topic.sync_tombstone_floor(text, text) FROM PUBLIC;
+
+ALTER TABLE topic.topic_config
+    ADD COLUMN sync_stalled_since timestamptz,
+    ADD COLUMN sync_stalled_band smallint,
+    ADD COLUMN sync_stalled_at_offset bigint,
+    ADD COLUMN sync_stalled_error text;
+
+DROP FUNCTION topic.health();
+CREATE FUNCTION topic.health() RETURNS TABLE (
+    schema_name text,
+    topic text,
+    backlog_age interval,
+    stamped_at timestamptz,
+    partition_headroom interval,
+    listener_bound boolean,
+    duplicate boolean,
+    syncrep_waiting boolean,
+    ok boolean,
+    sync_stalled_since timestamptz,
+    sync_stalled_at_offset bigint,
+    sync_stalled_error text
+)
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp
+AS $$
+    WITH listener AS (
+        SELECT coalesce(bool_or(query LIKE 'listening on port%'), false) AS bound
+        FROM pg_catalog.pg_stat_activity
+        WHERE backend_type = 'pg_topics listener' AND datname = current_database()),
+    syncrep AS (
+        SELECT EXISTS (SELECT FROM pg_catalog.pg_stat_activity WHERE wait_event = 'SyncRep') AS waiting),
+    duplicates AS (SELECT DISTINCT d.schema_name, d.topic FROM topic.duplicate_offsets() d)
+    SELECT c.schema_name, c.topic, c.backlog_age, c.stamped_at, h.headroom, listener.bound,
+           dd.schema_name IS NOT NULL, syncrep.waiting,
+           to_regclass(format('%I.%I', c.schema_name, c.topic)) IS NOT NULL
+               AND now() - c.stamped_at <= c.max_backlog_age / 2
+               AND coalesce(h.headroom, interval '0') >= least(interval '1 day', c.partition_interval)
+               AND listener.bound
+               AND dd.schema_name IS NULL
+               AND NOT syncrep.waiting
+               AND c.sync_stalled_since IS NULL,
+           c.sync_stalled_since, c.sync_stalled_at_offset, c.sync_stalled_error
+    FROM topic.topic_config c
+    LEFT JOIN topic.partition_headroom h ON h.schema_name = c.schema_name AND h.topic = c.topic
+    LEFT JOIN duplicates dd ON dd.schema_name = c.schema_name AND dd.topic = c.topic
+    CROSS JOIN listener CROSS JOIN syncrep
+$$;
+REVOKE EXECUTE ON FUNCTION topic.health() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION topic.health() TO pg_monitor;

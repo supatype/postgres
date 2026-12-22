@@ -33,6 +33,10 @@ CREATE TABLE topic.topic_config (
     sync_enabled       boolean  NOT NULL DEFAULT false,
     backlog_age        interval NOT NULL DEFAULT '0',
     stamped_at         timestamptz NOT NULL DEFAULT now(),
+    sync_stalled_since timestamptz,
+    sync_stalled_band  smallint,
+    sync_stalled_at_offset bigint,
+    sync_stalled_error text,
     PRIMARY KEY (schema_name, topic),
     CHECK ((sync_table IS NULL) = (sync_key IS NULL)),
     CHECK (NOT sync_enabled OR sync_table IS NOT NULL),
@@ -1620,7 +1624,10 @@ CREATE FUNCTION topic.health() RETURNS TABLE (
     listener_bound boolean,
     duplicate boolean,
     syncrep_waiting boolean,
-    ok boolean
+    ok boolean,
+    sync_stalled_since timestamptz,
+    sync_stalled_at_offset bigint,
+    sync_stalled_error text
 )
 LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp
 AS $$
@@ -1639,6 +1646,8 @@ AS $$
                AND listener.bound
                AND dd.schema_name IS NULL
                AND NOT syncrep.waiting
+               AND c.sync_stalled_since IS NULL,
+           c.sync_stalled_since, c.sync_stalled_at_offset, c.sync_stalled_error
     FROM topic.topic_config c
     LEFT JOIN topic.partition_headroom h ON h.schema_name = c.schema_name AND h.topic = c.topic
     LEFT JOIN duplicates dd ON dd.schema_name = c.schema_name AND dd.topic = c.topic

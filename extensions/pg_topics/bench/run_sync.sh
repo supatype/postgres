@@ -107,7 +107,7 @@ echo "BEGIN; SELECT 1 FROM public.bottles WHERE bottle_id = 5 FOR UPDATE;" >&8
 wait_for "[ \"\$(psql_as postgres \"SELECT count(*) FROM pg_stat_activity WHERE state = 'idle in transaction' AND usename = 'postgres'\")\" = 1 ]"
 psql_as postgres "SELECT topic.publish('public.bottles_q', '{\"bottle_id\": 5, \"n\": -5}')" >/dev/null
 chk "the sync worker logs the lock timeout on the held row" yes \
-  "$(wait_for "grep -q 'pg_topics sync worker: canceling statement due to lock timeout. The sync worker tries again in 1 s.' '$PGDATA/log'" && echo yes || echo no)"
+  "$(wait_for "grep -q 'topic.sync_topic: public.bottles_q stops at a record: canceling statement due to lock timeout. topic.health() shows the record, and the sync tries it again.' '$PGDATA/log'" && echo yes || echo no)"
 sleep 1.5
 chk "a record that waits for a row lock does not go to the error table" 0 \
   "$(psql_as postgres "SELECT count(*) FROM public.bottles_qe")"

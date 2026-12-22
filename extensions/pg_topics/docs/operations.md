@@ -19,6 +19,9 @@ It returns one row for each topic in the database. Poll it from the tool that al
 | `duplicate` | The topic has a duplicate offset. This is the most serious signal. |
 | `syncrep_waiting` | A connection waits for a synchronous standby |
 | `ok` | False when any check below fails |
+| `sync_stalled_since` | When the sync stopped at the record it cannot write. NULL while the sync is not stopped. |
+| `sync_stalled_at_offset` | The offset of that record. `topic.topic_config.sync_stalled_band` holds its band. |
+| `sync_stalled_error` | The error that stopped the sync at that record |
 
 `ok` is false when any of these is true:
 
@@ -28,6 +31,7 @@ It returns one row for each topic in the database. Poll it from the tool that al
 - The topic has a duplicate offset.
 - Any connection waits on `SyncRep`.
 - The queue table is gone.
+- The sync is stopped at a record (`sync_stalled_since` is set).
 
 Only members of `pg_monitor` can run `health()` and read the views below. Give your monitoring role that membership:
 

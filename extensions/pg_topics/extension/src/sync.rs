@@ -228,7 +228,27 @@ fn bad_record(code: PgSqlErrorCode) -> bool {
     .any(|class| (*class as isize ^ code as isize) & 0xFFF == 0)
 }
 
-fn savepoint<R>(f: impl FnOnce() -> spi::Result<R>) -> Result<R, String> {
+/// Why a statement in a savepoint failed.
+enum Failure {
+    /// A data or constraint error, SQLSTATE class 22 or 23: the record goes to the error table.
+    Record(String),
+    /// Any other error: the sync stops at the record.
+    Stall(PgSqlErrorCode, String),
+}
+
+impl Failure {
+    /// Raises a stall again, for callers that do not stop at a record.
+    fn record_only(self) -> String {
+        match self {
+            Failure::Record(e) => e,
+            Failure::Stall(code, e) => {
+                ereport!(ERROR, code, e);
+            }
+        }
+    }
+}
+
+fn savepoint<R>(f: impl FnOnce() -> spi::Result<R>) -> Result<R, Failure> {
     let (cx, owner) = unsafe { (pg_sys::CurrentMemoryContext, pg_sys::CurrentResourceOwner) };
     let restore = move || unsafe {
         pg_sys::MemoryContextSwitchTo(cx);
@@ -256,10 +276,16 @@ fn savepoint<R>(f: impl FnOnce() -> spi::Result<R>) -> Result<R, String> {
         | CaughtError::RustPanic {
             ereport: report, ..
         }) = e;
-        if !bad_record(report.sql_error_code()) {
-            ereport!(ERROR, report.sql_error_code(), report.message().to_owned());
+        let code = report.sql_error_code();
+        if code == PgSqlErrorCode::ERRCODE_QUERY_CANCELED {
+            ereport!(ERROR, code, report.message().to_owned());
         }
-        Err(report.message().to_string())
+        let message = report.message().to_string();
+        Err(if bad_record(code) {
+            Failure::Record(message)
+        } else {
+            Failure::Stall(code, message)
+        })
     })
     .execute()
 }
@@ -275,17 +301,36 @@ fn lock(schema_name: &str, topic: &str, wait: bool) -> spi::Result<bool> {
     )? == Some(true))
 }
 
+/// The result of one call of the sync on one topic.
+pub(crate) struct Synced {
+    pub(crate) done: i32,
+    /// The sync stopped at a record on an error outside SQLSTATE class 22 and 23.
+    pub(crate) stalled: bool,
+}
+
 #[pg_extern]
 #[search_path(pg_catalog, pg_temp)]
 fn sync_topic(schema_name: &str, topic: &str, max_rows: default!(i32, 1000)) -> spi::Result<i32> {
+    Ok(sync_batch(schema_name, topic, max_rows)?.done)
+}
+
+/// Syncs one batch of a topic into its base table. The sync worker calls this directly, so it can
+/// wait before it tries a stalled topic again.
+pub(crate) fn sync_batch(schema_name: &str, topic: &str, max_rows: i32) -> spi::Result<Synced> {
+    let idle = || {
+        Ok(Synced {
+            done: 0,
+            stalled: false,
+        })
+    };
     let reader = queue_owner("topic.sync_topic", schema_name, topic)?;
     let mut target = sync_target("topic.sync_topic", schema_name, topic)?;
     if !target.enabled {
-        return Ok(0);
+        return idle();
     }
     if target.tombstones_missing && target.base.is_some() {
         if !lock(schema_name, topic, false)? {
-            return Ok(0);
+            return idle();
         }
         make_tombstone_table(schema_name, topic)?;
         target = sync_target("topic.sync_topic", schema_name, topic)?;
@@ -299,7 +344,7 @@ fn sync_topic(schema_name: &str, topic: &str, max_rows: default!(i32, 1000)) -> 
             "topic.sync_topic: {schema_name}.{topic} stops syncing, because its base table or the column {} is gone, or its error table or its tombstone table has another owner or is gone, or the key column of its tombstone table has another type",
             target.key.unwrap_or_default()
         );
-        return Ok(0);
+        return idle();
     };
     let group = format!("__pg_topics_sync:{schema_name}.{topic}");
     let names = || vec![text_arg(schema_name), text_arg(topic), text_arg(&group)];
@@ -320,11 +365,11 @@ fn sync_topic(schema_name: &str, topic: &str, max_rows: default!(i32, 1000)) -> 
         })
     };
     if read_positions()?.2 != Some(true) || !lock(schema_name, topic, false)? {
-        return Ok(0);
+        return idle();
     }
     let (bands, positions, ahead) = read_positions()?;
     if ahead != Some(true) {
-        return Ok(0);
+        return idle();
     }
     let cols = columns(base)?;
     let key = target.key.unwrap_or_default();
@@ -350,7 +395,7 @@ fn sync_topic(schema_name: &str, topic: &str, max_rows: default!(i32, 1000)) -> 
     })?
     .unwrap_or_default();
     if records.is_empty() {
-        return Ok(0);
+        return idle();
     }
     let tombstones = quote_qualified_identifier(schema_name, &format!("{topic}t"));
     let tables = Tables {
@@ -375,14 +420,10 @@ fn sync_topic(schema_name: &str, topic: &str, max_rows: default!(i32, 1000)) -> 
             })
         })
     };
-    let done = if apply(&records).is_ok() {
-        records.len()
-    } else {
-        let done = records.len().min(SAVEPOINTS);
-        let (failed, errors): (Vec<String>, Vec<String>) = records[..done]
-            .iter()
-            .filter_map(|r| apply(std::slice::from_ref(r)).err().map(|e| (r.clone(), e)))
-            .unzip();
+    let outcome = apply_batch(&records, apply);
+    let done = outcome.done;
+    {
+        let (failed, errors) = (outcome.failed, outcome.errors);
         if !failed.is_empty() {
             let errors_table = quote_qualified_identifier(schema_name, &format!("{topic}e"));
             as_owner(writer, || {
@@ -407,8 +448,7 @@ fn sync_topic(schema_name: &str, topic: &str, max_rows: default!(i32, 1000)) -> 
                 )
             })?;
         }
-        done
-    };
+    }
     let mut args = names();
     args.push(text_arg(&format!("[{}]", records[..done].join(","))));
     Spi::run_with_args(
@@ -420,7 +460,96 @@ fn sync_topic(schema_name: &str, topic: &str, max_rows: default!(i32, 1000)) -> 
         &args,
     )?;
     forget_tombstones(writer, schema_name, topic, &tombstones)?;
-    Ok(done as i32)
+    if let Some((_, e)) = &outcome.stall {
+        warning!("topic.sync_topic: {schema_name}.{topic} stops at a record: {e}. topic.health() shows the record, and the sync tries it again.");
+    }
+    report_stall(
+        schema_name,
+        topic,
+        outcome
+            .stall
+            .as_ref()
+            .map(|(i, e)| (records[*i].as_str(), e.as_str())),
+    )?;
+    Ok(Synced {
+        done: done as i32,
+        stalled: outcome.stall.is_some(),
+    })
+}
+
+/// What one batch of the sync did.
+#[derive(Default)]
+struct Outcome {
+    /// How many records from the front of the batch the sync is past.
+    done: usize,
+    /// The records that failed with a data or constraint error, and their errors.
+    failed: Vec<String>,
+    errors: Vec<String>,
+    /// The index of the record the sync stopped at, and the error.
+    stall: Option<(usize, String)>,
+}
+
+/// Applies the batch in one savepoint. When that fails, applies its first SAVEPOINTS records one
+/// savepoint each, and stops at the first record that fails with an error outside class 22 or 23.
+fn apply_batch(records: &[String], apply: impl Fn(&[String]) -> Result<(), Failure>) -> Outcome {
+    if apply(records).is_ok() {
+        return Outcome {
+            done: records.len(),
+            ..Outcome::default()
+        };
+    }
+    let mut outcome = Outcome::default();
+    for (i, record) in records.iter().take(SAVEPOINTS).enumerate() {
+        match apply(std::slice::from_ref(record)) {
+            Ok(()) => {}
+            Err(Failure::Record(e)) => {
+                outcome.failed.push(record.clone());
+                outcome.errors.push(e);
+            }
+            Err(Failure::Stall(_, e)) => {
+                outcome.done = i;
+                outcome.stall = Some((i, e));
+                return outcome;
+            }
+        }
+    }
+    outcome.done = records.len().min(SAVEPOINTS);
+    outcome
+}
+
+/// Records where the sync stopped, keeping `sync_stalled_since` while it stops at the same record,
+/// or clears the stall once the sync position of its band is past the stalled record.
+fn report_stall(schema_name: &str, topic: &str, stall: Option<(&str, &str)>) -> spi::Result<()> {
+    let Some((record, error)) = stall else {
+        return Spi::run_with_args(
+            "UPDATE topic.topic_config c
+             SET sync_stalled_since = NULL, sync_stalled_band = NULL, sync_stalled_at_offset = NULL,
+                 sync_stalled_error = NULL
+             WHERE c.schema_name = $1 AND c.topic = $2 AND c.sync_stalled_since IS NOT NULL
+               AND EXISTS (SELECT FROM topic.topic_offsets o
+                           WHERE o.schema_name = c.schema_name AND o.topic = c.topic
+                             AND o.group_name = '__pg_topics_sync:' || c.schema_name || '.' || c.topic
+                             AND o.band = c.sync_stalled_band AND o.committed_offset > c.sync_stalled_at_offset)",
+            &[text_arg(schema_name), text_arg(topic)],
+        );
+    };
+    Spi::run_with_args(
+        "UPDATE topic.topic_config c
+         SET sync_stalled_since = CASE WHEN c.sync_stalled_band = u.band AND c.sync_stalled_at_offset = u.log_offset
+                                       THEN c.sync_stalled_since ELSE pg_catalog.clock_timestamp() END,
+             sync_stalled_band = u.band, sync_stalled_at_offset = u.log_offset, sync_stalled_error = $4
+         FROM pg_catalog.jsonb_to_record($3::jsonb) AS u(band smallint, log_offset bigint)
+         WHERE c.schema_name = $1 AND c.topic = $2
+           AND (c.sync_stalled_since IS NULL OR c.sync_stalled_band IS DISTINCT FROM u.band
+                OR c.sync_stalled_at_offset IS DISTINCT FROM u.log_offset
+                OR c.sync_stalled_error IS DISTINCT FROM $4)",
+        &[
+            text_arg(schema_name),
+            text_arg(topic),
+            text_arg(record),
+            text_arg(error),
+        ],
+    )
 }
 
 #[pg_extern(security_definer)]
@@ -510,7 +639,9 @@ fn retry_errors(
                 statements
                     .iter()
                     .try_for_each(|sql| Spi::run_with_args(sql, &args))
-            }) {
+            })
+            .map_err(Failure::record_only)
+            {
                 Ok(()) => {
                     ok.0.push(band);
                     ok.1.push(offset);
@@ -664,7 +795,8 @@ mod tests {
         assert_eq!(sync(), Some(1));
         Spi::run(&format!(
             r#"INSERT INTO public.bottles_q (band, value, published_at)
-               VALUES (0, '{{"bottle_id": "{U1}", "name": "old"}}', clock_timestamp() - interval '1 minute')"#
+               VALUES (0, '{{"bottle_id": "{U1}", "name": "old"}}', {t})"#,
+            t = earlier(1)
         ))
         .unwrap();
         assert_eq!(sync(), Some(1));
@@ -684,7 +816,8 @@ mod tests {
         for name in ["first", "second"] {
             Spi::run(&format!(
                 r#"INSERT INTO public.bottles_q (band, value, published_at)
-                   VALUES (0, '{{"bottle_id": "{U1}", "name": "{name}"}}', now() - interval '1 minute')"#
+                   VALUES (0, '{{"bottle_id": "{U1}", "name": "{name}"}}', {t})"#,
+                t = earlier(1)
             ))
             .unwrap();
             assert_eq!(sync(), Some(1));
@@ -710,10 +843,18 @@ mod tests {
         );
     }
 
-    fn insert(band: i16, key: &str, value: &str, age: &str) {
+    /// A published_at `steps` tenths of the way back from now() to the start of the current day
+    /// partition. It orders like "minutes ago" and still has a partition just after midnight.
+    fn earlier(steps: u32) -> String {
+        let day = "date_bin('1 day', now(), timestamptz '2000-01-01 00:00:00+00')";
+        format!("({day} + (now() - {day}) * (1 - {steps} / 10.0))")
+    }
+
+    fn insert(band: i16, key: &str, value: &str, steps: u32) {
         Spi::run(&format!(
             "INSERT INTO public.bottles_q (band, key, value, published_at)
-             VALUES ({band}, {key}, {value}, clock_timestamp() - interval '{age}')"
+             VALUES ({band}, {key}, {value}, {})",
+            earlier(steps)
         ))
         .unwrap();
     }
@@ -725,17 +866,17 @@ mod tests {
             0,
             "NULL",
             &format!(r#"'{{"bottle_id": "{U1}", "name": "first"}}'"#),
-            "3 minutes",
+            3,
         );
         assert_eq!(sync(), Some(1));
-        insert(1, &format!("'{U1}'"), "NULL", "1 minute");
+        insert(1, &format!("'{U1}'"), "NULL", 1);
         assert_eq!(sync(), Some(1));
         assert_eq!(row(U1), Some("none".into()));
         insert(
             0,
             "NULL",
             &format!(r#"'{{"bottle_id": "{U1}", "name": "stale"}}'"#),
-            "2 minutes",
+            2,
         );
         assert_eq!(sync(), Some(1));
         assert_eq!(row(U1), Some("none".into()));
@@ -747,7 +888,7 @@ mod tests {
             0,
             "NULL",
             &format!(r#"'{{"bottle_id": "{U1}", "name": "fresh"}}'"#),
-            "0 seconds",
+            0,
         );
         assert_eq!(sync(), Some(1));
         assert_eq!(row(U1), Some("fresh".into()));
@@ -756,13 +897,13 @@ mod tests {
     #[pg_test]
     fn sync_remembers_a_tombstone_for_a_key_it_never_wrote() {
         bottles();
-        insert(1, &format!("'{U1}'"), "NULL", "1 minute");
+        insert(1, &format!("'{U1}'"), "NULL", 1);
         assert_eq!(sync(), Some(1));
         insert(
             0,
             "NULL",
             &format!(r#"'{{"bottle_id": "{U1}", "name": "stale"}}'"#),
-            "2 minutes",
+            2,
         );
         assert_eq!(sync(), Some(1));
         assert_eq!(row(U1), Some("none".into()));
@@ -773,15 +914,17 @@ mod tests {
         bottles();
         Spi::run(&format!(
             r#"INSERT INTO public.bottles_q (band, key, value, published_at)
-               VALUES (1, '{U1}', NULL, now() - interval '1 minute'),
-                      (1, '{U2}', NULL, now() - interval '1 minute')"#
+               VALUES (1, '{U1}', NULL, {t}),
+                      (1, '{U2}', NULL, {t})"#,
+            t = earlier(1)
         ))
         .unwrap();
         assert_eq!(sync(), Some(2));
         Spi::run(&format!(
             r#"INSERT INTO public.bottles_q (band, value, published_at)
-               VALUES (0, '{{"bottle_id": "{U1}", "name": "lower band"}}', now() - interval '1 minute'),
-                      (1, '{{"bottle_id": "{U2}", "name": "later offset"}}', now() - interval '1 minute')"#
+               VALUES (0, '{{"bottle_id": "{U1}", "name": "lower band"}}', {t}),
+                      (1, '{{"bottle_id": "{U2}", "name": "later offset"}}', {t})"#,
+            t = earlier(1)
         ))
         .unwrap();
         assert_eq!(sync(), Some(2));
@@ -796,14 +939,14 @@ mod tests {
             0,
             "NULL",
             &format!(r#"'{{"bottle_id": "{U1}", "abv": 40}}'"#),
-            "2 minutes",
+            2,
         );
         assert_eq!(sync(), Some(1));
         assert_eq!(
             one::<i64>("SELECT count(*) FROM public.bottles_qe"),
             Some(1)
         );
-        insert(1, &format!("'{U1}'"), "NULL", "1 minute");
+        insert(1, &format!("'{U1}'"), "NULL", 1);
         assert_eq!(sync(), Some(1));
         Spi::run("ALTER TABLE public.bottles ALTER COLUMN name DROP NOT NULL").unwrap();
         assert_eq!(
@@ -818,7 +961,7 @@ mod tests {
     #[pg_test]
     fn sync_forgets_a_tombstone_once_no_older_record_can_arrive() {
         bottles();
-        insert(1, &format!("'{U1}'"), "NULL", "1 minute");
+        insert(1, &format!("'{U1}'"), "NULL", 1);
         assert_eq!(sync(), Some(1));
         assert_eq!(
             one::<i64>("SELECT count(*) FROM public.bottles_qt"),
@@ -835,7 +978,7 @@ mod tests {
             0,
             "NULL",
             &format!(r#"'{{"bottle_id": "{U4}", "name": "n"}}'"#),
-            "0 seconds",
+            0,
         );
         assert_eq!(sync(), Some(1));
         assert_eq!(
@@ -849,7 +992,7 @@ mod tests {
             0,
             "NULL",
             &format!(r#"'{{"bottle_id": "{U4}", "name": "m"}}'"#),
-            "0 seconds",
+            0,
         );
         assert_eq!(sync(), Some(1));
         assert_eq!(
@@ -1154,7 +1297,13 @@ mod tests {
         .unwrap();
         Spi::run("RESET ROLE").unwrap();
         Spi::run("SELECT topic.stamp_topic('pgt_sync_esc', 'kegs_q')").unwrap();
-        let escaped = error_of("SELECT topic.sync_topic('pgt_sync_esc', 'kegs_q')");
+        assert_eq!(
+            one::<i32>("SELECT topic.sync_topic('pgt_sync_esc', 'kegs_q')"),
+            Some(0)
+        );
+        let escaped = one::<String>(
+            "SELECT sync_stalled_error FROM topic.topic_config WHERE topic = 'kegs_q'",
+        );
         assert!(
             escaped
                 .as_deref()
@@ -1193,26 +1342,83 @@ mod tests {
         }
     }
 
+    fn stall() -> Option<String> {
+        one::<String>(
+            "SELECT coalesce(sync_stalled_since::text, 'null') || ' ' || coalesce(sync_stalled_at_offset::text, 'null')
+                    || ' ' || coalesce(sync_stalled_error, 'null') || ' ' || ok
+             FROM topic.health() WHERE topic = 'bottles_q'",
+        )
+    }
+
     #[pg_test]
-    fn sync_fails_the_batch_on_an_error_that_is_not_about_the_record() {
+    fn sync_stops_and_reports_a_stall_on_an_error_that_is_not_about_the_record() {
         bottles();
-        publish(&format!(r#"'{{"bottle_id": "{U1}", "name": "Ardbeg"}}'"#));
+        for (id, name) in [(U1, "Ardbeg"), (U2, "refuse"), (U3, "Lagavulin")] {
+            insert(
+                0,
+                "NULL",
+                &format!(r#"'{{"bottle_id": "{id}", "name": "{name}"}}'"#),
+                1,
+            );
+        }
         Spi::run(
             "CREATE FUNCTION public.refuse() RETURNS trigger LANGUAGE plpgsql AS $$
-             BEGIN RAISE EXCEPTION 'refused by the test'; END $$;
-             CREATE TRIGGER refuse BEFORE INSERT ON public.bottles FOR EACH ROW EXECUTE FUNCTION public.refuse();
-             SELECT topic.stamp_topic('public', 'bottles_q')",
+             BEGIN IF NEW.name = 'refuse' THEN RAISE EXCEPTION 'refused by the test'; END IF; RETURN NEW; END $$;
+             CREATE TRIGGER refuse BEFORE INSERT ON public.bottles FOR EACH ROW EXECUTE FUNCTION public.refuse()",
         )
         .unwrap();
+        assert_eq!(stall(), Some("null null null false".into()));
+        assert_eq!(sync(), Some(1));
         assert_eq!(
-            error_of("SELECT topic.sync_topic('public', 'bottles_q')"),
-            Some("refused by the test".into())
+            (row(U1), row(U2), row(U3)),
+            (
+                Some("Ardbeg".into()),
+                Some("none".into()),
+                Some("none".into())
+            )
         );
         assert_eq!(
             one::<i64>("SELECT count(*) FROM public.bottles_qe"),
             Some(0)
         );
-        assert_eq!(position(), Some(0));
+        assert_eq!(position(), Some(1));
+        let first = stall().unwrap();
+        assert!(first.ends_with(" 1 refused by the test false"), "{first}");
+        assert_eq!(
+            one::<i16>(
+                "SELECT sync_stalled_band FROM topic.topic_config WHERE topic = 'bottles_q'"
+            ),
+            Some(0)
+        );
+        assert_eq!(sync(), Some(0));
+        assert_eq!(stall(), Some(first));
+        Spi::run("DROP TRIGGER refuse ON public.bottles").unwrap();
+        assert_eq!(sync(), Some(2));
+        assert_eq!(row(U3), Some("Lagavulin".into()));
+        assert_eq!(stall(), Some("null null null false".into()));
+    }
+
+    #[pg_test]
+    fn retry_errors_still_fails_on_an_error_that_is_not_about_the_record() {
+        bottles();
+        insert(
+            0,
+            "NULL",
+            &format!(r#"'{{"bottle_id": "{U1}", "abv": 40}}'"#),
+            1,
+        );
+        assert_eq!(sync(), Some(1));
+        Spi::run(
+            "ALTER TABLE public.bottles ALTER COLUMN name DROP NOT NULL;
+             CREATE FUNCTION public.refuse() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN RAISE EXCEPTION 'refused by the test'; END $$;
+             CREATE TRIGGER refuse BEFORE INSERT ON public.bottles FOR EACH ROW EXECUTE FUNCTION public.refuse()",
+        )
+        .unwrap();
+        assert_eq!(
+            error_of("SELECT count(*) FROM topic.retry_errors('public.bottles_q')"),
+            Some("refused by the test".into())
+        );
     }
 
     #[pg_test]

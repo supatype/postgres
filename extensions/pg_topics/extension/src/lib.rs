@@ -334,6 +334,9 @@ fn topic_worker(worker: &str, filter: &str, work: fn(&str, &str) -> spi::Result<
                 continue;
             }
             match guarded(worker, || in_transaction(|| work(&key.0, &key.1))) {
+                Some(n) if n < 0 => {
+                    retry_after.insert(key.clone(), Instant::now() + Duration::from_secs(1));
+                }
                 Some(n) => {
                     if n > 0 {
                         worked.insert(key.clone(), Instant::now());
@@ -370,11 +373,9 @@ pub extern "C-unwind" fn pg_topics_sync_main(_arg: pg_sys::Datum) {
         "sync worker",
         "sync_enabled",
         |schema_name, topic| {
-            Ok(read_one::<i32>(
-                "SELECT topic.sync_topic($1, $2)",
-                vec![text_arg(schema_name), text_arg(topic)],
-            )?
-            .unwrap_or(0))
+            // A stalled sync commits its stall report and waits 1 s, as after an error.
+            let synced = sync::sync_batch(schema_name, topic, 1000)?;
+            Ok(if synced.stalled { -1 } else { synced.done })
         },
         false,
     )

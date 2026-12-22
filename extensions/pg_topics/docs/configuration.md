@@ -281,7 +281,7 @@ The sync reads the `value` of each record as a JSON object:
 
 A record that does not fit goes to the error table `shop.orders_qe`, with the reason in `error`. Two examples are a value that does not cast to the column type and a missing value for a `NOT NULL` column. The sync goes on with the next record. The record stays in the topic.
 
-Only a data error or a constraint error, SQLSTATE class 22 or 23, sends a record to the error table. Any other error stops the sync at that record, and `topic.health()` shows `ok = false`. The sync tries again each second. So a trigger on the base table that refuses a record must raise a class 22 or 23 error, for example `RAISE EXCEPTION 'bad order' USING ERRCODE = 'check_violation'`.
+Only a data error or a constraint error, SQLSTATE class 22 or 23, sends a record to the error table. Any other error, for example a lock timeout, stops the sync at that record. The records before it are written. `topic.health()` then shows `ok = false`, with `sync_stalled_since`, `sync_stalled_at_offset` and `sync_stalled_error` for that record, and the sync logs a `WARNING`. The sync tries the record again each second. `sync_stalled_since` stays the same while the sync stops at the same record, and all three clear once the record is written. So a trigger on the base table that refuses a record must raise a class 22 or 23 error, for example `RAISE EXCEPTION 'bad order' USING ERRCODE = 'check_violation'`.
 
 Nothing clears the error table. Fix the cause. Then run the failed records again:
 

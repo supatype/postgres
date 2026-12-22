@@ -212,7 +212,7 @@ Version 0.1.2 fixes the partition worker's connect error path so the extension b
 
 Version 0.1.3 adds a tombstone table to each sync, so a record older than a tombstone no longer
 makes the deleted row again. An install at 0.1.2 moves to it through `pg_topics--0.1.2--0.1.3.sql`,
-which adds two functions and replaces `topic.attach`. It makes no table: each sync attached before
+which adds two functions and replaces `topic.attach`. It also adds four `sync_stalled_*` columns to `topic.topic_config` and three to `topic.health()`, which it drops and makes again, so a view on `health()` must be dropped before the update. Run the update right after the restart: until then the sync worker of 0.1.3 finds the 0.1.2 catalogue, logs an error each second and syncs nothing. It makes no table: each sync attached before
 0.1.3 makes its tombstone table `<topic>t` on its next batch. Until then, a tombstone applied
 before the upgrade is not remembered.
 
