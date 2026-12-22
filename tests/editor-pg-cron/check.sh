@@ -54,7 +54,14 @@ for _ in $(seq 1 20); do
 done
 if [ "$runs" -gt 0 ]; then pass "the job ran ($runs runs)"; else fail "the job ran (no runs in 20 seconds)"; fi
 
-got=$(as_editor "SELECT status FROM cron.job_run_details d JOIN cron.job j USING (jobid) WHERE j.jobname = 'editor_cron_probe' ORDER BY runid DESC LIMIT 1" 2>&1) || true
+# The job runs every second, so its newest run can still be in progress: read the newest
+# one that has finished, and give the first run a moment to record its end.
+got=""
+for _ in $(seq 1 10); do
+	got=$(as_editor "SELECT status FROM cron.job_run_details d JOIN cron.job j USING (jobid) WHERE j.jobname = 'editor_cron_probe' AND d.status IN ('succeeded', 'failed') ORDER BY runid DESC LIMIT 1" 2>&1) || true
+	[ -n "$got" ] && break
+	sleep 1
+done
 if [ "$got" = "succeeded" ]; then pass "the editor reads its job's run history"; else fail "the editor reads its job's run history (got [$got])"; fi
 
 as_admin "SELECT cron.schedule('editor_cron_admin_probe', '0 3 * * *', 'SELECT 1')" > /dev/null
