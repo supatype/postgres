@@ -216,6 +216,8 @@ which adds two functions and replaces `topic.attach`. It also adds four `sync_st
 0.1.3 makes its tombstone table `<topic>t` on its next batch. Until then, a tombstone applied
 before the upgrade is not remembered.
 
+Version 0.1.4 changes only the Kafka listener, so the SQL catalogue is unchanged. An install at 0.1.3 moves to it through the no-op upgrade script `pg_topics--0.1.3--0.1.4.sql`. The listener now offers `SaslHandshake` v0, so librdkafka before 2.11.1 can log in. It also refuses `DeleteTopics`, `AlterConfigs`, `IncrementalAlterConfigs` and `CreateTopics` on topics that `supatype push` manages.
+
 ## Remove pg_topics
 
 Warning: removing the extension deletes every offset, consumer group and topic setting. Export any data that you need first.

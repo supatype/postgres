@@ -30,6 +30,7 @@ list of limits.
 |---|---|
 | Java client and tools | `confluentinc/cp-kafka:7.7.1` (Apache Kafka 3.7) |
 | librdkafka | 2.15.1, through `confluent-kafka` for Python 2.15.1 |
+| librdkafka 2.10 | 2.10.1, through `confluent-kafka` for Python 2.10.1 |
 | Confluent JavaScript | `@confluentinc/kafka-javascript` 1.10.1 |
 | kafkajs | 2.2.4 |
 | franz-go | 1.22.1 |
@@ -61,6 +62,11 @@ default.
 
 This covers `confluent-kafka` for Python, Go and .NET, and any other client
 built on librdkafka.
+
+Versions of librdkafka before 2.11.1 log in only when the broker offers
+`SaslHandshake` v0 (librdkafka issue 5130). pg_topics offers v0 and v1, and
+those clients then send v1, so every librdkafka version works. 2.10.1 is in
+the test suite for this reason.
 
 ```python
 from confluent_kafka import Producer, Consumer
@@ -210,6 +216,11 @@ These tools do not work, because pg_topics does not offer their APIs:
 `kafka-acls`, `kafka-reassign-partitions`, `kafka-leader-election`,
 `kafka-delete-records`, `kafka-log-dirs`, `kafka-transactions`,
 `kafka-features` and `kafka-metadata-quorum`.
+
+A Kafka client cannot create topics in the `topics` schema, or delete or
+reconfigure a queue table that `supatype push` made from a `Topic`
+declaration. The broker answers `POLICY_VIOLATION` with a message that says to
+change the declaration and run `supatype push`.
 
 A `kafka-topics --create` with a config other than `retention.ms` and
 `pg_topics.min_durability` fails with `INVALID_CONFIG`, and so does

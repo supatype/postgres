@@ -304,6 +304,14 @@ Topics:
 - `CreateTopics` with `--partitions -1` gives 4 bands. Kafka uses the
   broker default. The band count is 1 to 1024.
 - `CreateTopics` ignores a manual partition assignment and `timeout_ms`.
+- A Kafka client cannot change a topic that Supatype manages. A queue table whose
+  comment starts with `supatype:topic ` (made by `supatype push` from a `Topic`
+  declaration) gets `POLICY_VIOLATION` from `DeleteTopics`, `AlterConfigs` and
+  `IncrementalAlterConfigs`, and `CreateTopics` gets it for any name in the
+  `topics` schema. The message says to change the declaration and run
+  `supatype push`. `supatype push` itself changes these tables through SQL and
+  is not affected. Other topics work as before. `CreatePartitions` is not
+  offered, so the band count of any topic stays fixed.
 - `CreateTopics`, `AlterConfigs` and `IncrementalAlterConfigs` accept only
   `retention.ms` and `pg_topics.min_durability`. Every other config gets
   `INVALID_CONFIG`. So tools that make compacted topics for their own
@@ -384,6 +392,10 @@ Connections and security:
   default 100. An idle connection closes after 600 seconds.
 - A request with an API key or a version that pg_topics does not offer
   closes the connection.
+- `SaslHandshake` v0 is offered because librdkafka before 2.11.1 enables SASL
+  only when the broker lists v0. Every client that offers v0 and v1 sends v1.
+  A client that sends v0 would follow it with an unframed token, which pg_topics
+  does not read, so it closes that connection with a log line that says so.
 - Before the login, only `ApiVersions`, `SaslHandshake` and
   `SaslAuthenticate` are accepted, in frames of at most 64 KiB.
 - There are no JMX metrics. Monitoring is in SQL.
@@ -400,7 +412,7 @@ librdkafka:
 | API | Versions |
 |---|---|
 | `ApiVersions` | 0 to 3 |
-| `SaslHandshake` | 1 |
+| `SaslHandshake` | 0 to 1 |
 | `SaslAuthenticate` | 0 to 2 |
 | `Metadata` | 0 to 12 |
 | `Produce` | 3 to 9 |

@@ -2,7 +2,7 @@ use kafka_protocol::messages::ApiKey;
 
 pub const VERSIONS: [(ApiKey, i16, i16); 24] = [
     (ApiKey::ApiVersions, 0, 3),
-    (ApiKey::SaslHandshake, 1, 1),
+    (ApiKey::SaslHandshake, 0, 1),
     (ApiKey::SaslAuthenticate, 0, 2),
     (ApiKey::Metadata, 0, 12),
     (ApiKey::Produce, 3, 9),
@@ -62,9 +62,12 @@ mod tests {
         assert!(supported(ApiKey::Produce, 9));
         assert!(!supported(ApiKey::Produce, 2));
         assert!(!supported(ApiKey::Produce, 10));
-        assert!(!supported(ApiKey::SaslHandshake, 0));
+        assert!(supported(ApiKey::SaslHandshake, 0));
+        assert!(supported(ApiKey::SaslHandshake, 1));
+        assert!(!supported(ApiKey::SaslHandshake, 2));
         assert!(supported(ApiKey::CreateTopics, 2));
         assert!(!supported(ApiKey::CreateTopics, 1));
         assert!(!supported(ApiKey::DeleteRecords, 0));
+        assert!(!supported(ApiKey::CreatePartitions, 0));
     }
 }

@@ -35,9 +35,18 @@ kill9_pg() {
   kill -9 "$pid" $(pgrep -P "$pid")
 }
 
+# The range overlaps the kernel's ephemeral ports, so a port can be the local end of an outgoing connection
+# of another process: nothing listens on it, a connect to it is refused, and a bind to it fails with
+# EADDRINUSE, which the listener worker does not retry. ss lists a port in use in either role.
+port_in_use() {
+  [ -e "/tmp/.s.PGSQL.$1" ] && return 0
+  (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null && return 0
+  [ -n "$(ss -Htan "( sport = :$1 or dport = :$1 )" 2>/dev/null)" ]
+}
+
 free_port() {
   local port
-  while port=$((20000 + RANDOM % 20000)); [ -e "/tmp/.s.PGSQL.$port" ] || (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; do
+  while port=$((20000 + RANDOM % 20000)); port_in_use "$port"; do
     :
   done
   echo "$port"

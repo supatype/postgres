@@ -12,6 +12,9 @@ java_config alice alice-pw
 for c in node go; do
   docker build -q -t "pg_topics_$c:matrix" "$HERE/clients/$c" >/dev/null 2>&1 || { echo "FAIL  docker build of clients/$c"; exit 1; }
 done
+# librdkafka before 2.11.1 enables SASL only when the broker offers SaslHandshake v0, so 2.10.1 is kept in the
+# matrix next to the current client. Both run the same client.py.
+docker build -q -t pg_topics_python:2.10.1 --build-arg CONFLUENT_KAFKA=2.10.1 "$HERE/clients/python" >/dev/null 2>&1 || { echo "FAIL  docker build of clients/python at 2.10.1"; exit 1; }
 
 in_docker() {
   local name=$1
@@ -20,12 +23,19 @@ in_docker() {
     -e BOOTSTRAP="$BOOTSTRAP_HOST:$KPORT" -e KAFKA_USER=alice -e KAFKA_PASSWORD=alice-pw "$@" 2>&1
 }
 
+python_image() {
+  case $1 in
+    librdkafka-2-10) echo pg_topics_python:2.10.1 ;;
+    *) echo pg_topics_python:2.15.1 ;;
+  esac
+}
+
 produce() {
   case $1 in
     java) seq 0 999 | awk '{ printf "n:%d\tk-%d\t{\"i\": %d}\n", $1, $1, $1 }' |
       in_docker "" -i confluentinc/cp-kafka:7.7.1 kafka-console-producer --bootstrap-server "$BOOTSTRAP_HOST:$KPORT" \
         --topic "$2" --producer.config /w/alice.properties --property parse.key=true --property parse.headers=true ;;
-    librdkafka) in_docker "" -v "$HERE/clients/python:/app:ro" pg_topics_python:2.15.1 \
+    librdkafka | librdkafka-2-10) in_docker "" -v "$HERE/clients/python:/app:ro" "$(python_image "$1")" \
       python /app/client.py produce "$2" 1000 json none k ;;
     confluent | kafkajs) in_docker "" pg_topics_node:matrix node client.js "$1" produce "$2" ;;
     franz-go) in_docker "" pg_topics_go:matrix client produce "$2" ;;
@@ -36,7 +46,7 @@ member() {
   case $1 in
     java) in_docker "$4" confluentinc/cp-kafka:7.7.1 kafka-verifiable-consumer --bootstrap-server "$BOOTSTRAP_HOST:$KPORT" \
       --topic "$2" --group-id "$3" --consumer.config /w/alice.properties --verbose ;;
-    librdkafka) in_docker "$4" -v "$HERE/clients/python:/app:ro" pg_topics_python:2.15.1 python /app/client.py \
+    librdkafka | librdkafka-2-10) in_docker "$4" -v "$HERE/clients/python:/app:ro" "$(python_image "$1")" python /app/client.py \
       member "$2" "$3" "$4" enable.auto.commit=true,enable.auto.offset.store=true,auto.commit.interval.ms=500 ;;
     confluent | kafkajs) in_docker "$4" pg_topics_node:matrix node client.js "$1" member "$2" "$3" "$4" ;;
     franz-go) in_docker "$4" pg_topics_go:matrix client member "$2" "$3" "$4" ;;
@@ -115,7 +125,7 @@ matrix() {
         --consumer.config /w/alice.properties --consumer-property check.crcs=true | grep -c '^{"[ir]": [0-9]*}$' || true)"
 }
 
-for c in java librdkafka confluent kafkajs franz-go; do
+for c in java librdkafka librdkafka-2-10 confluent kafkajs franz-go; do
   before=$fail
   matrix "$c"
   if [ "$c" = kafkajs ] || [ "$c" = franz-go ]; then

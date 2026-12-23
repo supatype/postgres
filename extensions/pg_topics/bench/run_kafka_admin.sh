@@ -254,5 +254,43 @@ chk "DeleteGroups gives the same error class for a nonexistent group and one bob
 chk "bob's forbidden delete left alice's group in place" 1 \
   "$(psql_as postgres "SELECT count(*) FROM topic.topic_groups WHERE group_name = 'alice_priv'")"
 
+# A queue table that supatype push manages carries a supatype:topic comment. A Kafka client that owns it
+# must not delete, reconfigure or shadow it, and the table must stay as push left it.
+psql_as postgres "CREATE SCHEMA topics AUTHORIZATION alice" >/dev/null
+psql_as alice "SELECT topic.create_topic('alice.managed_q', 2)" >/dev/null
+psql_as alice "COMMENT ON TABLE alice.managed_q IS 'supatype:topic {\"key\":\"orderId\"}'" >/dev/null
+psql_as alice "SELECT topic.create_topic('alice.plain_q', 2)" >/dev/null
+
+out=$(kafka_py alice alice-pw delete_topic alice.managed_q)
+echo "RED: alice deletes a managed topic through the AdminClient -- $out"
+chk "DeleteTopics on a managed topic is a POLICY_VIOLATION" "delete_topic POLICY_VIOLATION" "$out"
+chk "the managed topic is still there after the refused delete" 1 \
+  "$(psql_as postgres "SELECT count(*) FROM topic.topic_config WHERE schema_name = 'alice' AND topic = 'managed_q'")"
+
+out=$(kafka_py alice alice-pw legacy_alter alice.managed_q retention.ms=1000 | grep -a "^legacy_alter")
+echo "RED: alice alters a managed topic with AlterConfigs -- $out"
+chk "AlterConfigs on a managed topic is a POLICY_VIOLATION" "legacy_alter POLICY_VIOLATION" "$out"
+out=$(kafka_py alice alice-pw incremental_alter alice.managed_q retention.ms set 1000)
+echo "RED: alice alters a managed topic with IncrementalAlterConfigs -- $out"
+chk "IncrementalAlterConfigs on a managed topic is a POLICY_VIOLATION" "incremental_alter POLICY_VIOLATION" "$out"
+chk "the managed topic's retention is unchanged" "7 days" \
+  "$(psql_as postgres "SELECT retention_interval FROM topic.topic_config WHERE schema_name = 'alice' AND topic = 'managed_q'")"
+
+out=$(kafka_py alice alice-pw create_topic topics.orders_q 2 1)
+echo "RED: alice creates a topic in the managed schema -- $out"
+chk "CreateTopics in the topics schema is a POLICY_VIOLATION" "POLICY_VIOLATION" \
+  "$(grep -o 'POLICY_VIOLATION' <<<"$out" | head -n1)"
+chk "no topic was made in the topics schema" 0 \
+  "$(psql_as postgres "SELECT count(*) FROM topic.topic_config WHERE schema_name = 'topics'")"
+
+out=$(kafka_py bob bob-pw delete_topic alice.managed_q)
+chk "a role that does not own the managed topic still gets the answer for a missing topic" \
+  "$(kafka_py bob bob-pw delete_topic alice.ghost_q)" "$out"
+
+chk "an unmanaged topic is still altered by IncrementalAlterConfigs" "incremental_alter NONE" \
+  "$(kafka_py alice alice-pw incremental_alter alice.plain_q retention.ms set 5000)"
+chk "an unmanaged topic is still deleted by DeleteTopics" "delete_topic NONE" \
+  "$(kafka_py alice alice-pw delete_topic alice.plain_q)"
+
 echo "passed: $pass  failed: $fail"
 [ "$fail" -eq 0 ]

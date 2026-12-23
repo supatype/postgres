@@ -14,8 +14,8 @@ use kafka_protocol::messages::{
     FindCoordinatorRequest, HeartbeatRequest, IncrementalAlterConfigsRequest,
     InitProducerIdRequest, JoinGroupRequest, LeaveGroupRequest, ListGroupsRequest,
     ListOffsetsRequest, MetadataRequest, OffsetCommitRequest, OffsetFetchRequest, ProduceRequest,
-    ResponseHeader, SaslAuthenticateRequest, SaslAuthenticateResponse, SaslHandshakeRequest,
-    SaslHandshakeResponse, SyncGroupRequest,
+    RequestHeader, ResponseHeader, SaslAuthenticateRequest, SaslAuthenticateResponse,
+    SaslHandshakeRequest, SaslHandshakeResponse, SyncGroupRequest,
 };
 use kafka_protocol::protocol::{decode_request_header_from_buffer, Decodable, Encodable, StrBytes};
 use kafka_protocol::ResponseError;
@@ -222,6 +222,26 @@ fn ready(stream: &mut StreamOwned<ServerConnection, Deadlined>) -> io::Result<bo
     }
 }
 
+/// Reads the request header of a frame. After a v0 SaslHandshake the client's next frame is not a
+/// request but the bare PLAIN token, so it has no header to read.
+fn request_header(
+    frame: &mut Bytes,
+    raw_token_next: bool,
+) -> anyhow::Result<(RequestHeader, ApiKey)> {
+    if raw_token_next {
+        bail!(
+            "the client sent SaslHandshake v0, which is followed by an unframed token; pg_topics reads only SaslAuthenticate requests, so the connection is closed"
+        );
+    }
+    if frame.len() < 8 {
+        bail!("a request of {} bytes is too short", frame.len());
+    }
+    let header = decode_request_header_from_buffer(frame)?;
+    let key = ApiKey::try_from(header.request_api_key)
+        .map_err(|_| anyhow!("API key {} is not known", header.request_api_key))?;
+    Ok((header, key))
+}
+
 fn answer(
     stream: &mut impl Write,
     db: &mut postgres::Client,
@@ -245,6 +265,7 @@ fn session(shared: &Arc<Shared>, pending: (Slot, HostSlot), tcp: TcpStream) -> a
     let mut stream = StreamOwned::new(ServerConnection::new(cfg.tls.clone())?, sock);
     let mut pending = Some(pending);
     let mut handshake = false;
+    let mut raw_token_next = false;
     let mut db = None;
     let mut deferred = Deferred::new();
     loop {
@@ -266,12 +287,7 @@ fn session(shared: &Arc<Shared>, pending: (Slot, HostSlot), tcp: TcpStream) -> a
         let Some(mut frame) = read_frame(&mut stream, limit)? else {
             return Ok(());
         };
-        if frame.len() < 8 {
-            bail!("a request of {} bytes is too short", frame.len());
-        }
-        let header = decode_request_header_from_buffer(&mut frame)?;
-        let key = ApiKey::try_from(header.request_api_key)
-            .map_err(|_| anyhow!("API key {} is not known", header.request_api_key))?;
+        let (header, key) = request_header(&mut frame, raw_token_next)?;
         let version = header.request_api_version;
         let id = header.correlation_id;
         if let (true, Some((client, _))) = (key != ApiKey::Produce, db.as_mut()) {
@@ -294,6 +310,7 @@ fn session(shared: &Arc<Shared>, pending: (Slot, HostSlot), tcp: TcpStream) -> a
             (ApiKey::SaslHandshake, None) => {
                 let req = SaslHandshakeRequest::decode(&mut frame, version)?;
                 handshake = req.mechanism.as_str() == "PLAIN";
+                raw_token_next = handshake && version == 0;
                 if !handshake {
                     close = Some(format!(
                         "SASL mechanism {} is not supported",
@@ -622,6 +639,35 @@ mod tests {
         drop(taken);
         assert!(HostSlot::take(&hosts, a).is_some());
         assert!(hosts.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_v0_handshake_is_answered_and_the_raw_token_after_it_is_refused_with_a_reason() {
+        let body = SaslHandshakeResponse::default()
+            .with_mechanisms(vec![StrBytes::from_static_str("PLAIN")]);
+        let out = response(1, ApiKey::SaslHandshake, 0, &body).unwrap();
+        assert_eq!(&out[4..8], &1i32.to_be_bytes());
+        for token in [
+            &b"\0alice\0alice-pw"[..],
+            b"\0a\0b",
+            b"\0\x12\0\x03anything-else",
+        ] {
+            let mut frame = Bytes::copy_from_slice(token);
+            let err = request_header(&mut frame, true).unwrap_err().to_string();
+            assert!(err.contains("SaslHandshake v0"), "{token:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn a_request_after_a_v1_handshake_still_reads_its_header() {
+        let mut frame = BytesMut::new();
+        frame.put_i16(ApiKey::SaslAuthenticate as i16);
+        frame.put_i16(2);
+        frame.put_i32(7);
+        frame.put_i16(-1);
+        frame.put_u8(0);
+        let (header, key) = request_header(&mut frame.freeze(), false).unwrap();
+        assert_eq!((key, header.correlation_id), (ApiKey::SaslAuthenticate, 7));
     }
 
     #[test]
