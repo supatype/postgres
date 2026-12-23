@@ -1,5 +1,12 @@
 # Changelog
 
+## [20.5.1](https://github.com/supatype/postgres/compare/v20.5.0...v20.5.1) (2026-12-23)
+
+
+### Bug Fixes
+
+* **pg_topics:** offer SaslHandshake v0 and refuse Kafka admin changes to Supatype-managed topics ([#245](https://github.com/supatype/postgres/issues/245)) ([a8d8598](https://github.com/supatype/postgres/commit/a8d8598b33b251ac185c72be88830561ffb7f2ff))
+
 ## [20.5.0](https://github.com/supatype/postgres/compare/v20.4.1...v20.5.0) (2026-12-22)
 
 
