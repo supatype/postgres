@@ -1,5 +1,12 @@
 # Changelog
 
+## [20.5.2](https://github.com/supatype/postgres/compare/v20.5.1...v20.5.2) (2026-12-24)
+
+
+### Bug Fixes
+
+* **topics:** let Studio's SQL editor read pg_topics ([#247](https://github.com/supatype/postgres/issues/247)) ([b172b5d](https://github.com/supatype/postgres/commit/b172b5d886395fdb772d6fb6e8986a9f9f1f9712))
+
 ## [20.5.1](https://github.com/supatype/postgres/compare/v20.5.0...v20.5.1) (2026-12-23)
 
 
