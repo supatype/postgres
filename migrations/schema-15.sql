@@ -421,6 +421,65 @@ COMMENT ON FUNCTION extensions.grant_pg_net_access() IS 'Grants access to pg_net
 
 
 --
+-- Name: grant_pg_topics_access(); Type: FUNCTION; Schema: extensions; Owner: -
+--
+
+CREATE FUNCTION extensions.grant_pg_topics_access() RETURNS event_trigger
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'pg_temp'
+    AS $$
+BEGIN
+  IF EXISTS (
+    SELECT
+    FROM pg_event_trigger_ddl_commands() AS ev
+    LEFT JOIN pg_extension AS ext
+    ON ev.classid = 'pg_extension'::regclass AND ev.objid = ext.oid
+    LEFT JOIN pg_namespace AS nsp
+    ON ev.classid = 'pg_namespace'::regclass AND ev.objid = nsp.oid
+    WHERE ext.extname = 'pg_topics' OR nsp.nspname = 'topics'
+  )
+  THEN
+    PERFORM extensions.grant_topics_to_sql_editor();
+  END IF;
+END;
+$$;
+
+
+--
+-- Name: FUNCTION grant_pg_topics_access(); Type: COMMENT; Schema: extensions; Owner: -
+--
+
+COMMENT ON FUNCTION extensions.grant_pg_topics_access() IS 'Grants the SQL editor read access to pg_topics';
+
+
+--
+-- Name: grant_topics_to_sql_editor(); Type: FUNCTION; Schema: extensions; Owner: -
+--
+
+CREATE FUNCTION extensions.grant_topics_to_sql_editor() RETURNS void
+    LANGUAGE plpgsql
+    SET search_path TO 'pg_catalog', 'pg_temp'
+    AS $$
+BEGIN
+  IF NOT EXISTS (SELECT FROM pg_extension WHERE extname = 'pg_topics')
+     OR NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'supatype_sql_editor') THEN
+    RETURN;
+  END IF;
+
+  GRANT USAGE ON SCHEMA topic TO supatype_sql_editor;
+  GRANT SELECT ON topic.topic_config, topic.topic_band_position, topic.consumer_lag TO supatype_sql_editor;
+  GRANT EXECUTE ON FUNCTION topic.health() TO supatype_sql_editor;
+
+  IF EXISTS (SELECT FROM pg_namespace WHERE nspname = 'topics') THEN
+    GRANT USAGE ON SCHEMA topics TO supatype_sql_editor;
+    GRANT SELECT ON ALL TABLES IN SCHEMA topics TO supatype_sql_editor;
+    ALTER DEFAULT PRIVILEGES IN SCHEMA topics GRANT SELECT ON TABLES TO supatype_sql_editor;
+  END IF;
+END;
+$$;
+
+
+--
 -- Name: pgrst_ddl_watch(); Type: FUNCTION; Schema: extensions; Owner: -
 --
 
@@ -863,6 +922,15 @@ CREATE EVENT TRIGGER issue_pg_graphql_access ON ddl_command_end
 CREATE EVENT TRIGGER issue_pg_net_access ON ddl_command_end
          WHEN TAG IN ('CREATE EXTENSION')
    EXECUTE FUNCTION extensions.grant_pg_net_access();
+
+
+--
+-- Name: issue_pg_topics_access; Type: EVENT TRIGGER; Schema: -; Owner: -
+--
+
+CREATE EVENT TRIGGER issue_pg_topics_access ON ddl_command_end
+         WHEN TAG IN ('CREATE EXTENSION', 'CREATE SCHEMA')
+   EXECUTE FUNCTION extensions.grant_pg_topics_access();
 
 
 --

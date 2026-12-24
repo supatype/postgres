@@ -565,6 +565,14 @@ jobs:
           POSTGRES_PASSWORD: testpassword
         run: sh tests/editor-pg-cron/check.sh pg_test supatype_admin
 
+      # Studio's Topics pages read as the SQL editor's login. A push makes pg_topics and schema
+      # topics after the migrations, so this covers the grants in the event trigger that runs when
+      # either is created, and that a push by a role that is not a superuser is not stopped by it.
+      - name: The SQL editor reads what Studio's Topics pages show, and changes none of it
+        env:
+          POSTGRES_PASSWORD: testpassword
+        run: sh tests/editor-topics/check.sh pg_test supatype_admin
+
       # The app MCP's data pool logs in as supatype_mcp_data, which can become authenticated and
       # nothing else (not service_role, which authenticator is a member of).
       - name: The app MCP data login can only become authenticated
@@ -627,6 +635,31 @@ jobs:
             sleep 2
           done
           sh tests/editor-pg-cron/check.sh pg_v2 supatype_admin
+
+      # A cluster whose Topics were pushed before the editor could read them; the migration grants it
+      # on the next start. Take the migration's work away, forget it ran, and restart. The failing
+      # check is also what makes the topics the restart then finds.
+      - name: An existing cluster's SQL editor can read Topics after its next start
+        env:
+          POSTGRES_PASSWORD: testpassword
+        run: |
+          set -euo pipefail
+          docker exec -e PGPASSWORD=testpassword -i pg_v2 \
+            psql -v ON_ERROR_STOP=1 -U supatype_admin -d supatype_admin -tAqc "
+              DROP EVENT TRIGGER issue_pg_topics_access;
+              DROP FUNCTION extensions.grant_pg_topics_access();
+              DROP FUNCTION extensions.grant_topics_to_sql_editor();
+              DELETE FROM supatype_migrations.applied
+               WHERE filename = '20261224190000_sql_editor_pg_topics.sql';" > /dev/null
+          if sh tests/editor-topics/check.sh pg_v2 supatype_admin; then
+            echo "FAIL: the check passed with the grants taken away"; exit 1
+          fi
+          docker restart pg_v2 > /dev/null
+          for i in $(seq 1 90); do
+            docker exec pg_v2 pg_isready -h 127.0.0.1 -U supatype_admin -q 2>/dev/null && break
+            sleep 2
+          done
+          sh tests/editor-topics/check.sh pg_v2 supatype_admin
 
       # A cluster made before SQ5 has none of those grants; the migration adds them on the next
       # start. Take them away, forget the migration ran, and restart.
