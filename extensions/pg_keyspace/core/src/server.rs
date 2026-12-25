@@ -9661,7 +9661,7 @@ mod tests {
     fn before_auth_a_large_command_closes_the_connection() {
         let bulk = format!("*2\r\n$3\r\nGET\r\n${}\r\n", resp::UNAUTH_MAX_BULK_LEN + 1);
         let args = format!("*{}\r\n$4\r\nMGET\r\n", resp::UNAUTH_MAX_ARGS + 1);
-        for (tag, header) in [("unauthbulk", bulk), ("unauthargs", args)] {
+        for (tag, header) in [("bulk", bulk), ("args", args)] {
             // Refused on the header alone, where a login is required.
             let (worker, port) = gate_worker(tag, true);
             let h = header.clone();
