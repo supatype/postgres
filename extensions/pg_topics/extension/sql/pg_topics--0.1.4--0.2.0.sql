@@ -97,11 +97,31 @@ CREATE TABLE topic.scheduled (
 
 CREATE INDEX scheduled_due ON topic.scheduled (schema_name, topic, not_before, id);
 
+-- Delayed publishes that could not be inserted as their publisher, with the error.
+CREATE TABLE topic.scheduled_failed (
+    id           bigint      PRIMARY KEY,
+    schema_name  text        NOT NULL,
+    topic        text        NOT NULL,
+    band         smallint    NOT NULL,
+    key          varchar(40),
+    value        jsonb,
+    headers      jsonb,
+    not_before   timestamptz NOT NULL,
+    published_by name        NOT NULL,
+    error        text        NOT NULL,
+    failed_at    timestamptz NOT NULL DEFAULT now(),
+    FOREIGN KEY (schema_name, topic)
+        REFERENCES topic.topic_config (schema_name, topic) ON DELETE CASCADE
+);
+
+CREATE INDEX scheduled_failed_topic ON topic.scheduled_failed (schema_name, topic);
+
 ALTER TABLE topic.share_groups ENABLE ROW LEVEL SECURITY;
 ALTER TABLE topic.share_positions ENABLE ROW LEVEL SECURITY;
 ALTER TABLE topic.share_records ENABLE ROW LEVEL SECURITY;
 ALTER TABLE topic.share_dead ENABLE ROW LEVEL SECURITY;
 ALTER TABLE topic.scheduled ENABLE ROW LEVEL SECURITY;
+ALTER TABLE topic.scheduled_failed ENABLE ROW LEVEL SECURITY;
 CREATE POLICY owner_reads ON topic.share_groups FOR SELECT
     USING (coalesce(pg_catalog.pg_has_role(current_user, pg_catalog.to_regrole(pg_catalog.quote_ident(owner_role)), 'USAGE'), false));
 -- The subquery reads share_groups under its own policy, so it finds only the caller's groups.
@@ -109,14 +129,25 @@ CREATE POLICY owner_reads ON topic.share_positions FOR SELECT
     USING (EXISTS (SELECT FROM topic.share_groups g WHERE g.group_name = share_positions.group_name));
 CREATE POLICY owner_reads ON topic.share_records FOR SELECT
     USING (EXISTS (SELECT FROM topic.share_groups g WHERE g.group_name = share_records.group_name));
+-- Whether the role has the rights of the owner of the topic's queue table.
+CREATE FUNCTION topic.has_topic_owner(who name, s text, t text) RETURNS boolean
+LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp
+AS $$
+    SELECT coalesce(pg_has_role(who,
+        (SELECT k.relowner FROM pg_class k JOIN pg_namespace n ON n.oid = k.relnamespace
+         WHERE n.nspname = s AND k.relname = t), 'USAGE'), false)
+$$;
+
 -- The owner of the topic reads its dead letters. An owner of a group is one, for as long as it may use
 -- the group on the topic.
 CREATE POLICY owner_reads ON topic.share_dead FOR SELECT
-    USING (coalesce(pg_catalog.pg_has_role(current_user,
-        (SELECT k.relowner FROM pg_catalog.pg_class k JOIN pg_catalog.pg_namespace n ON n.oid = k.relnamespace
-         WHERE n.nspname = share_dead.schema_name AND k.relname = share_dead.topic), 'USAGE'), false));
+    USING (topic.has_topic_owner(current_user, schema_name, topic));
 CREATE POLICY owner_reads ON topic.scheduled FOR SELECT
-    USING (coalesce(pg_catalog.pg_has_role(current_user, pg_catalog.to_regrole(pg_catalog.quote_ident(published_by)), 'USAGE'), false));
+    USING (coalesce(pg_catalog.pg_has_role(current_user, pg_catalog.to_regrole(pg_catalog.quote_ident(published_by)), 'USAGE'), false)
+        OR topic.has_topic_owner(current_user, schema_name, topic));
+CREATE POLICY owner_reads ON topic.scheduled_failed FOR SELECT
+    USING (coalesce(pg_catalog.pg_has_role(current_user, pg_catalog.to_regrole(pg_catalog.quote_ident(published_by)), 'USAGE'), false)
+        OR topic.has_topic_owner(current_user, schema_name, topic));
 -- A delayed publish needs the same rights as an immediate one, and cannot name another publisher.
 CREATE POLICY publisher_inserts ON topic.scheduled FOR INSERT
     WITH CHECK (
@@ -140,11 +171,12 @@ STRICT
 SET search_path TO pg_catalog, pg_temp
 LANGUAGE c AS 'MODULE_PATHNAME', 'share_bury_wrapper';
 
-CREATE FUNCTION topic.move_scheduled(schema_name text, topic text, max_rows int DEFAULT 1000)
-RETURNS int
+CREATE FUNCTION topic.scheduled_insert(schema_name text, topic text, publisher text, bands smallint[], keys text[],
+                                       payloads jsonb[], headers jsonb[])
+RETURNS void
 STRICT
 SET search_path TO pg_catalog, pg_temp
-LANGUAGE c AS 'MODULE_PATHNAME', 'move_scheduled_wrapper';
+LANGUAGE c AS 'MODULE_PATHNAME', 'scheduled_insert_wrapper';
 
 -- The grants on the two functions that are dropped below, such as the SQL editor's on health().
 SELECT pg_catalog.set_config('pg_topics.upgrade_acl', (
@@ -206,7 +238,10 @@ CREATE FUNCTION topic.health() RETURNS TABLE (
     sync_stalled_error text,
     retention_held text,
     share_dead bigint,
-    share_expired bigint
+    share_expired bigint,
+    scheduled_due bigint,
+    scheduled_overdue_age interval,
+    scheduled_failed bigint
 )
 LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp
 AS $$
@@ -225,15 +260,20 @@ AS $$
                AND listener.bound
                AND dd.schema_name IS NULL
                AND NOT syncrep.waiting
-               AND c.sync_stalled_since IS NULL,
+               AND c.sync_stalled_since IS NULL
+               AND due.rows <= current_setting('pg_topics.scheduled_due_limit')::bigint,
            c.sync_stalled_since, c.sync_stalled_at_offset, c.sync_stalled_error, c.retention_held,
-           (SELECT count(*) FROM topic.share_dead d WHERE d.schema_name = c.schema_name AND d.topic = c.topic),
-           (SELECT count(*) FROM topic.share_dead d
-            WHERE d.schema_name = c.schema_name AND d.topic = c.topic AND d.reason = 'retention')
+           dead.letters, dead.expired,
+           due.rows, now() - due.oldest,
+           (SELECT count(*) FROM topic.scheduled_failed f WHERE f.schema_name = c.schema_name AND f.topic = c.topic)
     FROM topic.topic_config c
     LEFT JOIN topic.partition_headroom h ON h.schema_name = c.schema_name AND h.topic = c.topic
     LEFT JOIN duplicates dd ON dd.schema_name = c.schema_name AND dd.topic = c.topic
     CROSS JOIN listener CROSS JOIN syncrep
+    CROSS JOIN LATERAL (SELECT count(*) AS rows, min(x.not_before) AS oldest FROM topic.scheduled x
+                        WHERE x.schema_name = c.schema_name AND x.topic = c.topic AND x.not_before <= now()) due
+    CROSS JOIN LATERAL (SELECT count(*) AS letters, count(*) FILTER (WHERE d.reason = 'retention') AS expired
+                        FROM topic.share_dead d WHERE d.schema_name = c.schema_name AND d.topic = c.topic) dead
 $$;
 
 CREATE OR REPLACE FUNCTION topic.retention_next(schema_name text, topic text) RETURNS text
@@ -323,14 +363,162 @@ BEGIN
 END
 $$;
 
--- A delayed publish commits at the topic's durability tier, as an immediate one does.
+-- Why a publish to the topic is refused now, or NULL: the stamper is behind on it.
+CREATE FUNCTION topic.floor_error(c topic.topic_config) RETURNS text
+LANGUAGE sql VOLATILE SET search_path = pg_catalog, pg_temp
+AS $$
+    SELECT CASE
+        WHEN c.backlog_age > c.max_backlog_age THEN
+            format('topic: %s.%s backlog_age %s is above max_backlog_age %s',
+                   c.schema_name, c.topic, c.backlog_age, c.max_backlog_age)
+        WHEN clock_timestamp() - c.stamped_at > c.max_backlog_age THEN
+            format('topic: the stamper has not run on %s.%s since %s, which is longer than max_backlog_age %s',
+                   c.schema_name, c.topic, c.stamped_at, c.max_backlog_age)
+    END
+$$;
+
+CREATE OR REPLACE FUNCTION topic.publish_floor() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp
+AS $$
+DECLARE
+    c topic.topic_config;
+    refusal text;
+BEGIN
+    SELECT * INTO c FROM topic.topic_config t
+    WHERE t.schema_name = TG_TABLE_SCHEMA AND t.topic = TG_TABLE_NAME;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'topic: %.% has no topic_config row', TG_TABLE_SCHEMA, TG_TABLE_NAME;
+    END IF;
+    refusal := topic.floor_error(c);
+    IF refusal IS NOT NULL THEN
+        RAISE EXCEPTION '%', refusal;
+    END IF;
+    PERFORM topic.raise_synchronous_commit(c.min_durability);
+    RETURN NULL;
+END
+$$;
+
+-- A delayed publish is refused and commits as an immediate one does.
 CREATE FUNCTION topic.scheduled_floor() RETURNS trigger
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp
 AS $$
+DECLARE
+    c topic.topic_config;
+    refusal text;
 BEGIN
-    PERFORM topic.raise_synchronous_commit(c.min_durability) FROM topic.topic_config c
-    WHERE c.schema_name = NEW.schema_name AND c.topic = NEW.topic;
+    SELECT * INTO c FROM topic.topic_config t WHERE t.schema_name = NEW.schema_name AND t.topic = NEW.topic;
+    refusal := topic.floor_error(c);
+    IF refusal IS NOT NULL THEN
+        RAISE EXCEPTION '%', refusal;
+    END IF;
+    PERFORM topic.raise_synchronous_commit(c.min_durability);
     RETURN NEW;
+END
+$$;
+
+-- Publishes these rows of topic.scheduled in not_before order. Each run of one publisher is one
+-- insert, made as that publisher.
+CREATE FUNCTION topic.scheduled_publish(s text, t text, ids bigint[]) RETURNS void
+LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp
+AS $$
+DECLARE
+    run record;
+BEGIN
+    FOR run IN
+        SELECT y.published_by, array_agg(y.band ORDER BY y.n) AS bands, array_agg(y.key::text ORDER BY y.n) AS keys,
+               array_agg(y.value ORDER BY y.n) AS payloads, array_agg(y.headers ORDER BY y.n) AS headers
+        FROM (SELECT z.*, z.n - row_number() OVER (PARTITION BY z.published_by ORDER BY z.n) AS run_of
+              FROM (SELECT x.*, row_number() OVER (ORDER BY x.not_before, x.id) AS n
+                    FROM topic.scheduled x WHERE x.id = ANY (ids)) z) y
+        GROUP BY y.published_by, y.run_of ORDER BY min(y.n)
+    LOOP
+        PERFORM topic.scheduled_insert(s, t, run.published_by, run.bands, run.keys, run.payloads, run.headers);
+    END LOOP;
+END
+$$;
+
+-- Publishes one row, or keeps it in topic.scheduled_failed with the error. An error that can pass by
+-- itself is raised, so the row stays scheduled.
+CREATE FUNCTION topic.scheduled_publish_or_fail(s text, t text, scheduled_id bigint) RETURNS void
+LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp
+AS $$
+BEGIN
+    PERFORM topic.scheduled_publish(s, t, ARRAY[scheduled_id]);
+EXCEPTION WHEN OTHERS THEN
+    -- Serialization, deadlock, disk full, out of memory, too many connections, lock not available,
+    -- server shutdown and I/O errors, or no partition to write to.
+    IF SQLSTATE IN ('40001', '40P01', '53100', '53200', '53300', '55P03', '57P01', '57P02', '57P03', '58030')
+       OR NOT EXISTS (SELECT FROM topic.partition_headroom h
+                      WHERE h.schema_name = s AND h.topic = t AND h.headroom > interval '0')
+       OR (SELECT topic.floor_error(c) FROM topic.topic_config c WHERE c.schema_name = s AND c.topic = t) IS NOT NULL
+    THEN
+        RAISE;
+    END IF;
+    INSERT INTO topic.scheduled_failed
+        (id, schema_name, topic, band, key, value, headers, not_before, published_by, error)
+    SELECT x.id, x.schema_name, x.topic, x.band, x.key, x.value, x.headers, x.not_before, x.published_by, SQLERRM
+    FROM topic.scheduled x WHERE x.id = scheduled_id;
+END
+$$;
+
+-- Moves up to max_rows due delayed publishes of one topic, and returns how many left topic.scheduled.
+-- It moves none while a publish to the topic would be refused.
+CREATE FUNCTION topic.move_scheduled(schema_name text, topic text, max_rows int DEFAULT 1000) RETURNS int
+LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp SET row_security = on
+AS $$
+DECLARE
+    c topic.topic_config;
+    ids bigint[];
+BEGIN
+    SELECT * INTO c FROM topic.topic_config x
+    WHERE x.schema_name = move_scheduled.schema_name AND x.topic = move_scheduled.topic;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'topic.move_scheduled: topic %.% does not exist', move_scheduled.schema_name, move_scheduled.topic;
+    END IF;
+    IF topic.floor_error(c) IS NOT NULL THEN
+        RETURN 0;
+    END IF;
+    SELECT array_agg(d.id) INTO ids FROM (
+        SELECT x.id FROM topic.scheduled x
+        WHERE x.schema_name = c.schema_name AND x.topic = c.topic AND x.not_before <= now()
+        ORDER BY x.not_before, x.id LIMIT max_rows FOR UPDATE SKIP LOCKED) d;
+    IF ids IS NULL THEN
+        RETURN 0;
+    END IF;
+    -- One subtransaction for the whole batch. Only a batch with a bad row is taken apart.
+    BEGIN
+        PERFORM topic.scheduled_publish(c.schema_name, c.topic, ids);
+    EXCEPTION WHEN OTHERS THEN
+        PERFORM topic.scheduled_publish_or_fail(c.schema_name, c.topic, u.id) FROM unnest(ids) u(id);
+    END;
+    DELETE FROM topic.scheduled x WHERE x.id = ANY (ids);
+    RETURN cardinality(ids);
+END
+$$;
+
+-- Cancels a delayed publish, or discards a failed one. For its publisher and the owner of the topic.
+CREATE FUNCTION topic.cancel_scheduled(scheduled_id bigint) RETURNS boolean
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp
+AS $$
+DECLARE
+    found_row record;
+BEGIN
+    SELECT x.schema_name, x.topic, x.published_by INTO found_row FROM (
+        SELECT a.id, a.schema_name, a.topic, a.published_by FROM topic.scheduled a WHERE a.id = scheduled_id
+        UNION ALL
+        SELECT b.id, b.schema_name, b.topic, b.published_by FROM topic.scheduled_failed b WHERE b.id = scheduled_id) x
+    LIMIT 1;
+    IF NOT FOUND OR NOT (
+        coalesce(pg_has_role(topic.caller(), to_regrole(quote_ident(found_row.published_by)), 'USAGE'), false)
+        OR topic.has_topic_owner(topic.caller(), found_row.schema_name, found_row.topic)) THEN
+        RETURN false;
+    END IF;
+    DELETE FROM topic.scheduled a WHERE a.id = scheduled_id;
+    IF FOUND THEN
+        RETURN true;
+    END IF;
+    DELETE FROM topic.scheduled_failed b WHERE b.id = scheduled_id;
+    RETURN FOUND;
 END
 $$;
 
@@ -594,11 +782,11 @@ BEGIN
              JOIN topic.share_positions x
                ON x.schema_name = q.schema_name AND x.topic = q.topic AND x.group_name = g.group_name AND x.band = q.band
              WHERE q.schema_name = s AND q.topic = t AND greatest(x.end_offset, q.oldest_offset) < q.next_offset
-               AND (SELECT count(*) FROM topic.share_records r
-                    WHERE r.schema_name = s AND r.topic = t AND r.group_name = g.group_name AND r.band = q.band)
-                   < g.max_in_flight
              ORDER BY random() LOOP
         EXIT WHEN wanted <= 0;
+        CONTINUE WHEN (SELECT count(*) FROM topic.share_records r
+            WHERE r.schema_name = s AND r.topic = t AND r.group_name = g.group_name AND r.band = b.band)
+            >= g.max_in_flight;
         RETURN QUERY SELECT * FROM topic.share_widen_band(s, t, g, member, b.band, b.next_offset, b.oldest_offset, wanted);
         GET DIAGNOSTICS n = ROW_COUNT;
         wanted := wanted - n;
@@ -822,7 +1010,7 @@ BEGIN
     IF NOT EXISTS (SELECT FROM topic.share_groups x WHERE x.group_name = share_release_member.group_name) THEN
         RETURN 0;
     END IF;
-    g := topic.owned_share_group(share_release_member.group_name);
+    PERFORM topic.owned_share_group(share_release_member.group_name);
     FOR q IN SELECT DISTINCT x.schema_name, x.topic FROM topic.share_records x
              WHERE x.group_name = share_release_member.group_name
                AND x.member_id = share_release_member.member_id AND x.state = 'acquired'
@@ -1086,9 +1274,10 @@ SELECT pg_catalog.pg_extension_config_dump('topic.share_positions', '');
 SELECT pg_catalog.pg_extension_config_dump('topic.share_records', '');
 SELECT pg_catalog.pg_extension_config_dump('topic.share_dead', '');
 SELECT pg_catalog.pg_extension_config_dump('topic.scheduled', '');
+SELECT pg_catalog.pg_extension_config_dump('topic.scheduled_failed', '');
 SELECT pg_catalog.pg_extension_config_dump('topic.scheduled_id_seq', '');
-GRANT SELECT ON topic.share_groups, topic.share_positions, topic.share_records, topic.share_dead, topic.scheduled
-    TO PUBLIC;
+GRANT SELECT ON topic.share_groups, topic.share_positions, topic.share_records, topic.share_dead, topic.scheduled,
+    topic.scheduled_failed TO PUBLIC;
 GRANT INSERT (schema_name, topic, band, key, value, headers, not_before) ON topic.scheduled TO PUBLIC;
 GRANT SELECT ON topic.share_backlog TO pg_monitor;
 REVOKE EXECUTE ON FUNCTION topic.owned_share_group(text) FROM PUBLIC;
@@ -1116,6 +1305,10 @@ REVOKE EXECUTE ON FUNCTION topic.share_hold(text, text, regclass, timestamptz) F
 REVOKE EXECUTE ON FUNCTION topic.share_bury(text, text, text, smallint, bigint[], int[], text) FROM PUBLIC;
 REVOKE EXECUTE ON FUNCTION topic.partition_highest(text, text, oid) FROM PUBLIC;
 REVOKE EXECUTE ON FUNCTION topic.move_scheduled(text, text, int) FROM PUBLIC;
+REVOKE EXECUTE ON FUNCTION topic.floor_error(topic.topic_config) FROM PUBLIC;
+REVOKE EXECUTE ON FUNCTION topic.scheduled_publish(text, text, bigint[]) FROM PUBLIC;
+REVOKE EXECUTE ON FUNCTION topic.scheduled_publish_or_fail(text, text, bigint) FROM PUBLIC;
+REVOKE EXECUTE ON FUNCTION topic.scheduled_insert(text, text, text, smallint[], text[], jsonb[], jsonb[]) FROM PUBLIC;
 
 REVOKE EXECUTE ON FUNCTION topic.publish(text, jsonb, text, jsonb, timestamptz), topic.health() FROM PUBLIC;
 DO $$

@@ -30,6 +30,12 @@ Only a superuser can change these settings.
 | `pg_topics.group_min_session_ms` | `6000` | Reload | The shortest session timeout that a consumer group member may ask for. |
 | `pg_topics.group_max_session_ms` | `1800000` | Reload | The longest session timeout that a consumer group member may ask for. |
 | `pg_topics.group_initial_rebalance_delay_ms` | `3000` | Reload | How long the first join window of a new or empty group stays open. |
+| `pg_topics.scheduled_batch_per_topic` | `500` | Reload | The most due [delayed publishes](sql.md#delayed-publish) of one topic that a stamper moves in one tick. |
+| `pg_topics.scheduled_batch_total` | `2000` | Reload | The most due delayed publishes that a stamper moves in one tick, for all topics. Topics take turns. |
+| `pg_topics.scheduled_due_limit` | `10000` | Reload | The most due delayed publishes of a topic before `topic.health()` reports `ok = false`. |
+
+A larger batch setting drains a burst of delayed publishes faster, and makes
+each stamper tick longer, so other records wait longer for their offsets.
 
 To reload, edit the file and run `SELECT pg_reload_conf();`.
 
@@ -132,6 +138,8 @@ Each topic has a `max_backlog_age`. The default is 60 seconds and the minimum is
 - The stamper has not run on the topic for this long.
 
 The error text starts with `topic: <schema>.<table> backlog_age` or `topic: the stamper has not run on`.
+
+A delayed publish is refused in the same two cases.
 
 This limit stops a stuck stamper from filling the disk. A Kafka producer gets `UNKNOWN_SERVER_ERROR` for these batches.
 

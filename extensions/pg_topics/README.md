@@ -32,6 +32,7 @@ of records a second, or Kafka transactions, use Kafka.
 | A share group does not keep order | A topic that needs order uses an ordinary group. Share groups are SQL only: a Kafka client cannot join one yet. |
 | A share group holds at most `max_in_flight` unfinished records on each band | 2,000 by default. |
 | An unfinished job holds retention | The partition stays on disk until the share group finishes the record, or for the group's `max_hold` (7 days by default). |
+| A delayed publish is for SQL only | It is inserted when it is due, as the role that published it. A burst drains at about 11,000 rows a second on the test machine, see [Delayed publishes are late](docs/operations.md#delayed-publishes-are-late). |
 | A share group member has the rights of the topic owner | It must be a member of the group's owner, which must be a member of the topic's owner. |
 
 Warning: a Kafka user must use the full topic name. A producer aimed at a topic
@@ -192,15 +193,16 @@ PostgreSQL 17.11 and a release build of pg_topics.
 
 | Test | 1 consumer | 8 consumers | 32 consumers |
 |---|---:|---:|---:|
-| Batch 1, records/s | 88 | 603 | 579 |
-| Batch 10, records/s | 1,439 | 6,610 | 2,271 |
-| SQL publish on the same run, `durable`, records/s | 292 | 1,730 | 6,544 |
+| Batch 1, records/s | 258 | 1,362 | 407 |
+| Batch 10, records/s | 1,678 | 11,377 | 2,766 |
+| SQL publish on the same run, `durable`, records/s | 556 | 3,785 | 6,492 |
 
-A consumer holds the window of a band until it commits, so a topic serves
-about one acquire or ack for each band at a time. With more consumers than
-bands, many acquires return no record although records wait, and the extra
-calls cost CPU. Use a larger batch, or more bands, and wait before you ask
-again after an empty result.
+Runs on this machine differ by a third or more, so read the table as a size,
+not as a limit. New records enter the window of a band from one acquire at a
+time. An ack does not wait for that. With many more consumers than bands, many
+acquires return no record although records wait, and the extra calls cost CPU.
+Use a larger batch, or more bands, and wait before you ask again after an empty
+result.
 
 ### Run the benchmarks
 

@@ -25,6 +25,9 @@ It returns one row for each topic in the database. Poll it from the tool that al
 | `retention_held` | The share group that keeps a partition past retention, how many records it has not finished, and when they become dead letters (`max_hold`). NULL while retention is not held. |
 | `share_dead` | Dead letters of the topic's share groups |
 | `share_expired` | The dead letters among them that retention took after `max_hold`. Alert when it grows. |
+| `scheduled_due` | [Delayed publishes](sql.md#delayed-publish) of the topic that are due and not yet moved |
+| `scheduled_overdue_age` | How long ago the oldest of those fell due. NULL when none is due. |
+| `scheduled_failed` | Delayed publishes that could not be inserted. See `topic.scheduled_failed`. Alert when it grows. |
 
 `ok` is false when any of these is true:
 
@@ -35,6 +38,7 @@ It returns one row for each topic in the database. Poll it from the tool that al
 - Any connection waits on `SyncRep`.
 - The queue table is gone.
 - The sync is stopped at a record (`sync_stalled_since` is set).
+- `scheduled_due` is above `pg_topics.scheduled_due_limit`.
 
 Only members of `pg_monitor` can run `health()` and read the views below. Give your monitoring role that membership:
 
@@ -131,6 +135,35 @@ The stamper gives out offsets for every topic in the database, one topic after a
    [Tune](tuning.md#the-stamper).
 
 When `backlog_age` passes `max_backlog_age`, new publishes fail. This stops the disk from getting full. Records that were already committed are safe.
+
+### Delayed publishes are late
+
+`scheduled_due` and `scheduled_overdue_age` in `topic.health()` show the
+backlog. The stamper moves at most `pg_topics.scheduled_batch_total` due rows
+in one tick, and at most `pg_topics.scheduled_batch_per_topic` of one topic,
+so topics with due rows take turns. It moves none of a topic while a publish to
+that topic would be refused, see [the backlog](#the-backlog-grows).
+
+This is what `bash bench/run_scheduled_burst.sh` measured on 25 December 2026
+with the default settings. 1,000,000 rows fell due at the same instant,
+700,000 on one topic and 100,000 on each of three others, on an Intel Core
+i7-12700H with 20 threads, 31 GiB of RAM, Windows WSL2 with kernel 5.15,
+PostgreSQL 17.11 and a release build of pg_topics. Another topic took 200
+publishes a second from 4 connections.
+
+| Measure | Result |
+|---|---|
+| Time to drain all rows | 85 to 94 s in six runs, 10,700 to 11,700 rows/s |
+| Each of the three small topics empty | after 19 to 23 s |
+| The large topic empty | after all the others, at the drain time above |
+| Publish to the other topic before the burst, send to commit | p50 2.3 ms, p99 5.1 ms, max 7.7 ms |
+| The same during the burst | p50 2.4 ms, p99 37 ms, max 218 ms |
+
+During the burst commits are slower at times, and a publisher that sends at a
+fixed rate on few connections falls behind. Counted from the time each publish
+was due to start, the same run had a p99 of 1.1 s and a maximum of 1.8 s. In
+four earlier runs that figure was between 14 ms and 1.0 s. With the default
+`max_wal_size` a burst of this size starts checkpoints while it drains.
 
 ### Retention does not drop old partitions
 

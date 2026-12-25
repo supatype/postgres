@@ -1,5 +1,6 @@
 //! The parts of share groups and delayed publish that read or write a tenant table from a worker
-//! or a definer function. Each does so as the table owner, inside a security-restricted operation.
+//! or a definer function. Each does so as the table owner or the publisher, inside a
+//! security-restricted operation.
 //! The rest of share groups is SQL, in sql/pg_topics.sql.
 
 use std::collections::HashMap;
@@ -9,7 +10,7 @@ use pgrx::datum::JsonB;
 use pgrx::prelude::*;
 use pgrx::spi::{self, quote_qualified_identifier};
 
-use crate::{arg, as_owner, guarded, in_transaction, text_arg, topic_owner};
+use crate::{arg, as_role, guarded, in_transaction, text_arg, topic_owner};
 
 fn owner_of(function: &str, schema_name: &str, topic: &str) -> spi::Result<pg_sys::Oid> {
     match topic_owner(schema_name, topic)? {
@@ -32,7 +33,7 @@ fn partition_highest(
         &[arg(partition, PgBuiltInOids::OIDOID.oid())],
     )?
     .unwrap_or_default();
-    let rows = as_owner(owner, || {
+    let rows = as_role(owner, || {
         Spi::connect(|client| {
             client
                 .select(
@@ -73,7 +74,7 @@ fn read_dead(
     offsets: Vec<i64>,
     delivery_counts: Vec<i32>,
 ) -> spi::Result<Vec<Dead>> {
-    as_owner(owner, || {
+    as_role(owner, || {
         Spi::connect(|client| {
             client
                 .select(
@@ -147,101 +148,57 @@ fn share_bury(
     Ok(())
 }
 
-struct Due {
-    band: i16,
-    key: Option<String>,
-    value: Option<JsonB>,
-    headers: Option<JsonB>,
-    publisher: String,
-}
-
-fn take_due(schema_name: &str, topic: &str, max_rows: i32) -> spi::Result<Vec<Due>> {
-    Spi::connect_mut(|client| {
-        client
-            .update(
-                "WITH due AS MATERIALIZED (
-                     SELECT id FROM topic.scheduled
-                     WHERE schema_name = $1 AND topic = $2 AND not_before <= now()
-                     ORDER BY not_before, id LIMIT $3 FOR UPDATE SKIP LOCKED),
-                 moved AS (
-                     DELETE FROM topic.scheduled s USING due WHERE s.id = due.id RETURNING s.*)
-                 SELECT band, key::text, value, headers, published_by::text FROM moved
-                 ORDER BY not_before, id",
-                None,
-                &[
-                    text_arg(schema_name),
-                    text_arg(topic),
-                    arg(max_rows, PgBuiltInOids::INT4OID.oid()),
-                ],
-            )?
-            .map(|row| {
-                Ok(Due {
-                    band: row.get(1)?.unwrap_or_default(),
-                    key: row.get(2)?,
-                    value: row.get(3)?,
-                    headers: row.get(4)?,
-                    publisher: row.get(5)?.unwrap_or_default(),
-                })
-            })
-            .collect()
+/// Inserts delayed publishes of one publisher into the topic, in array order, as that role: its
+/// privileges, the row level security checks and `current_user` in triggers are those of an immediate
+/// publish. The operation is security restricted, so tenant code cannot leave the role.
+#[pg_extern]
+#[search_path(pg_catalog, pg_temp)]
+fn scheduled_insert(
+    schema_name: &str,
+    topic: &str,
+    publisher: &str,
+    bands: Vec<i16>,
+    keys: Vec<Option<String>>,
+    payloads: Vec<Option<JsonB>>,
+    headers: Vec<Option<JsonB>>,
+) -> spi::Result<()> {
+    let Some(role) = Spi::get_one_with_args::<pg_sys::Oid>(
+        "SELECT pg_catalog.to_regrole(pg_catalog.quote_ident($1))::oid",
+        &[text_arg(publisher)],
+    )?
+    else {
+        error!("topic: role {publisher} does not exist");
+    };
+    let queue = quote_qualified_identifier(schema_name, topic);
+    as_role(role, || {
+        Spi::run_with_args(
+            &format!(
+                "INSERT INTO {queue} (band, key, value, headers)
+                 SELECT * FROM unnest($1, $2, $3, $4)"
+            ),
+            &[
+                arg(bands, PgBuiltInOids::INT2ARRAYOID.oid()),
+                arg(keys, PgBuiltInOids::TEXTARRAYOID.oid()),
+                arg(payloads, PgBuiltInOids::JSONBARRAYOID.oid()),
+                arg(headers, PgBuiltInOids::JSONBARRAYOID.oid()),
+            ],
+        )
     })
 }
 
-/// Moves the delayed publishes that are due into the topic, in `not_before` order.
-///
-/// The table owner inserts, and then sets `published_by` back to the publisher: the queue's insert
-/// trigger refuses a row that names another role, and inserting as the publisher would run tenant
-/// triggers with the publisher's rights.
-#[pg_extern]
-#[search_path(pg_catalog, pg_temp)]
-fn move_scheduled(
-    schema_name: &str,
-    topic: &str,
-    max_rows: default!(i32, 1000),
-) -> spi::Result<i32> {
-    let owner = owner_of("topic.move_scheduled", schema_name, topic)?;
-    let queue = quote_qualified_identifier(schema_name, topic);
-    let due = take_due(schema_name, topic, max_rows)?;
-    let moved = due.len() as i32;
-    as_owner(owner, || -> spi::Result<()> {
-        for row in due {
-            let (published_at, seq) = Spi::get_two_with_args::<TimestampWithTimeZone, i64>(
-                &format!(
-                    "INSERT INTO {queue} (band, key, value, headers) VALUES ($1, $2, $3, $4)
-                     RETURNING published_at, seq"
-                ),
-                &[
-                    arg(row.band, PgBuiltInOids::INT2OID.oid()),
-                    arg(row.key, PgBuiltInOids::TEXTOID.oid()),
-                    arg(row.value, PgBuiltInOids::JSONBOID.oid()),
-                    arg(row.headers, PgBuiltInOids::JSONBOID.oid()),
-                ],
-            )?;
-            Spi::run_with_args(
-                &format!(
-                    "UPDATE {queue} SET published_by = $1 WHERE published_at = $2 AND seq = $3"
-                ),
-                &[
-                    text_arg(&row.publisher),
-                    arg(published_at, PgBuiltInOids::TIMESTAMPTZOID.oid()),
-                    arg(seq, PgBuiltInOids::INT8OID.oid()),
-                ],
-            )?;
-        }
-        Ok(())
-    })?;
-    Ok(moved)
-}
+pub(crate) type Topic = (String, String);
 
-/// The topics that have a delayed publish due, among the ones `filter` selects.
-pub(crate) fn due_topics(filter: &str) -> spi::Result<Vec<(String, String)>> {
+/// The topics that have a delayed publish due, among the ones `filter` selects, by name. Each is one
+/// probe of the index on `not_before`.
+pub(crate) fn due_topics(filter: &str) -> spi::Result<Vec<Topic>> {
     Spi::connect(|client| {
         client
             .select(
                 &format!(
                     "SELECT schema_name, topic FROM topic.topic_config c
-                     WHERE {filter} AND EXISTS (SELECT FROM topic.scheduled s
-                         WHERE s.schema_name = c.schema_name AND s.topic = c.topic AND s.not_before <= now())"
+                     WHERE {filter} AND (SELECT min(s.not_before) FROM topic.scheduled s
+                         WHERE s.schema_name = c.schema_name AND s.topic = c.topic) <= now()
+                     ORDER BY schema_name, topic"
                 ),
                 None,
                 &[],
@@ -256,34 +213,72 @@ pub(crate) fn due_topics(filter: &str) -> spi::Result<Vec<(String, String)>> {
     })
 }
 
-pub(crate) fn move_due(schema_name: &str, topic: &str) -> i32 {
-    in_transaction(|| move_scheduled(schema_name, topic, 1000))
-}
-
-/// What a stamper does before it stamps: each topic with a due delayed publish moves its rows in a
-/// transaction of its own, so a failing one never aborts stamping. Returns the topics that got rows.
-pub(crate) fn move_all_due(
-    worker: &str,
-    filter: &str,
-    retry_after: &mut HashMap<(String, String), Instant>,
-) -> Vec<(String, String)> {
-    let due = guarded(worker, || in_transaction(|| due_topics(filter))).unwrap_or_default();
+/// One tick of the mover. The topics of `due`, which is sorted by name, take turns: the tick starts
+/// after the topic that the last one ended with, gives each at most `per_topic` rows and all of them
+/// together at most `total`. `move_rows` returns how many rows it moved, or None when it failed.
+/// Returns the topics that got rows.
+pub(crate) fn drain(
+    due: &[Topic],
+    last: &mut Option<Topic>,
+    per_topic: i32,
+    total: i32,
+    mut move_rows: impl FnMut(&Topic, i32) -> Option<i32>,
+) -> Vec<Topic> {
+    let start = due.partition_point(|topic| Some(topic) <= last.as_ref());
+    let mut left = total;
     let mut moved = Vec::new();
-    for key in due {
-        if retry_after.get(&key).is_some_and(|at| Instant::now() < *at) {
-            continue;
+    for topic in due.iter().cycle().skip(start).take(due.len()) {
+        if left <= 0 {
+            break;
         }
-        match guarded(worker, || move_due(&key.0, &key.1)) {
-            Some(_) => {
-                retry_after.remove(&key);
-                moved.push(key);
-            }
-            None => {
-                retry_after.insert(key, Instant::now() + Duration::from_secs(1));
-            }
+        let rows = move_rows(topic, per_topic.min(left)).unwrap_or(0);
+        if rows > 0 {
+            left -= rows;
+            moved.push(topic.clone());
         }
+        *last = Some(topic.clone());
     }
     moved
+}
+
+/// What a stamper keeps between the ticks of its mover.
+#[derive(Default)]
+pub(crate) struct Mover {
+    retry_after: HashMap<Topic, Instant>,
+    last: Option<Topic>,
+}
+
+impl Mover {
+    /// What a stamper does before it stamps: it moves due delayed publishes, each topic in a
+    /// transaction of its own, so a failing one never aborts stamping. Returns the topics that got
+    /// rows.
+    pub(crate) fn tick(&mut self, worker: &str, filter: &str) -> Vec<Topic> {
+        let mut due = guarded(worker, || in_transaction(|| due_topics(filter))).unwrap_or_default();
+        let now = Instant::now();
+        self.retry_after.retain(|_, at| now < *at);
+        due.retain(|topic| !self.retry_after.contains_key(topic));
+        let retry_after = &mut self.retry_after;
+        let (per_topic, total) = crate::scheduled_batches();
+        drain(&due, &mut self.last, per_topic, total, |topic, limit| {
+            let rows = guarded(worker, || in_transaction(|| move_topic(topic, limit)));
+            if rows.is_none() {
+                retry_after.insert(topic.clone(), Instant::now() + Duration::from_secs(1));
+            }
+            rows
+        })
+    }
+}
+
+fn move_topic(topic: &Topic, limit: i32) -> spi::Result<i32> {
+    let moved = Spi::get_one_with_args::<i32>(
+        "SELECT topic.move_scheduled($1, $2, $3)",
+        &[
+            text_arg(&topic.0),
+            text_arg(&topic.1),
+            arg(limit, PgBuiltInOids::INT4OID.oid()),
+        ],
+    )?;
+    Ok(moved.unwrap_or_default())
 }
 
 #[cfg(any(test, feature = "pg_test"))]
@@ -1059,5 +1054,304 @@ mod tests {
             "share group \"Mail jobs\" holds 3 unfinished records past retention"
         );
         assert_eq!(rows("share_dead"), 0);
+    }
+
+    /// The tenant `pgt_d` with the topic `pgt_d.j_q` and the publisher `pgt_d_pub`.
+    fn publisher_topic() {
+        tenant("pgt_d");
+        Spi::run(
+            "CREATE ROLE pgt_d_pub;
+             GRANT USAGE ON SCHEMA pgt_d TO pgt_d_pub;
+             SET LOCAL ROLE pgt_d;
+             SELECT topic.create_topic('pgt_d.j_q', 1);
+             SELECT topic.grant_publish('pgt_d.j_q', 'pgt_d_pub');
+             RESET ROLE",
+        )
+        .unwrap();
+    }
+
+    /// Delayed publishes by `role`, one for each key, all due at once after the call.
+    fn schedule(role: &str, topic: &str, keys: &[&str]) {
+        Spi::run(&format!("SET LOCAL ROLE {role}")).unwrap();
+        for key in keys {
+            Spi::run(&format!(
+                "SELECT topic.publish('{topic}', '{{}}', '{key}', not_before => now() + interval '1 hour')"
+            ))
+            .unwrap();
+        }
+        Spi::run("RESET ROLE; UPDATE topic.scheduled SET not_before = now()").unwrap();
+    }
+
+    fn moved(schema: &str, table: &str) -> Option<i32> {
+        one::<i32>(&format!(
+            "SELECT topic.move_scheduled('{schema}', '{table}')"
+        ))
+    }
+
+    fn keys(table: &str) -> String {
+        one::<String>(&format!(
+            "SELECT coalesce(string_agg(key, ',' ORDER BY seq), '') FROM {table}"
+        ))
+        .unwrap_or_default()
+    }
+
+    fn failed() -> String {
+        one::<String>(
+            "SELECT coalesce(string_agg(key || '|' || published_by || '|' || error, ';' ORDER BY id), '')
+             FROM topic.scheduled_failed",
+        )
+        .unwrap_or_default()
+    }
+
+    #[pg_test]
+    fn scheduled_row_is_inserted_as_its_publisher() {
+        publisher_topic();
+        Spi::run(
+            "CREATE FUNCTION pgt_d.who() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN NEW.headers := to_jsonb(current_user::text); RETURN NEW; END $$;
+             CREATE TRIGGER who BEFORE INSERT ON pgt_d.j_q FOR EACH ROW EXECUTE FUNCTION pgt_d.who();
+             ALTER TABLE pgt_d.j_q ENABLE ROW LEVEL SECURITY;
+             CREATE POLICY only_ok ON pgt_d.j_q TO pgt_d_pub WITH CHECK (key LIKE 'ok%')",
+        )
+        .unwrap();
+        schedule("pgt_d_pub", "pgt_d.j_q", &["ok1", "bad", "ok2"]);
+        assert_eq!(moved("pgt_d", "j_q"), Some(3));
+        assert_eq!(keys("pgt_d.j_q"), "ok1,ok2");
+        assert_eq!(
+            one::<String>(
+                "SELECT string_agg(published_by || ':' || (headers #>> '{}'), ',') FROM pgt_d.j_q"
+            ),
+            Some("pgt_d_pub:pgt_d_pub,pgt_d_pub:pgt_d_pub".into())
+        );
+        let failure = failed();
+        assert!(
+            failure.starts_with("bad|pgt_d_pub|") && failure.contains("row-level security"),
+            "{failure}"
+        );
+    }
+
+    #[pg_test]
+    fn scheduled_row_of_a_revoked_publisher_is_not_inserted() {
+        publisher_topic();
+        schedule("pgt_d_pub", "pgt_d.j_q", &["a"]);
+        Spi::run("REVOKE INSERT ON pgt_d.j_q FROM pgt_d_pub; REVOKE INSERT (band, key, value, headers) ON pgt_d.j_q FROM pgt_d_pub")
+            .unwrap();
+        assert_eq!(moved("pgt_d", "j_q"), Some(1));
+        assert_eq!(keys("pgt_d.j_q"), "");
+        assert!(failed().contains("permission denied"), "{}", failed());
+        assert_eq!(rows("scheduled"), 0);
+    }
+
+    #[pg_test]
+    fn scheduled_row_that_fails_does_not_block_the_topic() {
+        publisher_topic();
+        Spi::run(
+            "CREATE FUNCTION pgt_d.check_key() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN IF NEW.key = 'bad' THEN RAISE 'no bad keys'; END IF; RETURN NEW; END $$;
+             CREATE TRIGGER check_key BEFORE INSERT ON pgt_d.j_q FOR EACH ROW EXECUTE FUNCTION pgt_d.check_key()",
+        )
+        .unwrap();
+        schedule("pgt_d_pub", "pgt_d.j_q", &["a", "bad", "c"]);
+        assert_eq!(moved("pgt_d", "j_q"), Some(3));
+        assert_eq!(keys("pgt_d.j_q"), "a,c");
+        assert_eq!(failed(), "bad|pgt_d_pub|no bad keys");
+        assert_eq!(
+            one::<bool>("SELECT not_before <= failed_at FROM topic.scheduled_failed"),
+            Some(true)
+        );
+        assert_eq!(
+            one::<i64>("SELECT scheduled_failed FROM topic.health() WHERE topic = 'j_q'"),
+            Some(1)
+        );
+    }
+
+    /// A trigger on `pgt_d.j_q` that raises `raise` for the key `bad`.
+    fn refuse_bad(raise: &str) {
+        Spi::run(&format!(
+            "CREATE FUNCTION pgt_d.refuse() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN IF NEW.key = 'bad' THEN {raise}; END IF; RETURN NEW; END $$;
+             CREATE TRIGGER refuse BEFORE INSERT ON pgt_d.j_q FOR EACH ROW EXECUTE FUNCTION pgt_d.refuse()"
+        ))
+        .unwrap();
+    }
+
+    fn assert_bad_row_fails_alone(raise: &str) {
+        publisher_topic();
+        refuse_bad(raise);
+        schedule("pgt_d_pub", "pgt_d.j_q", &["a", "bad", "c"]);
+        assert_eq!(moved("pgt_d", "j_q"), Some(3));
+        assert_eq!(keys("pgt_d.j_q"), "a,c");
+        assert!(failed().starts_with("bad|"), "{}", failed());
+    }
+
+    #[pg_test]
+    fn scheduled_row_with_a_lasting_error_of_a_retry_class_fails_alone() {
+        assert_bad_row_fails_alone("RAISE EXCEPTION 'never ready' USING ERRCODE = '55000'");
+    }
+
+    #[pg_test]
+    fn scheduled_row_with_the_text_of_a_missing_partition_fails_alone() {
+        assert_bad_row_fails_alone(
+            "RAISE EXCEPTION 'no partition of relation here' USING ERRCODE = '23514'",
+        );
+    }
+
+    #[pg_test]
+    fn scheduled_row_stays_while_the_topic_has_no_partition() {
+        publisher_topic();
+        schedule("pgt_d_pub", "pgt_d.j_q", &["a"]);
+        Spi::run(
+            "DO $$ DECLARE p regclass; BEGIN
+               FOR p IN SELECT inhrelid::regclass FROM pg_inherits WHERE inhparent = 'pgt_d.j_q'::regclass LOOP
+                 EXECUTE format('DROP TABLE %s', p);
+               END LOOP;
+             END $$",
+        )
+        .unwrap();
+        let error = error_of("SELECT topic.move_scheduled('pgt_d', 'j_q')").unwrap_or_default();
+        assert!(error.contains("no partition of relation"), "{error}");
+        assert_eq!([rows("scheduled"), rows("scheduled_failed")], [1, 0]);
+    }
+
+    #[pg_test]
+    fn scheduled_row_stays_after_an_error_that_will_pass() {
+        publisher_topic();
+        Spi::run(
+            "CREATE FUNCTION pgt_d.retry() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN RAISE EXCEPTION 'try again' USING ERRCODE = '40001'; END $$;
+             CREATE TRIGGER retry BEFORE INSERT ON pgt_d.j_q FOR EACH ROW EXECUTE FUNCTION pgt_d.retry()",
+        )
+        .unwrap();
+        schedule("pgt_d_pub", "pgt_d.j_q", &["a"]);
+        let error = error_of("SELECT topic.move_scheduled('pgt_d', 'j_q')");
+        assert!(error.as_deref().is_some_and(|e| e.contains("try again")));
+        assert_eq!((rows("scheduled"), failed()), (1, String::new()));
+    }
+
+    #[pg_test]
+    fn scheduled_publish_is_held_back_like_an_immediate_one() {
+        publisher_topic();
+        schedule("pgt_d_pub", "pgt_d.j_q", &["a"]);
+        Spi::run("UPDATE topic.topic_config SET backlog_age = interval '1 hour'").unwrap();
+        assert_eq!(moved("pgt_d", "j_q"), Some(0));
+        assert_eq!((rows("scheduled"), keys("pgt_d.j_q")), (1, String::new()));
+        let publish = error_of(
+            "SELECT topic.publish('pgt_d.j_q', '{}', not_before => now() + interval '1 hour')",
+        );
+        assert!(
+            publish
+                .as_deref()
+                .is_some_and(|e| e.contains("max_backlog_age")),
+            "{publish:?}"
+        );
+        Spi::run("UPDATE topic.topic_config SET backlog_age = '0'").unwrap();
+        assert_eq!(moved("pgt_d", "j_q"), Some(1));
+    }
+
+    #[pg_test]
+    fn scheduled_publish_is_cancelled_by_its_publisher_or_the_topic_owner() {
+        publisher_topic();
+        Spi::run("CREATE ROLE pgt_d_other").unwrap();
+        schedule("pgt_d_pub", "pgt_d.j_q", &["a", "b", "c"]);
+        let id = |key: &str| {
+            one::<i64>(&format!(
+                "SELECT id FROM topic.scheduled WHERE key = '{key}'"
+            ))
+            .unwrap()
+        };
+        let (a, b, c) = (id("a"), id("b"), id("c"));
+        let cancel = |role: &str, id: i64| {
+            Spi::run(&format!("SET LOCAL ROLE {role}")).unwrap();
+            let done = one::<bool>(&format!("SELECT topic.cancel_scheduled({id})"));
+            Spi::run("RESET ROLE").unwrap();
+            done
+        };
+        assert_eq!(cancel("pgt_d_other", a), Some(false));
+        assert_eq!(cancel("pgt_d_pub", a), Some(true));
+        Spi::run("SET LOCAL ROLE pgt_d").unwrap();
+        let seen = rows("scheduled");
+        Spi::run("RESET ROLE").unwrap();
+        assert_eq!((seen, cancel("pgt_d", b)), (2, Some(true)));
+        Spi::run("REVOKE INSERT (band, key, value, headers) ON pgt_d.j_q FROM pgt_d_pub; REVOKE INSERT ON pgt_d.j_q FROM pgt_d_pub").unwrap();
+        assert_eq!(moved("pgt_d", "j_q"), Some(1));
+        assert_eq!(cancel("pgt_d_other", c), Some(false));
+        assert_eq!(cancel("pgt_d", c), Some(true));
+        assert_eq!([rows("scheduled"), rows("scheduled_failed")], [0, 0]);
+    }
+
+    #[pg_test]
+    fn health_counts_the_delayed_publishes_that_are_due() {
+        publisher_topic();
+        schedule("pgt_d_pub", "pgt_d.j_q", &["a", "b"]);
+        Spi::run(
+            "UPDATE topic.scheduled SET not_before = now() - interval '5 minutes' WHERE key = 'a';
+             SELECT topic.publish('pgt_d.j_q', '{}', not_before => now() + interval '1 hour')",
+        )
+        .unwrap();
+        assert_eq!(
+            one::<String>(
+                "SELECT scheduled_due || '|' || (scheduled_overdue_age = interval '5 minutes')
+                 FROM topic.health() WHERE topic = 'j_q'"
+            ),
+            Some("2|true".into())
+        );
+    }
+
+    #[pg_test]
+    fn scheduled_rows_are_found_through_the_index() {
+        Spi::run(
+            "SELECT topic.create_topic('public.big_q', 1);
+             INSERT INTO topic.scheduled (schema_name, topic, band, not_before)
+             SELECT 'public', 'big_q', 0, now() + interval '1 day' FROM generate_series(1, 50000);
+             INSERT INTO topic.scheduled (schema_name, topic, band, not_before)
+             SELECT 'public', 'big_q', 0, now() FROM generate_series(1, 100);
+             ANALYZE topic.scheduled",
+        )
+        .unwrap();
+        let plan = Spi::connect(|client| {
+            client
+                .select(
+                    "EXPLAIN SELECT x.id FROM topic.scheduled x
+                     WHERE x.schema_name = 'public' AND x.topic = 'big_q' AND x.not_before <= now()
+                     ORDER BY x.not_before, x.id LIMIT 500 FOR UPDATE SKIP LOCKED",
+                    None,
+                    &[],
+                )
+                .unwrap()
+                .map(|row| row.get::<String>(1).unwrap().unwrap_or_default())
+                .collect::<Vec<_>>()
+                .join("\n")
+        });
+        assert!(plan.contains("scheduled_due"), "{plan}");
+        let scans = "SELECT pg_catalog.pg_stat_get_xact_numscans('topic.scheduled'::regclass)";
+        let before = one::<i64>(scans);
+        assert_eq!(
+            crate::share::due_topics("true").unwrap(),
+            [("public".to_string(), "big_q".to_string())]
+        );
+        assert_eq!(moved("public", "big_q"), Some(100));
+        assert_eq!(one::<i64>(scans), before);
+    }
+
+    #[pg_test]
+    fn scheduled_topics_take_turns() {
+        let key = |t: &str| ("public".to_string(), t.to_string());
+        let due = [key("a"), key("b"), key("c")];
+        let mut left =
+            std::collections::HashMap::from([(key("a"), 20), (key("b"), 20), (key("c"), 3)]);
+        let mut last = None;
+        let mut tick = || {
+            let mut took = Vec::new();
+            crate::share::drain(&due, &mut last, 4, 6, |k, limit| {
+                let n = limit.min(left[k]);
+                *left.get_mut(k).unwrap() -= n;
+                took.push(format!("{}{n}", k.1));
+                Some(n)
+            });
+            took.join(" ")
+        };
+        assert_eq!(tick(), "a4 b2");
+        assert_eq!(tick(), "c3 a3");
+        assert_eq!(tick(), "b4 c0 a2");
     }
 }

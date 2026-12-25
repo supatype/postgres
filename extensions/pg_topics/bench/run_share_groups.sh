@@ -45,15 +45,12 @@ open_txn() {
 # Two consumers inside open transactions at once, on records that were released.
 queue hold_q 2 40 hold
 ack release hold_q hold a "$(acquire hold_q hold a 40)" >/dev/null
-"$PGBIN/psql" -h /tmp -p "$PORT" -U worker -d postgres -tAc "BEGIN;
-  SELECT band || ':' || log_offset || ':' || delivery_count FROM topic.share_acquire('owner.hold_q', 'hold', 'a', 10);
-  SELECT pg_sleep(4); COMMIT" >"$WORK/hold.a" 2>&1 &
-wait_for "[ \"\$(psql_as postgres \"SELECT count(*) FROM pg_stat_activity WHERE wait_event = 'PgSleep'\")\" = 1 ]"
+open_txn "SELECT band || ':' || log_offset || ':' || delivery_count FROM topic.share_acquire('owner.hold_q', 'hold', 'a', 10)"
 started=$(date +%s%3N)
 b=$(acquire hold_q hold b 40)
 waited=$(($(date +%s%3N) - started))
-wait %1
-a=$(grep -E '^[0-9]+:[0-9]+:[0-9]+$' "$WORK/hold.a")
+wait "$OPEN_PID"
+a=$(grep -E '^[0-9]+:[0-9]+:[0-9]+$' "$WORK/open.out")
 chk "a consumer does not wait for another's open transaction" yes "$([ "$waited" -lt 2000 ] && echo yes || echo "${waited} ms")"
 chk "the first consumer has its 10 records" 10 "$(wc -l <<<"$a")"
 chk "the second consumer gets the other 30" 30 "$(wc -l <<<"$b")"
@@ -62,13 +59,10 @@ chk "two open transactions never hold the same record" "" "$(comm -12 <(sort <<<
 # A consumer holds only the band it takes from. Bands with nothing in flight stay free for the others.
 queue idle_q 4 200 idle
 acquire idle_q idle a 0 >/dev/null
-"$PGBIN/psql" -h /tmp -p "$PORT" -U worker -d postgres -tAc "BEGIN;
-  SELECT band || ':' || log_offset || ':' || delivery_count FROM topic.share_acquire('owner.idle_q', 'idle', 'a', 1);
-  SELECT pg_sleep(4); COMMIT" >"$WORK/idle.a" 2>&1 &
-wait_for "[ \"\$(psql_as postgres \"SELECT count(*) FROM pg_stat_activity WHERE wait_event = 'PgSleep'\")\" = 1 ]"
+open_txn "SELECT band || ':' || log_offset || ':' || delivery_count FROM topic.share_acquire('owner.idle_q', 'idle', 'a', 1)"
 b=$(acquire idle_q idle b 200)
-wait %1
-band=$(grep -E "^[0-9]+:[0-9]+:[0-9]+$" "$WORK/idle.a" | cut -d: -f1)
+wait "$OPEN_PID"
+band=$(grep -E "^[0-9]+:[0-9]+:[0-9]+$" "$WORK/open.out" | cut -d: -f1)
 chk "an open acquire on one band leaves the other bands free" \
   "$(psql_as postgres "SELECT count(*) FROM owner.idle_q WHERE band <> $band")" "$(grep -c . <<<"$b" || true)"
 
@@ -157,6 +151,22 @@ chk "the stamper moves it when it is due" yes \
 chk "it keeps its publisher, and was not moved early" "owner|true" \
   "$(psql_as postgres "SELECT published_by || '|' || (published_at >= '$due') FROM owner.late_q")"
 chk "the group gets it" 0:0:1 "$(acquire late_q late a 1)"
+
+# One topic with a large backlog of due rows does not keep the next one waiting.
+psql_as postgres "ALTER SYSTEM SET pg_topics.scheduled_batch_per_topic = 10" >/dev/null
+psql_as postgres "ALTER SYSTEM SET pg_topics.scheduled_batch_total = 10" >/dev/null
+psql_as postgres "SELECT pg_reload_conf()" >/dev/null
+psql_as owner "SELECT topic.create_topic('owner.a_hog_q', 1); SELECT topic.create_topic('owner.b_small_q', 1)" >/dev/null
+psql_as owner "BEGIN;
+  SELECT count(topic.publish('owner.a_hog_q', '{}', not_before => now() + interval '2 seconds')) FROM generate_series(1, 2000);
+  SELECT count(topic.publish('owner.b_small_q', '{}', not_before => now() + interval '2500 ms')) FROM generate_series(1, 5);
+  COMMIT" >/dev/null
+wait_for "[ \"\$(psql_as postgres \"SELECT count(*) FROM owner.b_small_q\")\" = 5 ]" || true
+chk "a small topic is served while most of an older backlog of another still waits" yes \
+  "$(psql_as postgres "SELECT CASE WHEN count(*) < 1000 THEN 'yes' ELSE count(*)::text END FROM owner.a_hog_q
+                       WHERE xact < (SELECT min(xact) FROM owner.b_small_q)")"
+chk "the large backlog drains" yes \
+  "$(wait_for "[ \"\$(psql_as postgres \"SELECT count(*) FROM owner.a_hog_q\")\" = 2000 ]" && echo yes || echo no)"
 
 # Retention keeps a partition while a share group has an unfinished record in it.
 LO=$(psql_as postgres "SELECT date_bin('1 minute', now(), '2000-01-01')")

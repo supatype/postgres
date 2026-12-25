@@ -355,9 +355,36 @@ SELECT topic.publish('shop.orders_q', '{"order_id": 3}', not_before => now() + i
 ```
 
 A record with a future `not_before` waits in `topic.scheduled`. The stamper
-moves it into the topic when it is due, usually within 50 ms. Until then no
-reader sees it. The publisher keeps its name in `published_by`. The delay is
-not part of the Kafka protocol.
+moves it into the topic when it is due, usually within 50 ms when few rows are
+due. Until then no reader sees it. The delay is not part of the Kafka protocol.
+
+The record is inserted as the role that published it, kept in `published_by`.
+So the rights, row level security policies and triggers of the queue table
+apply to that role at the time of the move, as they do for an immediate
+publish. A trigger sees it as `current_user`. Deferred constraint triggers
+cannot run in that insert.
+
+A delayed publish is refused while a publish to the topic would be refused,
+see [Backlog limit](configuration.md#backlog-limit). For the same reason the
+stamper moves no due rows of a topic while the topic is in that state.
+
+`topic.publish` returns nothing. The publisher and the owner of the topic find
+the `id` of a waiting record in `topic.scheduled`, and can cancel it:
+
+```sql
+SELECT id, not_before, value FROM topic.scheduled WHERE topic = 'orders_q';
+SELECT topic.cancel_scheduled(42);
+```
+
+`cancel_scheduled` returns false when there is no such record, or the caller
+may not cancel it.
+
+A record that cannot be inserted, for example because the publisher lost the
+right to publish or a constraint of the queue table refuses it, moves to
+`topic.scheduled_failed` with the error. The other records of the topic still
+move. `cancel_scheduled` also removes a failed record. An error that can pass
+by itself, such as a lock timeout or a full disk, leaves the record in
+`topic.scheduled`, and the stamper tries again.
 
 ### Retention
 

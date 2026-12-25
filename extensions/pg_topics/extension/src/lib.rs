@@ -38,6 +38,14 @@ static MAX_MESSAGE_BYTES: GucSetting<i32> = GucSetting::<i32>::new(1_048_576);
 static TLS_CERT_FILE: GucSetting<Option<CString>> = GucSetting::<Option<CString>>::new(None);
 static TLS_KEY_FILE: GucSetting<Option<CString>> = GucSetting::<Option<CString>>::new(None);
 static TLS_USE_POSTGRES_CERT: GucSetting<bool> = GucSetting::<bool>::new(false);
+static SCHEDULED_BATCH_PER_TOPIC: GucSetting<i32> = GucSetting::<i32>::new(500);
+static SCHEDULED_BATCH_TOTAL: GucSetting<i32> = GucSetting::<i32>::new(2000);
+static SCHEDULED_DUE_LIMIT: GucSetting<i32> = GucSetting::<i32>::new(10_000);
+
+/// The most due delayed publishes one tick of a stamper moves, for one topic and for all.
+fn scheduled_batches() -> (i32, i32) {
+    (SCHEDULED_BATCH_PER_TOPIC.get(), SCHEDULED_BATCH_TOTAL.get())
+}
 
 #[pg_extern(immutable, strict)]
 #[search_path(pg_catalog, pg_temp)]
@@ -123,7 +131,7 @@ fn produced_row(
         return Ok(TableIterator::new(vec![]));
     };
     let queue = spi::quote_qualified_identifier(schema_name, topic);
-    let (published_at, seq) = as_owner(owner, || {
+    let (published_at, seq) = as_role(owner, || {
         planned(
             &format!(
                 "SELECT r.published_at, r.seq FROM (VALUES (1)) v
@@ -156,7 +164,7 @@ fn produced_offset(
         return Ok(None);
     };
     let queue = spi::quote_qualified_identifier(schema_name, topic);
-    as_owner(owner, || {
+    as_role(owner, || {
         planned(
             &format!(
                 "SELECT (SELECT log_offset FROM {queue} WHERE published_at = $1 AND seq = $2 AND published_by = $3)"
@@ -171,13 +179,14 @@ fn produced_offset(
     })
 }
 
-fn as_owner<R>(owner: pg_sys::Oid, f: impl FnOnce() -> R) -> R {
+/// Runs `f` as `role` in a security-restricted operation.
+fn as_role<R>(role: pg_sys::Oid, f: impl FnOnce() -> R) -> R {
     let mut saved_uid = pg_sys::InvalidOid;
     let mut saved_ctx = 0;
     unsafe {
         pg_sys::GetUserIdAndSecContext(&mut saved_uid, &mut saved_ctx);
         pg_sys::SetUserIdAndSecContext(
-            owner,
+            role,
             saved_ctx
                 | (pg_sys::SECURITY_LOCAL_USERID_CHANGE | pg_sys::SECURITY_RESTRICTED_OPERATION)
                     as i32,
@@ -306,19 +315,27 @@ fn wait_latch(ms: i64) -> bool {
     !BackgroundWorker::sigterm_received()
 }
 
+fn reload_settings() {
+    if BackgroundWorker::sighup_received() {
+        // SAFETY: called between transactions, from the process that owns the settings.
+        unsafe { pg_sys::ProcessConfigFile(pg_sys::GucContext::PGC_SIGHUP) };
+    }
+}
+
 fn topic_worker(worker: &str, filter: &str, work: fn(&str, &str) -> spi::Result<i32>, wake: bool) {
-    BackgroundWorker::attach_signal_handlers(SignalWakeFlags::SIGTERM);
+    BackgroundWorker::attach_signal_handlers(SignalWakeFlags::SIGHUP | SignalWakeFlags::SIGTERM);
     BackgroundWorker::connect_worker_to_spi(Some(BackgroundWorker::get_extra()), None);
     in_transaction(|| {
         Spi::run("SET search_path = pg_catalog, pg_temp; SET lock_timeout = '100ms'")
     });
     let mut retry_after: HashMap<(String, String), Instant> = HashMap::new();
     let mut worked: HashMap<(String, String), Instant> = HashMap::new();
-    let mut move_retry_after = HashMap::new();
+    let mut mover = share::Mover::default();
     let mut topics = Vec::new();
     let mut listed_at: Option<Instant> = None;
     let mut pause = 50;
     while wait_latch(pause) {
+        reload_settings();
         worked.retain(|_, at| at.elapsed() < Duration::from_millis(100));
         let full = listed_at.is_none_or(|at| at.elapsed() >= Duration::from_millis(50));
         if full {
@@ -330,7 +347,7 @@ fn topic_worker(worker: &str, filter: &str, work: fn(&str, &str) -> spi::Result<
             listed_at = Some(Instant::now());
         }
         if full && wake {
-            for key in share::move_all_due(worker, filter, &mut move_retry_after) {
+            for key in mover.tick(worker, filter) {
                 worked.insert(key, Instant::now());
             }
         }
@@ -498,6 +515,36 @@ pub extern "C-unwind" fn _PG_init() {
         c"The Kafka listener uses ssl_cert_file and ssl_key_file.",
         c"Only when pg_topics.tls_cert_file and pg_topics.tls_key_file are empty and ssl is on.",
         &TLS_USE_POSTGRES_CERT,
+        GucContext::Suset,
+        GucFlags::default(),
+    );
+    GucRegistry::define_int_guc(
+        c"pg_topics.scheduled_batch_per_topic",
+        c"The most due delayed publishes of one topic that a stamper moves in one tick.",
+        c"A larger value drains a backlog faster and delays stamping for longer.",
+        &SCHEDULED_BATCH_PER_TOPIC,
+        1,
+        i32::MAX,
+        GucContext::Suset,
+        GucFlags::default(),
+    );
+    GucRegistry::define_int_guc(
+        c"pg_topics.scheduled_batch_total",
+        c"The most due delayed publishes that a stamper moves in one tick, for all topics.",
+        c"Topics take turns when more rows are due than this.",
+        &SCHEDULED_BATCH_TOTAL,
+        1,
+        i32::MAX,
+        GucContext::Suset,
+        GucFlags::default(),
+    );
+    GucRegistry::define_int_guc(
+        c"pg_topics.scheduled_due_limit",
+        c"The most due delayed publishes of a topic before health() reports ok = false.",
+        c"A due row is one whose not_before passed and that the stamper has not moved.",
+        &SCHEDULED_DUE_LIMIT,
+        0,
+        i32::MAX,
         GucContext::Suset,
         GucFlags::default(),
     );
