@@ -31,10 +31,13 @@ stop_pg() {
   "$PGBIN/pg_ctl" -D "$PGDATA" -m fast -w stop
 }
 
+# The postmaster is stopped first, so that it starts no child between the listing and the kill. Such a
+# child would hold the shared memory and the cluster could not start again.
 kill9_pg() {
   local pid
   pid=$(head -1 "$PGDATA/postmaster.pid")
-  kill -9 "$pid" $(pgrep -P "$pid")
+  kill -STOP "$pid"
+  kill -9 $(pgrep -P "$pid") "$pid"
 }
 
 # The range overlaps the kernel's ephemeral ports, so a port can be the local end of an outgoing connection
