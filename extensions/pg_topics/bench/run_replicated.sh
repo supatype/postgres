@@ -7,7 +7,12 @@ new_cluster
 P1=$PORT
 S1=$(free_port)
 S2=$(free_port)
-trap 'for s in s1 s2; do PGDATA=$WORK/$s stop_pg >/dev/null 2>&1 || true; done; cleanup' EXIT
+before_cleanup() {
+  local s
+  for s in s1 s2; do
+    PGDATA=$WORK/$s stop_pg >/dev/null 2>&1 || true
+  done
+}
 
 on() {
   local port=$1
