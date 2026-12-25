@@ -55,14 +55,58 @@ fn partition_highest(
     Ok(TableIterator::new(rows))
 }
 
-type Payload = (
-    Option<String>,
-    Option<JsonB>,
-    Option<JsonB>,
-    Option<TimestampWithTimeZone>,
-);
+struct Dead {
+    log_offset: i64,
+    delivery_count: i32,
+    key: Option<String>,
+    value: Option<JsonB>,
+    headers: Option<JsonB>,
+    published_at: Option<TimestampWithTimeZone>,
+}
 
-/// Copies a record into topic.share_dead, so it outlives retention.
+/// The records at `offsets` of one band, read as the topic owner. One that retention or a delete
+/// took keeps its offset and has no payload.
+fn read_dead(
+    owner: pg_sys::Oid,
+    queue: &str,
+    band: i16,
+    offsets: Vec<i64>,
+    delivery_counts: Vec<i32>,
+) -> spi::Result<Vec<Dead>> {
+    as_owner(owner, || {
+        Spi::connect(|client| {
+            client
+                .select(
+                    &format!(
+                        "SELECT u.log_offset, u.delivery_count, q.key, q.value, q.headers, q.published_at
+                         FROM unnest($2, $3) u(log_offset, delivery_count)
+                         LEFT JOIN LATERAL (SELECT key::text AS key, value, headers, published_at FROM {queue}
+                                            WHERE band = $1 AND log_offset = u.log_offset LIMIT 1) q ON true"
+                    ),
+                    None,
+                    &[
+                        arg(band, PgBuiltInOids::INT2OID.oid()),
+                        arg(offsets, PgBuiltInOids::INT8ARRAYOID.oid()),
+                        arg(delivery_counts, PgBuiltInOids::INT4ARRAYOID.oid()),
+                    ],
+                )?
+                .map(|row| {
+                    Ok(Dead {
+                        log_offset: row.get(1)?.unwrap_or_default(),
+                        delivery_count: row.get(2)?.unwrap_or_default(),
+                        key: row.get(3)?,
+                        value: row.get(4)?,
+                        headers: row.get(5)?,
+                        published_at: row.get(6)?,
+                    })
+                })
+                .collect()
+        })
+    })
+}
+
+/// Copies records into topic.share_dead, so they outlive retention. A group that bound to the topic
+/// again can bury an offset twice, and then the newer letter replaces the older one.
 #[pg_extern]
 #[search_path(pg_catalog, pg_temp)]
 fn share_bury(
@@ -70,50 +114,37 @@ fn share_bury(
     topic: &str,
     group_name: &str,
     band: i16,
-    log_offset: i64,
-    delivery_count: i32,
+    offsets: Vec<i64>,
+    delivery_counts: Vec<i32>,
     reason: &str,
 ) -> spi::Result<()> {
     let owner = owner_of("topic.share_bury", schema_name, topic)?;
     let queue = quote_qualified_identifier(schema_name, topic);
-    let (key, value, headers, published_at) = as_owner(owner, || -> spi::Result<Payload> {
-        Spi::connect(|client| {
-            let found = client.select(
-                &format!(
-                    "SELECT key::text, value, headers, published_at FROM {queue}
-                     WHERE band = $1 AND log_offset = $2"
-                ),
-                Some(1),
-                &[
-                    arg(band, PgBuiltInOids::INT2OID.oid()),
-                    arg(log_offset, PgBuiltInOids::INT8OID.oid()),
-                ],
-            )?;
-            if found.is_empty() {
-                return Ok((None, None, None, None));
-            }
-            let row = found.first();
-            Ok((row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?))
-        })
-    })?;
-    Spi::run_with_args(
-        "INSERT INTO topic.share_dead (schema_name, topic, group_name, band, log_offset, key, value,
-                                       headers, published_at, delivery_count, reason)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
-        &[
-            text_arg(schema_name),
-            text_arg(topic),
-            text_arg(group_name),
-            arg(band, PgBuiltInOids::INT2OID.oid()),
-            arg(log_offset, PgBuiltInOids::INT8OID.oid()),
-            arg(key, PgBuiltInOids::TEXTOID.oid()),
-            arg(value, PgBuiltInOids::JSONBOID.oid()),
-            arg(headers, PgBuiltInOids::JSONBOID.oid()),
-            arg(published_at, PgBuiltInOids::TIMESTAMPTZOID.oid()),
-            arg(delivery_count, PgBuiltInOids::INT4OID.oid()),
-            text_arg(reason),
-        ],
-    )
+    for dead in read_dead(owner, &queue, band, offsets, delivery_counts)? {
+        Spi::run_with_args(
+            "INSERT INTO topic.share_dead (schema_name, topic, group_name, band, log_offset, key, value,
+                                           headers, published_at, delivery_count, reason)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+             ON CONFLICT (schema_name, topic, group_name, band, log_offset) DO UPDATE
+             SET key = EXCLUDED.key, value = EXCLUDED.value, headers = EXCLUDED.headers,
+                 published_at = EXCLUDED.published_at, delivery_count = EXCLUDED.delivery_count,
+                 reason = EXCLUDED.reason, archived_at = now()",
+            &[
+                text_arg(schema_name),
+                text_arg(topic),
+                text_arg(group_name),
+                arg(band, PgBuiltInOids::INT2OID.oid()),
+                arg(dead.log_offset, PgBuiltInOids::INT8OID.oid()),
+                arg(dead.key, PgBuiltInOids::TEXTOID.oid()),
+                arg(dead.value, PgBuiltInOids::JSONBOID.oid()),
+                arg(dead.headers, PgBuiltInOids::JSONBOID.oid()),
+                arg(dead.published_at, PgBuiltInOids::TIMESTAMPTZOID.oid()),
+                arg(dead.delivery_count, PgBuiltInOids::INT4OID.oid()),
+                text_arg(reason),
+            ],
+        )?;
+    }
+    Ok(())
 }
 
 struct Due {
@@ -444,17 +475,17 @@ mod tests {
             "a",
             r#"[{"band":0,"offset":1,"kind":"accept"},{"band":0,"offset":2,"kind":"accept"}]"#,
         );
-        assert_eq!(rows("share_records"), 6);
+        assert_eq!(rows("share_records"), 4);
         ack("sh_q", "a", r#"[{"band":0,"offset":0,"kind":"accept"}]"#);
         assert_eq!(rows("share_records"), 3);
-        assert_eq!(
-            one::<Vec<i64>>("SELECT ARRAY[start_offset, end_offset] FROM topic.share_positions"),
-            Some(vec![3, 6])
-        );
+        let window = "SELECT ARRAY[start_offset, end_offset] FROM topic.share_positions";
+        assert_eq!(one::<Vec<i64>>(window), Some(vec![0, 6]));
+        assert_eq!(acquire("sh_q", "a", 1), ["0:6:1"]);
+        assert_eq!(one::<Vec<i64>>(window), Some(vec![3, 7]));
         ack(
             "sh_q",
             "a",
-            r#"[{"band":0,"offset":3,"kind":"accept"},{"band":0,"offset":4,"kind":"accept"},{"band":0,"offset":5,"kind":"accept"}]"#,
+            r#"[{"band":0,"offset":3,"kind":"accept"},{"band":0,"offset":4,"kind":"accept"},{"band":0,"offset":5,"kind":"accept"},{"band":0,"offset":6,"kind":"accept"}]"#,
         );
         assert_eq!(rows("share_records"), 0);
     }
@@ -627,20 +658,20 @@ mod tests {
                 state(sql).contains("may not consume") || state(sql).contains("is not a member")
             );
         }
-        Spi::run("RESET ROLE; SET LOCAL ROLE pgt_sh; SELECT topic.grant_consume('pgt_sh.j_q', 'pgt_sh_worker'); RESET ROLE").unwrap();
+        Spi::run("RESET ROLE; GRANT pgt_sh TO pgt_sh_worker").unwrap();
         Spi::run("SET LOCAL ROLE pgt_sh_worker").unwrap();
         let got = one::<i64>("SELECT count(*) FROM topic.share_acquire('pgt_sh.j_q', 'jobs', 'w')");
-        let requeue = error_of(calls[3]);
         let peek = one::<i64>("SELECT count(*) FROM topic.share_records");
         let write = error_of("UPDATE topic.share_records SET state = 'archived'");
         Spi::run("RESET ROLE; SET LOCAL ROLE pgt_sh_other").unwrap();
         let held = error_of("SELECT topic.share_release_member('jobs', 'w')");
+        let requeue = error_of(calls[3]);
         Spi::run("RESET ROLE").unwrap();
         assert_eq!(got, Some(1));
         assert!(requeue.is_some_and(|e| e.contains("is not a member")));
-        assert_eq!(peek, Some(0));
+        assert_eq!(peek, Some(1));
         assert!(write.is_some_and(|e| e.contains("permission denied")));
-        assert!(held.is_some_and(|e| e.contains("may not consume")));
+        assert!(held.is_some_and(|e| e.contains("GROUP_AUTHORIZATION_FAILED")));
     }
 
     #[pg_test]
@@ -653,7 +684,9 @@ mod tests {
              SELECT topic.create_topic('pgt_sh.j_q', 1);
              SELECT topic.grant_consume('pgt_sh.j_q', 'pgt_sh_reader');
              RESET ROLE;
+             CREATE SCHEMA pgt_sh_own AUTHORIZATION pgt_sh_reader;
              SET LOCAL ROLE pgt_sh_reader;
+             SELECT topic.create_topic('pgt_sh_own.o_q', 1);
              SELECT topic.create_share_group('mine')",
         )
         .unwrap();
@@ -683,5 +716,348 @@ mod tests {
             ],
             [0, 0, 0, 0, 1]
         );
+    }
+
+    /// A tenant `pgt_g` with a one band topic, the group `jobs` and `records` stamped records.
+    fn tenant_queue(records: i32) {
+        tenant("pgt_g");
+        Spi::run(&format!(
+            "SET LOCAL ROLE pgt_g;
+             SELECT topic.create_topic('pgt_g.j_q', 1);
+             SELECT topic.create_share_group('jobs');
+             SELECT topic.publish('pgt_g.j_q', '{{}}') FROM generate_series(1, {records});
+             RESET ROLE;
+             SELECT topic.stamp_topic('pgt_g', 'j_q')"
+        ))
+        .unwrap();
+    }
+
+    /// The error of `sql` run as `role`, or `None` when it succeeds.
+    fn error_as(role: &str, sql: &str) -> Option<String> {
+        Spi::run(&format!("SET LOCAL ROLE {role}")).unwrap();
+        let error = error_of(sql);
+        Spi::run("RESET ROLE").unwrap();
+        error
+    }
+
+    fn refused(role: &str, sql: &str, why: &str) {
+        let error = error_as(role, sql);
+        assert!(
+            error.as_deref().is_some_and(|e| e.contains(why)),
+            "{role}: {sql}: {error:?}"
+        );
+    }
+
+    #[pg_test]
+    fn share_use_needs_membership_of_the_group_owner() {
+        tenant_queue(2);
+        Spi::run(
+            "CREATE ROLE pgt_g_reader;
+             GRANT USAGE ON SCHEMA pgt_g TO pgt_g_reader;
+             SET LOCAL ROLE pgt_g;
+             SELECT topic.grant_consume('pgt_g.j_q', 'pgt_g_reader');
+             RESET ROLE",
+        )
+        .unwrap();
+        for sql in [
+            "SELECT * FROM topic.share_acquire('pgt_g.j_q', 'jobs', 'm')",
+            "SELECT * FROM topic.share_ack('pgt_g.j_q', 'jobs', 'm', '[]')",
+            "SELECT * FROM topic.share_lag('pgt_g.j_q', 'jobs')",
+            "SELECT topic.share_release_member('jobs', 'm')",
+        ] {
+            refused("pgt_g_reader", sql, "GROUP_AUTHORIZATION_FAILED");
+        }
+        Spi::run("GRANT pgt_g TO pgt_g_reader").unwrap();
+        let taken = "SELECT * FROM topic.share_acquire('pgt_g.j_q', 'jobs', 'm')";
+        assert_eq!(error_as("pgt_g_reader", taken), None);
+        assert_eq!(rows("share_records"), 2);
+    }
+
+    #[pg_test]
+    fn share_group_needs_a_creator_who_owns_a_topic() {
+        Spi::run("CREATE ROLE pgt_nobody").unwrap();
+        refused(
+            "pgt_nobody",
+            "SELECT topic.create_share_group('squat')",
+            "owns no topic",
+        );
+        let newline = error_of("SELECT topic.create_share_group(E'a\\nb')");
+        assert!(newline.is_some_and(|e| e.contains("not a valid group name")));
+    }
+
+    #[pg_test]
+    fn share_group_is_dropped_by_its_owner_only() {
+        tenant_queue(3);
+        tenant("pgt_other");
+        Spi::run(
+            "SET LOCAL ROLE pgt_g; SELECT * FROM topic.share_acquire('pgt_g.j_q', 'jobs', 'm', 2)",
+        )
+        .unwrap();
+        ack_tenant(r#"[{"band":0,"offset":0,"kind":"reject"}]"#);
+        Spi::run("RESET ROLE").unwrap();
+        refused(
+            "pgt_other",
+            "SELECT topic.drop_share_group('jobs')",
+            "GROUP_AUTHORIZATION_FAILED",
+        );
+        assert_eq!(
+            error_as("pgt_g", "SELECT topic.drop_share_group('jobs')"),
+            None
+        );
+        assert_eq!(
+            [
+                rows("share_groups"),
+                rows("share_positions"),
+                rows("share_records"),
+                rows("share_dead")
+            ],
+            [0, 0, 0, 0]
+        );
+        refused(
+            "pgt_g",
+            "SELECT topic.drop_share_group('jobs')",
+            "does not exist",
+        );
+    }
+
+    fn ack_tenant(acks: &str) {
+        Spi::run(&format!(
+            "SELECT * FROM topic.share_ack('pgt_g.j_q', 'jobs', 'm', '{acks}'::jsonb)"
+        ))
+        .unwrap();
+    }
+
+    #[pg_test]
+    fn share_group_unbinds_from_one_topic() {
+        queue("sh_q", 1, 2);
+        Spi::run(
+            "SELECT topic.create_topic('public.two_q', 1);
+             SELECT * FROM topic.share_acquire('public.two_q', 'jobs', 'a')",
+        )
+        .unwrap();
+        acquire("sh_q", "a", 2);
+        ack("sh_q", "a", r#"[{"band":0,"offset":0,"kind":"reject"}]"#);
+        Spi::run("SELECT topic.unbind_share_group('public.sh_q', 'jobs')").unwrap();
+        assert_eq!(
+            one::<String>("SELECT string_agg(topic, ',') FROM topic.share_positions"),
+            Some("two_q".into())
+        );
+        assert_eq!(
+            [
+                rows("share_records"),
+                rows("share_dead"),
+                rows("share_groups")
+            ],
+            [0, 1, 1]
+        );
+        // The group binds again, and a second dead letter at the same offset replaces the first.
+        assert_eq!(acquire("sh_q", "a", 1), ["0:0:1"]);
+        ack(
+            "sh_q",
+            "a",
+            r#"[{"band":0,"offset":0,"kind":"reject","reason":"again"}]"#,
+        );
+        assert_eq!(dead(), Some("0:0:1:again:1".into()));
+    }
+
+    #[pg_test]
+    fn share_state_holds_only_unfinished_records() {
+        queue("sh_q", 1, 10);
+        Spi::run("UPDATE topic.share_groups SET max_in_flight = 3").unwrap();
+        assert_eq!(acquire("sh_q", "a", 10).len(), 3);
+        ack(
+            "sh_q",
+            "a",
+            r#"[{"band":0,"offset":1,"kind":"accept"},{"band":0,"offset":2,"kind":"reject"}]"#,
+        );
+        assert_eq!(rows("share_records"), 1);
+        assert_eq!(acquire("sh_q", "b", 10), ["0:3:1", "0:4:1"]);
+        assert_eq!(rows("share_records"), 3);
+    }
+
+    #[pg_test]
+    fn share_max_in_flight_is_set_by_the_owner_within_bounds() {
+        tenant_queue(0);
+        tenant("pgt_other");
+        let set = |n: i64| format!("SELECT topic.set_share_max_in_flight('jobs', {n})");
+        refused("pgt_other", &set(5), "GROUP_AUTHORIZATION_FAILED");
+        refused("pgt_g", &set(0), "max_in_flight");
+        refused("pgt_g", &set(10_001), "max_in_flight");
+        assert_eq!(error_as("pgt_g", &set(10_000)), None);
+        assert_eq!(
+            one::<i32>("SELECT max_in_flight FROM topic.share_groups"),
+            Some(10_000)
+        );
+    }
+
+    #[pg_test]
+    fn share_default_backoff_does_not_overflow() {
+        Spi::run(
+            "SELECT topic.create_topic('public.sh_q', 1);
+             SELECT topic.create_share_group('jobs', backoff => '100000000 days');
+             SELECT topic.publish('public.sh_q', '{}');
+             SELECT topic.stamp_topic('public', 'sh_q')",
+        )
+        .unwrap();
+        for _ in 0..2 {
+            acquire("sh_q", "a", 1);
+            ack("sh_q", "a", r#"[{"band":0,"offset":0,"kind":"release"}]"#);
+            Spi::run("UPDATE topic.share_records SET available_at = now()").unwrap();
+        }
+        assert_eq!(acquire("sh_q", "a", 1), ["0:0:3"]);
+    }
+
+    #[pg_test]
+    fn share_record_with_no_payload_is_given_back_untouched() {
+        queue("sh_q", 1, 3);
+        acquire("sh_q", "a", 0);
+        Spi::run("DELETE FROM public.sh_q WHERE log_offset = 1").unwrap();
+        assert_eq!(acquire("sh_q", "a", 10), ["0:0:1", "0:2:1"]);
+        assert_eq!(
+            one::<String>(
+                "SELECT state || ':' || delivery_count || ':' || (member_id IS NULL) || ':' || (available_at > now())
+                 FROM topic.share_records WHERE log_offset = 1"
+            ),
+            Some("available:0:true:true".into())
+        );
+    }
+
+    #[pg_test]
+    fn share_dead_is_read_by_the_owner_of_the_topic() {
+        tenant("pgt_top");
+        Spi::run(
+            "CREATE ROLE pgt_grp; GRANT pgt_top TO pgt_grp;
+             GRANT USAGE ON SCHEMA pgt_top TO pgt_grp;
+             SET LOCAL ROLE pgt_top;
+             SELECT topic.create_topic('pgt_top.j_q', 1);
+             SET LOCAL ROLE pgt_grp;
+             SELECT topic.create_share_group('jobs');
+             SELECT topic.publish('pgt_top.j_q', '{}');
+             RESET ROLE;
+             SELECT topic.stamp_topic('pgt_top', 'j_q');
+             RESET row_security;
+             SET LOCAL ROLE pgt_grp;
+             SELECT * FROM topic.share_acquire('pgt_top.j_q', 'jobs', 'm');
+             SELECT * FROM topic.share_ack('pgt_top.j_q', 'jobs', 'm', '[{\"band\":0,\"offset\":0,\"kind\":\"reject\"}]');
+             RESET ROLE",
+        )
+        .unwrap();
+        let seen = |role: &str| {
+            Spi::run(&format!("SET LOCAL ROLE {role}")).unwrap();
+            let n = rows("share_dead");
+            Spi::run("RESET ROLE").unwrap();
+            n
+        };
+        assert_eq!((seen("pgt_top"), seen("pgt_grp")), (1, 1));
+        Spi::run("REVOKE pgt_top FROM pgt_grp").unwrap();
+        assert_eq!((seen("pgt_top"), seen("pgt_grp")), (1, 0));
+    }
+
+    #[pg_test]
+    fn share_release_member_passes_over_a_topic_it_may_not_use() {
+        tenant("pgt_a");
+        tenant("pgt_b");
+        Spi::run(
+            "CREATE ROLE pgt_w; GRANT pgt_a, pgt_b TO pgt_w;
+             SET LOCAL ROLE pgt_a;
+             SELECT topic.create_topic('pgt_a.j_q', 1);
+             SET LOCAL ROLE pgt_b;
+             SELECT topic.create_topic('pgt_b.j_q', 1);
+             SET LOCAL ROLE pgt_w;
+             SELECT topic.create_share_group('jobs');
+             SELECT topic.publish('pgt_a.j_q', '{}'), topic.publish('pgt_b.j_q', '{}');
+             RESET ROLE;
+             SELECT topic.stamp_topic('pgt_a', 'j_q'), topic.stamp_topic('pgt_b', 'j_q');
+             SET LOCAL ROLE pgt_w;
+             SELECT * FROM topic.share_acquire('pgt_a.j_q', 'jobs', 'm');
+             SELECT * FROM topic.share_acquire('pgt_b.j_q', 'jobs', 'm');
+             RESET ROLE;
+             REVOKE pgt_a FROM pgt_w",
+        )
+        .unwrap();
+        Spi::run("SET LOCAL ROLE pgt_w").unwrap();
+        let released = one::<i32>("SELECT topic.share_release_member('jobs', 'm')");
+        Spi::run("RESET ROLE").unwrap();
+        assert_eq!(released, Some(1));
+        assert_eq!(
+            one::<String>("SELECT string_agg(schema_name || ':' || state, ',' ORDER BY schema_name) FROM topic.share_records"),
+            Some("pgt_a:acquired,pgt_b:available".into())
+        );
+    }
+
+    /// The topic `sh_q` with a partition of 3 records that is 10 minutes past a 1 minute retention,
+    /// and the group `name` with one record acquired, one given back and one not yet taken.
+    fn held(name: &str) {
+        Spi::run(
+            "SELECT topic.create_topic('public.sh_q', 1, retention => '1 minute', partition_interval => '1 minute');
+             DO $$
+             DECLARE old timestamptz := date_bin('1 minute', now(), '2000-01-01') - interval '10 minutes';
+             BEGIN
+                 EXECUTE format('CREATE TABLE public.sh_q_old PARTITION OF public.sh_q FOR VALUES FROM (%L) TO (%L)',
+                                old, old + interval '1 minute');
+                 CREATE UNIQUE INDEX ON public.sh_q_old (band, log_offset) WHERE log_offset IS NOT NULL;
+                 INSERT INTO public.sh_q (band, value, published_at)
+                 SELECT 0, jsonb_build_object('i', i), old + interval '1 second' FROM generate_series(1, 3) i;
+             END $$;
+             SELECT topic.stamp_topic('public', 'sh_q')",
+        )
+        .unwrap();
+        Spi::run(&format!(
+            "SELECT topic.create_share_group($g${name}$g$, lock_duration => '1 hour');
+             SELECT * FROM topic.share_acquire('public.sh_q', $g${name}$g$, 'a', 2);
+             SELECT * FROM topic.share_ack('public.sh_q', $g${name}$g$, 'a', '[{{\"band\":0,\"offset\":1,\"kind\":\"release\"}}]')"
+        ))
+        .unwrap();
+    }
+
+    fn retention() -> Option<String> {
+        Spi::run("UPDATE topic.topic_config SET retention_hold_until = NULL").unwrap();
+        one::<String>("SELECT topic.retention_next('public', 'sh_q')")
+    }
+
+    fn held_text() -> String {
+        one::<String>(
+            "SELECT coalesce(retention_held, '') FROM topic.health() WHERE topic = 'sh_q'",
+        )
+        .unwrap_or_default()
+    }
+
+    #[pg_test]
+    fn share_retention_wins_after_max_hold() {
+        held("jobs");
+        assert_eq!(retention(), None);
+        let warned = held_text();
+        assert!(
+            warned.starts_with("share group jobs holds 3 unfinished records past retention, which go to share_dead after "),
+            "{warned}"
+        );
+        assert_eq!(rows("share_dead"), 0);
+        Spi::run("SELECT topic.set_share_max_hold('jobs', '1 minute')").unwrap();
+        assert!(retention().is_some_and(|c| c.contains("DETACH PARTITION")));
+        assert_eq!(
+            dead(),
+            Some("0:0:1:retention:1,0:1:1:retention:2,0:2:0:retention:3".into())
+        );
+        assert_eq!(rows("share_records"), 0);
+        assert_eq!(
+            one::<Vec<i64>>("SELECT ARRAY[start_offset, end_offset] FROM topic.share_positions"),
+            Some(vec![3, 3])
+        );
+        assert_eq!(
+            one::<i64>("SELECT share_expired FROM topic.health() WHERE topic = 'sh_q'"),
+            Some(3)
+        );
+    }
+
+    #[pg_test]
+    fn share_group_with_no_max_hold_keeps_its_partition() {
+        held("Mail jobs");
+        Spi::run("SELECT topic.set_share_max_hold('Mail jobs', NULL)").unwrap();
+        assert_eq!(retention(), None);
+        assert_eq!(
+            held_text(),
+            "share group \"Mail jobs\" holds 3 unfinished records past retention"
+        );
+        assert_eq!(rows("share_dead"), 0);
     }
 }

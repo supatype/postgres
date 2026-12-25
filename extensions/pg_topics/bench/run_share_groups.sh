@@ -7,7 +7,7 @@ source "$HERE/lib.sh"
 new_cluster
 
 psql_as postgres "CREATE ROLE owner LOGIN; CREATE SCHEMA owner AUTHORIZATION owner;
-                  CREATE ROLE worker LOGIN; GRANT USAGE ON SCHEMA owner TO worker" >/dev/null
+                  CREATE ROLE worker LOGIN; GRANT USAGE ON SCHEMA owner TO worker; GRANT owner TO worker" >/dev/null
 
 # queue <topic> <bands> <records> <group> [lock duration]
 queue() {
@@ -31,6 +31,15 @@ ack() {
   acks=$(awk -F: -v kind="$1" 'NF == 3 { s = s (s ? "," : "") "{\"band\":" $1 ",\"offset\":" $2 ",\"kind\":\"" kind "\",\"after\":\"0 seconds\"}" }
                                END { print "[" s "]" }' <<<"$5")
   psql_as worker "SELECT count(*) FROM topic.share_ack('owner.$2', '$3', '$4', '$acks')"
+}
+
+# open_txn <sql>: runs sql as the worker in a transaction that stays open for 4 s, in the background.
+# Its output is in $WORK/open.out, and its process id in OPEN_PID.
+open_txn() {
+  "$PGBIN/psql" -h /tmp -p "$PORT" -U worker -d postgres -tAc "BEGIN; $1; SELECT pg_sleep(4); COMMIT" \
+    >"$WORK/open.out" 2>&1 &
+  OPEN_PID=$!
+  wait_for "[ \"\$(psql_as postgres \"SELECT count(*) FROM pg_stat_activity WHERE wait_event = 'PgSleep'\")\" = 1 ]"
 }
 
 # Two consumers inside open transactions at once, on records that were released.
@@ -62,6 +71,23 @@ wait %1
 band=$(grep -E "^[0-9]+:[0-9]+:[0-9]+$" "$WORK/idle.a" | cut -d: -f1)
 chk "an open acquire on one band leaves the other bands free" \
   "$(psql_as postgres "SELECT count(*) FROM owner.idle_q WHERE band <> $band")" "$(grep -c . <<<"$b" || true)"
+
+# An acknowledgement in an open transaction does not keep the band from other consumers.
+queue ack_q 1 10 acks
+acquire ack_q acks a 1 >/dev/null
+open_txn "SELECT * FROM topic.share_ack('owner.ack_q', 'acks', 'a', '[{\"band\":0,\"offset\":0,\"kind\":\"accept\"}]')"
+chk "an open ack leaves the band free for others" 3 "$(acquire ack_q acks b 3 | grep -c . || true)"
+wait "$OPEN_PID"
+
+# An acquire that found nothing does not keep the band once records arrive.
+queue calm_q 1 0 calm
+acquire calm_q calm a 0 >/dev/null
+open_txn "SELECT * FROM topic.share_acquire('owner.calm_q', 'calm', 'a', 10)"
+psql_as owner "SELECT topic.publish('owner.calm_q', '{}') FROM generate_series(1, 5)" >/dev/null
+wait_for "[ \"\$(unstamped owner.calm_q)\" = 0 ]"
+chk "an open acquire on a caught-up band leaves it free once records arrive" 5 \
+  "$(acquire calm_q calm b 10 | grep -c . || true)"
+wait "$OPEN_PID"
 
 # Many consumers at once. Each releases a record on its first delivery and accepts it on its second.
 queue many_q 4 2000 many
@@ -147,7 +173,7 @@ wait_for "[ \"\$(unstamped owner.kept_q)\" = 0 ]"
 acquire kept_q kept a 0 >/dev/null
 psql_as owner "SELECT topic.set_retention('owner.kept_q', '2 minutes')" >/dev/null
 health() {
-  psql_as postgres "SELECT retention_held FROM topic.health() WHERE topic = 'kept_q'"
+  psql_as postgres "SELECT split_part(retention_held, ', which', 1) FROM topic.health() WHERE topic = 'kept_q'"
 }
 kept() {
   psql_as postgres "SELECT to_regclass('owner.kept_q_old') IS NOT NULL"
@@ -156,6 +182,8 @@ chk "health() reports the held partition" yes \
   "$(wait_for "[ -n \"\$(health)\" ]" && echo yes || echo no)"
 chk "health() counts records that no member has taken yet" \
   "share group kept holds 3 unfinished records past retention" "$(health)"
+chk "health() says when retention wins" t \
+  "$(psql_as postgres "SELECT retention_held LIKE '%, which go to share_dead after % UTC' FROM topic.health() WHERE topic = 'kept_q'")"
 chk "retention keeps the partition" t "$(kept)"
 
 got=$(acquire kept_q kept a 2)
@@ -171,6 +199,30 @@ psql_as postgres "UPDATE topic.topic_config SET retention_hold_until = NULL WHER
 chk "retention drops the partition once every record is finished" yes \
   "$(wait_for "[ \"\$(kept)\" = f ]" && echo yes || echo no)"
 chk "health() reports no hold after the drop" "" "$(health)"
+
+# A group that binds while retention detaches a partition is waited for. With no workers, the test
+# drives each retention step itself.
+psql_as postgres "ALTER SYSTEM SET pg_topics.databases = ''" >/dev/null
+stop_pg >/dev/null
+start_pg >/dev/null
+psql_as owner "SELECT topic.create_topic('owner.race_q', 1, retention => '2 minutes', partition_interval => '1 minute');
+               SELECT topic.create_share_group('race');
+               SELECT topic.grant_consume('owner.race_q', 'worker')" >/dev/null
+psql_as owner "CREATE TABLE owner.race_q_old PARTITION OF owner.race_q
+                   FOR VALUES FROM ($OLD) TO ($OLD + interval '1 minute');
+               CREATE UNIQUE INDEX ON owner.race_q_old (band, log_offset) WHERE log_offset IS NOT NULL;
+               INSERT INTO owner.race_q (band, value, published_at)
+               SELECT 0, '{}', $OLD + interval '1 second' FROM generate_series(1, 3)" >/dev/null
+psql_as postgres "SELECT topic.stamp_topic('owner', 'race_q')" >/dev/null
+next_step() {
+  psql_as postgres "SELECT topic.retention_next('owner', 'race_q')"
+}
+psql_as postgres "$(next_step)" >/dev/null
+open_txn "SELECT * FROM topic.share_acquire('owner.race_q', 'race', 'a', 0)"
+next_step >/dev/null
+wait "$OPEN_PID"
+chk "retention keeps a partition that a group bound to during the detach" t \
+  "$(psql_as postgres "SELECT EXISTS (SELECT FROM pg_inherits WHERE inhrelid = to_regclass('owner.race_q_old'))")"
 
 echo "passed: $pass  failed: $fail"
 [ "$fail" -eq 0 ]

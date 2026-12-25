@@ -31,7 +31,8 @@ of records a second, or Kafka transactions, use Kafka.
 | A topic name is `schema.table_q` | The table name must end in `_q`. |
 | A share group does not keep order | A topic that needs order uses an ordinary group. Share groups are SQL only: a Kafka client cannot join one yet. |
 | A share group holds at most `max_in_flight` unfinished records on each band | 2,000 by default. |
-| An unfinished job holds retention | The partition stays on disk until the share group finishes the record. |
+| An unfinished job holds retention | The partition stays on disk until the share group finishes the record, or for the group's `max_hold` (7 days by default). |
+| A share group member has the rights of the topic owner | It must be a member of the group's owner, which must be a member of the topic's owner. |
 
 Warning: a Kafka user must use the full topic name. A producer aimed at a topic
 named `orders` gets `TOPIC_AUTHORIZATION_FAILED`. The real topic name is,
@@ -232,8 +233,8 @@ monitoring views and the alert rules are in [Operate](docs/operations.md).
 - Retention is by time only, and it drops whole partitions. A long query
   anywhere in the database can hold retention until the query ends. So can
   a share group with an unfinished record.
-- A share group cannot be deleted by its owner yet. Dropping a topic removes
-  the group's state on that topic.
+- `topic.drop_share_group` also removes the group's dead letters. Keep the
+  ones you want first.
 - After a `pg_dump` and a restore into another cluster, a restored record
   with no offset can get a higher offset than a new record. Before the
   dump, stamp every record.

@@ -19,11 +19,14 @@ CREATE TABLE topic.share_groups (
     owner_role     name     NOT NULL,
     lock_duration  interval NOT NULL DEFAULT '30 seconds' CHECK (lock_duration > interval '0'),
     delivery_limit int      NOT NULL DEFAULT 5 CHECK (delivery_limit >= 1),
-    max_in_flight  int      NOT NULL DEFAULT 2000 CHECK (max_in_flight >= 1),
-    backoff        interval NOT NULL DEFAULT '10 seconds' CHECK (backoff >= interval '0')
+    max_in_flight  int      NOT NULL DEFAULT 2000 CHECK (max_in_flight BETWEEN 1 AND 10000),
+    backoff        interval NOT NULL DEFAULT '10 seconds' CHECK (backoff >= interval '0'),
+    -- How long an unfinished record may hold retention. NULL holds it for good.
+    max_hold       interval DEFAULT '7 days' CHECK (max_hold BETWEEN interval '0' AND interval '100 years')
 );
 
--- Every record below start_offset is finished. end_offset is the next record not yet in the window.
+-- Every record below start_offset is finished, and it moves up only when the window widens.
+-- end_offset is the next record not yet in the window.
 CREATE TABLE topic.share_positions (
     schema_name  text     NOT NULL,
     topic        text     NOT NULL,
@@ -36,13 +39,14 @@ CREATE TABLE topic.share_positions (
         REFERENCES topic.topic_band_position (schema_name, topic, band) ON DELETE CASCADE
 ) WITH (fillfactor = 50);
 
+-- The unfinished records of each window. A finished record leaves no row.
 CREATE TABLE topic.share_records (
     schema_name    text        NOT NULL,
     topic          text        NOT NULL,
     group_name     text        NOT NULL,
     band           smallint    NOT NULL,
     log_offset     bigint      NOT NULL,
-    state          text        NOT NULL CHECK (state IN ('available', 'acquired', 'acknowledged', 'archived')),
+    state          text        NOT NULL CHECK (state IN ('available', 'acquired')),
     delivery_count int         NOT NULL,
     member_id      text,
     lock_until     timestamptz,
@@ -56,8 +60,6 @@ CREATE INDEX share_records_available ON topic.share_records (schema_name, topic,
     WHERE state = 'available';
 CREATE INDEX share_records_acquired ON topic.share_records (schema_name, topic, group_name, lock_until)
     WHERE state = 'acquired';
-CREATE INDEX share_records_unfinished ON topic.share_records (schema_name, topic, group_name, band, log_offset)
-    WHERE state IN ('available', 'acquired');
 
 -- Dead letters are copies, so they outlive retention.
 CREATE TABLE topic.share_dead (
@@ -107,8 +109,12 @@ CREATE POLICY owner_reads ON topic.share_positions FOR SELECT
     USING (EXISTS (SELECT FROM topic.share_groups g WHERE g.group_name = share_positions.group_name));
 CREATE POLICY owner_reads ON topic.share_records FOR SELECT
     USING (EXISTS (SELECT FROM topic.share_groups g WHERE g.group_name = share_records.group_name));
+-- The owner of the topic reads its dead letters. An owner of a group is one, for as long as it may use
+-- the group on the topic.
 CREATE POLICY owner_reads ON topic.share_dead FOR SELECT
-    USING (EXISTS (SELECT FROM topic.share_groups g WHERE g.group_name = share_dead.group_name));
+    USING (coalesce(pg_catalog.pg_has_role(current_user,
+        (SELECT k.relowner FROM pg_catalog.pg_class k JOIN pg_catalog.pg_namespace n ON n.oid = k.relnamespace
+         WHERE n.nspname = share_dead.schema_name AND k.relname = share_dead.topic), 'USAGE'), false));
 CREATE POLICY owner_reads ON topic.scheduled FOR SELECT
     USING (coalesce(pg_catalog.pg_has_role(current_user, pg_catalog.to_regrole(pg_catalog.quote_ident(published_by)), 'USAGE'), false));
 -- A delayed publish needs the same rights as an immediate one, and cannot name another publisher.
@@ -127,8 +133,8 @@ STRICT
 SET search_path TO pg_catalog, pg_temp
 LANGUAGE c AS 'MODULE_PATHNAME', 'partition_highest_wrapper';
 
-CREATE FUNCTION topic.share_bury(schema_name text, topic text, group_name text, band smallint, log_offset bigint,
-                                 delivery_count int, reason text)
+CREATE FUNCTION topic.share_bury(schema_name text, topic text, group_name text, band smallint, offsets bigint[],
+                                 delivery_counts int[], reason text)
 RETURNS void
 STRICT
 SET search_path TO pg_catalog, pg_temp
@@ -199,7 +205,8 @@ CREATE FUNCTION topic.health() RETURNS TABLE (
     sync_stalled_at_offset bigint,
     sync_stalled_error text,
     retention_held text,
-    share_dead bigint
+    share_dead bigint,
+    share_expired bigint
 )
 LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp
 AS $$
@@ -220,7 +227,9 @@ AS $$
                AND NOT syncrep.waiting
                AND c.sync_stalled_since IS NULL,
            c.sync_stalled_since, c.sync_stalled_at_offset, c.sync_stalled_error, c.retention_held,
-           (SELECT count(*) FROM topic.share_dead d WHERE d.schema_name = c.schema_name AND d.topic = c.topic)
+           (SELECT count(*) FROM topic.share_dead d WHERE d.schema_name = c.schema_name AND d.topic = c.topic),
+           (SELECT count(*) FROM topic.share_dead d
+            WHERE d.schema_name = c.schema_name AND d.topic = c.topic AND d.reason = 'retention')
     FROM topic.topic_config c
     LEFT JOIN topic.partition_headroom h ON h.schema_name = c.schema_name AND h.topic = c.topic
     LEFT JOIN duplicates dd ON dd.schema_name = c.schema_name AND dd.topic = c.topic
@@ -234,6 +243,7 @@ DECLARE
     c topic.topic_config;
     parent regclass;
     pending boolean;
+    since timestamptz;
 BEGIN
     SELECT * INTO STRICT c FROM topic.topic_config t
     WHERE t.schema_name = retention_next.schema_name AND t.topic = retention_next.topic;
@@ -258,7 +268,10 @@ BEGIN
             WHERE t.schema_name = c.schema_name AND t.topic = c.topic AND t.retention_held IS NOT NULL;
             RETURN NULL;
         END IF;
-        IF topic.share_hold(c.schema_name, c.topic, c.detaching) THEN
+        since := topic.share_hold_since(c.detaching_bound, c.retention_interval);
+        -- Only while the partition is attached: a dead letter is read from the topic.
+        PERFORM topic.share_give_up(c.schema_name, c.topic, c.detaching, since);
+        IF topic.share_hold(c.schema_name, c.topic, c.detaching, since) THEN
             RETURN NULL;
         END IF;
         UPDATE topic.topic_config t
@@ -290,8 +303,12 @@ BEGIN
         RAISE WARNING 'topic: % has rows with no log_offset, so retention attached it again to %', c.detaching, parent;
         RETURN NULL;
     END IF;
-    -- A share group can have bound to the topic while the detach ran.
-    IF topic.share_hold(c.schema_name, c.topic, c.detaching) THEN
+    -- A share group can have bound to the topic while the detach ran. A bind holds a key share lock on
+    -- the positions of the bands until it commits, so this waits for one that is not committed yet.
+    PERFORM FROM topic.topic_band_position p
+    WHERE p.schema_name = c.schema_name AND p.topic = c.topic ORDER BY p.band FOR UPDATE;
+    since := topic.share_hold_since(c.detaching_bound, c.retention_interval);
+    IF topic.share_hold(c.schema_name, c.topic, c.detaching, since) THEN
         EXECUTE format('ALTER TABLE %s ATTACH PARTITION %s %s', parent, c.detaching, c.detaching_bound);
         RETURN NULL;
     END IF;
@@ -324,24 +341,92 @@ CREATE FUNCTION topic.create_share_group(
     group_name text,
     lock_duration interval DEFAULT '30 seconds',
     delivery_limit int DEFAULT 5,
-    backoff interval DEFAULT '10 seconds'
+    backoff interval DEFAULT '10 seconds',
+    max_hold interval DEFAULT '7 days'
 ) RETURNS void
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp
 AS $$
 BEGIN
-    IF coalesce(create_share_group.group_name, '') = ''
+    IF coalesce(create_share_group.group_name, '') !~ '^[^[:cntrl:]]+$'
        OR starts_with(create_share_group.group_name, '__pg_topics_sync:') THEN
         RAISE EXCEPTION 'topic.create_share_group: % is not a valid group name', create_share_group.group_name
             USING ERRCODE = '22023';
     END IF;
-    INSERT INTO topic.share_groups (group_name, owner_role, lock_duration, delivery_limit, backoff)
+    -- Group names are shared by the database, so only a role that can use one may take one.
+    IF NOT EXISTS (SELECT FROM topic.topic_config c
+                   JOIN pg_namespace n ON n.nspname = c.schema_name
+                   JOIN pg_class k ON k.relnamespace = n.oid AND k.relname = c.topic
+                   WHERE pg_has_role(topic.caller(), k.relowner, 'USAGE')) THEN
+        RAISE EXCEPTION 'topic.create_share_group: role % owns no topic', topic.caller() USING ERRCODE = '42501';
+    END IF;
+    INSERT INTO topic.share_groups (group_name, owner_role, lock_duration, delivery_limit, backoff, max_hold)
     VALUES (create_share_group.group_name, topic.caller(), create_share_group.lock_duration,
-            create_share_group.delivery_limit, create_share_group.backoff);
+            create_share_group.delivery_limit, create_share_group.backoff, create_share_group.max_hold);
 END
 $$;
 
--- The group, when the caller may consume the topic and the group's owner may act as the topic's owner.
--- A role that only reads a topic therefore cannot start a group of its own on it and hold its retention.
+-- The share group, when the caller is a member of its owner.
+CREATE FUNCTION topic.owned_share_group(group_name text) RETURNS topic.share_groups
+LANGUAGE plpgsql STABLE SET search_path = pg_catalog, pg_temp
+AS $$
+DECLARE
+    g topic.share_groups;
+BEGIN
+    SELECT * INTO g FROM topic.share_groups x WHERE x.group_name = owned_share_group.group_name;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'topic: share group % does not exist', owned_share_group.group_name USING ERRCODE = '42704';
+    END IF;
+    IF NOT coalesce(pg_has_role(topic.caller(), to_regrole(quote_ident(g.owner_role)), 'USAGE'), false) THEN
+        RAISE EXCEPTION 'topic: GROUP_AUTHORIZATION_FAILED: role % is not a member of %, the owner of share group %',
+            topic.caller(), g.owner_role, g.group_name USING ERRCODE = '42501';
+    END IF;
+    RETURN g;
+END
+$$;
+
+-- Removes the group with its state and its dead letters on every topic.
+CREATE FUNCTION topic.drop_share_group(group_name text) RETURNS void
+LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog, pg_temp
+AS $$
+    DELETE FROM topic.share_groups g USING topic.owned_share_group($1) o WHERE g.group_name = o.group_name
+$$;
+
+-- Removes the group's state on one topic, so it no longer holds retention there. Dead letters stay.
+-- The next share_acquire on the topic binds the group again, at the oldest record.
+CREATE FUNCTION topic.unbind_share_group(topic text, group_name text) RETURNS void
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp
+AS $$
+DECLARE
+    s text := split_part(unbind_share_group.topic, '.', 1);
+    t text := substr(unbind_share_group.topic, length(s) + 2);
+    g topic.share_groups := topic.owned_share_group(unbind_share_group.group_name);
+BEGIN
+    DELETE FROM topic.share_positions p WHERE p.schema_name = s AND p.topic = t AND p.group_name = g.group_name;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'topic.unbind_share_group: share group % is not bound to topic %',
+            g.group_name, unbind_share_group.topic USING ERRCODE = '42704';
+    END IF;
+END
+$$;
+
+CREATE FUNCTION topic.set_share_max_in_flight(group_name text, max_in_flight int) RETURNS void
+LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog, pg_temp
+AS $$
+    UPDATE topic.share_groups g SET max_in_flight = $2
+    FROM topic.owned_share_group($1) o WHERE g.group_name = o.group_name
+$$;
+
+-- NULL holds retention for as long as a record is unfinished.
+CREATE FUNCTION topic.set_share_max_hold(group_name text, max_hold interval) RETURNS void
+LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog, pg_temp
+AS $$
+    UPDATE topic.share_groups g SET max_hold = $2
+    FROM topic.owned_share_group($1) o WHERE g.group_name = o.group_name
+$$;
+
+-- The group, when the caller is a member of the group's owner, may consume the topic, and the group's
+-- owner may act as the topic's owner. A role that only reads a topic therefore cannot start a group of
+-- its own on it and hold its retention.
 CREATE FUNCTION topic.share_access(topic text, group_name text) RETURNS topic.share_groups
 LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp
 AS $$
@@ -359,10 +444,7 @@ BEGIN
         RAISE EXCEPTION 'topic: role % may not consume topic %', topic.caller(), share_access.topic
             USING ERRCODE = '42501';
     END IF;
-    SELECT * INTO g FROM topic.share_groups x WHERE x.group_name = share_access.group_name;
-    IF NOT FOUND THEN
-        RAISE EXCEPTION 'topic: share group % does not exist', share_access.group_name USING ERRCODE = '42704';
-    END IF;
+    g := topic.owned_share_group(share_access.group_name);
     IF NOT coalesce(pg_has_role(to_regrole(quote_ident(g.owner_role)), queue_owner, 'USAGE'), false) THEN
         RAISE EXCEPTION 'topic: role %, the owner of share group %, does not own topic %',
             g.owner_role, g.group_name, share_access.topic USING ERRCODE = '42501';
@@ -371,58 +453,13 @@ BEGIN
 END
 $$;
 
--- Moves start_offset past the leading run of finished records and deletes their rows. It skips a band
--- that another transaction has locked: the next call catches up.
-CREATE FUNCTION topic.share_advance(s text, t text, grp text, b smallint) RETURNS void
-LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp
-AS $$
-DECLARE
-    p topic.share_positions;
-    low bigint;
-BEGIN
-    IF (SELECT r.state IN ('available', 'acquired') FROM topic.share_records r
-        WHERE r.schema_name = s AND r.topic = t AND r.group_name = grp AND r.band = b
-        ORDER BY r.log_offset LIMIT 1) THEN
-        RETURN;
-    END IF;
-    -- Lock the position only when the window can move. A lock held for nothing, until the caller
-    -- commits, makes every other consumer skip the band.
-    SELECT * INTO p FROM topic.share_positions x
-    WHERE x.schema_name = s AND x.topic = t AND x.group_name = grp AND x.band = b;
-    IF NOT FOUND OR coalesce((SELECT r.log_offset FROM topic.share_records r
-                              WHERE r.schema_name = s AND r.topic = t AND r.group_name = grp AND r.band = b
-                                AND r.state IN ('available', 'acquired')
-                              ORDER BY r.log_offset LIMIT 1), p.end_offset) <= p.start_offset THEN
-        RETURN;
-    END IF;
-    SELECT * INTO p FROM topic.share_positions x
-    WHERE x.schema_name = s AND x.topic = t AND x.group_name = grp AND x.band = b
-    FOR NO KEY UPDATE SKIP LOCKED;
-    IF NOT FOUND THEN
-        RETURN;
-    END IF;
-    SELECT r.log_offset INTO low FROM topic.share_records r
-    WHERE r.schema_name = s AND r.topic = t AND r.group_name = grp AND r.band = b
-      AND r.state IN ('available', 'acquired')
-    ORDER BY r.log_offset LIMIT 1;
-    low := coalesce(low, p.end_offset);
-    IF low <= p.start_offset THEN
-        RETURN;
-    END IF;
-    DELETE FROM topic.share_records r
-    WHERE r.schema_name = s AND r.topic = t AND r.group_name = grp AND r.band = b AND r.log_offset < low;
-    UPDATE topic.share_positions x SET start_offset = low
-    WHERE x.schema_name = s AND x.topic = t AND x.group_name = grp AND x.band = b;
-END
-$$;
-
 CREATE FUNCTION topic.share_archive(s text, t text, grp text, b smallint, o bigint, deliveries int, reason text)
 RETURNS void
 LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp
 AS $$
 BEGIN
-    PERFORM topic.share_bury(s, t, grp, b, o, deliveries, reason);
-    UPDATE topic.share_records r SET state = 'archived', member_id = NULL, lock_until = NULL
+    PERFORM topic.share_bury(s, t, grp, b, ARRAY[o], ARRAY[deliveries], reason);
+    DELETE FROM topic.share_records r
     WHERE r.schema_name = s AND r.topic = t AND r.group_name = grp AND r.band = b AND r.log_offset = o;
 END
 $$;
@@ -465,7 +502,7 @@ BEGIN
 END
 $$;
 
--- Gives back the deliveries whose lock ran out, then moves each band's window past what is finished.
+-- Gives back the deliveries whose lock ran out.
 CREATE FUNCTION topic.share_expire(s text, t text, g topic.share_groups) RETURNS void
 LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp
 AS $$
@@ -478,8 +515,6 @@ BEGIN
              ORDER BY x.band, x.log_offset FOR UPDATE SKIP LOCKED LOOP
         PERFORM topic.share_return(s, t, g, r.band, r.log_offset, r.delivery_count, interval '0');
     END LOOP;
-    PERFORM topic.share_advance(s, t, g.group_name, q.band)
-    FROM topic.topic_band_position q WHERE q.schema_name = s AND q.topic = t ORDER BY q.band;
 END
 $$;
 
@@ -502,43 +537,70 @@ AS $$
     RETURNING x.band, x.log_offset, x.delivery_count, x.lock_until
 $$;
 
--- Widens the window over new records. The bands come in random order, so a busy band does not starve
--- the others.
-CREATE FUNCTION topic.share_widen(s text, t text, g topic.share_groups, member text, max_records int)
+-- Widens the window of one band. Only this moves end_offset for a member, and it moves start_offset up
+-- to the oldest unfinished record in the same update, so an acknowledgement locks no position.
+CREATE FUNCTION topic.share_widen_band(s text, t text, g topic.share_groups, member text, b smallint,
+                                       next_offset bigint, oldest_offset bigint, wanted int)
 RETURNS TABLE (band smallint, log_offset bigint, delivery_count int, lock_until timestamptz)
 LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp
 AS $$
 #variable_conflict use_column
 DECLARE
     p topic.share_positions;
-    b record;
-    wanted int := max_records;
     first_offset bigint;
-    room bigint;
     n bigint;
 BEGIN
+    SELECT * INTO p FROM topic.share_positions x
+    WHERE x.schema_name = s AND x.topic = t AND x.group_name = g.group_name AND x.band = b
+    FOR NO KEY UPDATE SKIP LOCKED;
+    IF NOT FOUND THEN
+        RETURN;
+    END IF;
+    first_offset := greatest(p.end_offset, share_widen_band.oldest_offset);
+    SELECT least(g.max_in_flight - count(*), wanted, share_widen_band.next_offset - first_offset) INTO n
+    FROM topic.share_records x
+    WHERE x.schema_name = s AND x.topic = t AND x.group_name = g.group_name AND x.band = b;
+    IF n <= 0 THEN
+        RETURN;
+    END IF;
+    RETURN QUERY
+    INSERT INTO topic.share_records AS x
+        (schema_name, topic, group_name, band, log_offset, state, delivery_count, member_id, lock_until)
+    SELECT s, t, g.group_name, b, o, 'acquired', 1, member, clock_timestamp() + g.lock_duration
+    FROM generate_series(first_offset, first_offset + n - 1) o
+    RETURNING x.band, x.log_offset, x.delivery_count, x.lock_until;
+    UPDATE topic.share_positions x
+    SET end_offset = first_offset + n,
+        start_offset = (SELECT min(r.log_offset) FROM topic.share_records r
+                        WHERE r.schema_name = s AND r.topic = t AND r.group_name = g.group_name AND r.band = b)
+    WHERE x.schema_name = s AND x.topic = t AND x.group_name = g.group_name AND x.band = b;
+END
+$$;
+
+-- Widens the window over new records. The bands come in random order, so a busy band does not starve
+-- the others. A band with nothing new or no room is passed over without a lock: a lock is held until
+-- the caller commits, and would keep other members off the records that arrive meanwhile.
+CREATE FUNCTION topic.share_widen(s text, t text, g topic.share_groups, member text, max_records int)
+RETURNS TABLE (band smallint, log_offset bigint, delivery_count int, lock_until timestamptz)
+LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp
+AS $$
+#variable_conflict use_column
+DECLARE
+    b record;
+    wanted int := max_records;
+    n int;
+BEGIN
     FOR b IN SELECT q.band, q.next_offset, q.oldest_offset FROM topic.topic_band_position q
-             WHERE q.schema_name = s AND q.topic = t ORDER BY random() LOOP
+             JOIN topic.share_positions x
+               ON x.schema_name = q.schema_name AND x.topic = q.topic AND x.group_name = g.group_name AND x.band = q.band
+             WHERE q.schema_name = s AND q.topic = t AND greatest(x.end_offset, q.oldest_offset) < q.next_offset
+               AND (SELECT count(*) FROM topic.share_records r
+                    WHERE r.schema_name = s AND r.topic = t AND r.group_name = g.group_name AND r.band = q.band)
+                   < g.max_in_flight
+             ORDER BY random() LOOP
         EXIT WHEN wanted <= 0;
-        SELECT * INTO p FROM topic.share_positions x
-        WHERE x.schema_name = s AND x.topic = t AND x.group_name = g.group_name AND x.band = b.band
-        FOR NO KEY UPDATE SKIP LOCKED;
-        CONTINUE WHEN NOT FOUND;
-        first_offset := greatest(p.end_offset, b.oldest_offset);
-        CONTINUE WHEN first_offset >= b.next_offset;
-        SELECT g.max_in_flight - count(*) INTO room FROM topic.share_records x
-        WHERE x.schema_name = s AND x.topic = t AND x.group_name = g.group_name AND x.band = b.band
-          AND x.state IN ('available', 'acquired');
-        n := least(room, wanted, b.next_offset - first_offset);
-        CONTINUE WHEN n <= 0;
-        RETURN QUERY
-        INSERT INTO topic.share_records AS x
-            (schema_name, topic, group_name, band, log_offset, state, delivery_count, member_id, lock_until)
-        SELECT s, t, g.group_name, b.band, o, 'acquired', 1, member, clock_timestamp() + g.lock_duration
-        FROM generate_series(first_offset, first_offset + n - 1) o
-        RETURNING x.band, x.log_offset, x.delivery_count, x.lock_until;
-        UPDATE topic.share_positions x SET end_offset = first_offset + n
-        WHERE x.schema_name = s AND x.topic = t AND x.group_name = g.group_name AND x.band = b.band;
+        RETURN QUERY SELECT * FROM topic.share_widen_band(s, t, g, member, b.band, b.next_offset, b.oldest_offset, wanted);
+        GET DIAGNOSTICS n = ROW_COUNT;
         wanted := wanted - n;
     END LOOP;
 END
@@ -570,6 +632,26 @@ BEGIN
 END
 $$;
 
+-- Gives back records that a member claimed and whose payload it cannot read, without counting the
+-- delivery: the member never had the job.
+CREATE FUNCTION topic.share_hand_back(topic text, group_name text, member_id text, bands smallint[], offsets bigint[])
+RETURNS void
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp
+AS $$
+DECLARE
+    s text := split_part(share_hand_back.topic, '.', 1);
+    t text := substr(share_hand_back.topic, length(s) + 2);
+    g topic.share_groups := topic.share_access(share_hand_back.topic, share_hand_back.group_name);
+BEGIN
+    UPDATE topic.share_records x
+    SET state = 'available', member_id = NULL, lock_until = NULL, delivery_count = x.delivery_count - 1,
+        available_at = now() + greatest(g.backoff, interval '1 second')
+    FROM unnest(share_hand_back.bands, share_hand_back.offsets) u(band, log_offset)
+    WHERE x.schema_name = s AND x.topic = t AND x.group_name = g.group_name AND x.band = u.band
+      AND x.log_offset = u.log_offset AND x.state = 'acquired' AND x.member_id = share_hand_back.member_id;
+END
+$$;
+
 CREATE FUNCTION topic.share_acquire(topic text, group_name text, member_id text, max_records int DEFAULT 10)
 RETURNS TABLE (band int, log_offset bigint, delivery_count int, key text, value jsonb, headers jsonb,
                published_at timestamptz, lock_until timestamptz)
@@ -582,6 +664,9 @@ DECLARE
     offsets bigint[];
     counts int[];
     locks timestamptz[];
+    r record;
+    unread_bands smallint[] := '{}';
+    unread_offsets bigint[] := '{}';
 BEGIN
     SELECT array_agg(c.band), array_agg(c.log_offset), array_agg(c.delivery_count), array_agg(c.lock_until)
     INTO bands, offsets, counts, locks
@@ -591,13 +676,98 @@ BEGIN
         RETURN;
     END IF;
     -- A statement of its own: its snapshot sees every record that the claim saw.
-    RETURN QUERY EXECUTE format(
-        'SELECT c.band::int, c.log_offset, c.delivery_count, q.key, q.value, q.headers, q.published_at, c.lock_until
+    FOR r IN EXECUTE format(
+        'SELECT c.band, c.log_offset, c.delivery_count, q.found, q.key, q.value, q.headers, q.published_at, c.lock_until
          FROM unnest($1, $2, $3, $4) c(band, log_offset, delivery_count, lock_until)
-         CROSS JOIN LATERAL (SELECT r.key::text AS key, r.value, r.headers, r.published_at FROM %I.%I r
-                             WHERE r.band = c.band AND r.log_offset = c.log_offset LIMIT 1) q
+         LEFT JOIN LATERAL (SELECT true AS found, r.key::text AS key, r.value, r.headers, r.published_at FROM %I.%I r
+                            WHERE r.band = c.band AND r.log_offset = c.log_offset LIMIT 1) q ON true
          ORDER BY c.band, c.log_offset', s, t)
-        USING bands, offsets, counts, locks;
+        USING bands, offsets, counts, locks
+    LOOP
+        IF r.found IS NULL THEN
+            unread_bands := unread_bands || r.band;
+            unread_offsets := unread_offsets || r.log_offset;
+            CONTINUE;
+        END IF;
+        band := r.band;
+        log_offset := r.log_offset;
+        delivery_count := r.delivery_count;
+        key := r.key;
+        value := r.value;
+        headers := r.headers;
+        published_at := r.published_at;
+        lock_until := r.lock_until;
+        RETURN NEXT;
+    END LOOP;
+    IF cardinality(unread_offsets) > 0 THEN
+        PERFORM topic.share_hand_back(share_acquire.topic, share_acquire.group_name, share_acquire.member_id,
+                                      unread_bands, unread_offsets);
+    END IF;
+END
+$$;
+
+-- The acknowledgements of a share_ack call, checked, in band and offset order.
+CREATE FUNCTION topic.share_ack_items(acks jsonb)
+RETURNS TABLE (band smallint, log_offset bigint, kind text, wait interval, reason text)
+LANGUAGE plpgsql STABLE SET search_path = pg_catalog, pg_temp
+AS $$
+#variable_conflict use_column
+BEGIN
+    IF jsonb_typeof(share_ack_items.acks) IS DISTINCT FROM 'array' THEN
+        RAISE EXCEPTION 'topic.share_ack: acks must be a JSON array' USING ERRCODE = '22023';
+    END IF;
+    FOR band, log_offset, kind, wait, reason IN
+        SELECT (e.value->>'band')::smallint, (e.value->>'offset')::bigint, e.value->>'kind',
+               (e.value->>'after')::interval, e.value->>'reason'
+        FROM jsonb_array_elements(share_ack_items.acks) e ORDER BY 1, 2
+    LOOP
+        IF band IS NULL OR log_offset IS NULL OR wait < interval '0'
+           OR coalesce(kind NOT IN ('accept', 'release', 'reject', 'renew'), true) THEN
+            RAISE EXCEPTION 'topic.share_ack: each ack needs band, offset and a kind of accept, release, reject or renew, and after must not be negative'
+                USING ERRCODE = '22023';
+        END IF;
+        RETURN NEXT;
+    END LOOP;
+END
+$$;
+
+-- The default wait of a released record: backoff, doubled for each earlier delivery, at most a day, or
+-- backoff itself when that is longer.
+CREATE FUNCTION topic.share_backoff(backoff interval, deliveries int) RETURNS interval
+LANGUAGE sql IMMUTABLE SET search_path = pg_catalog, pg_temp
+AS $$
+    SELECT CASE WHEN $1 >= interval '1 day' THEN $1
+                ELSE least($1 * (2 ^ least($2 - 1, 16)), interval '1 day') END
+$$;
+
+-- Applies one acknowledgement. False when the member does not hold the record.
+CREATE FUNCTION topic.share_ack_one(s text, t text, g topic.share_groups, member text, b smallint, o bigint,
+                                    kind text, wait interval, reason text) RETURNS boolean
+LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp
+AS $$
+DECLARE
+    deliveries int;
+BEGIN
+    SELECT x.delivery_count INTO deliveries FROM topic.share_records x
+    WHERE x.schema_name = s AND x.topic = t AND x.group_name = g.group_name AND x.band = b AND x.log_offset = o
+      AND x.state = 'acquired' AND x.member_id = member AND x.lock_until > clock_timestamp()
+    FOR UPDATE;
+    IF NOT FOUND THEN
+        RETURN false;
+    END IF;
+    IF kind = 'accept' THEN
+        DELETE FROM topic.share_records x
+        WHERE x.schema_name = s AND x.topic = t AND x.group_name = g.group_name AND x.band = b AND x.log_offset = o;
+    ELSIF kind = 'renew' THEN
+        UPDATE topic.share_records x SET lock_until = clock_timestamp() + g.lock_duration
+        WHERE x.schema_name = s AND x.topic = t AND x.group_name = g.group_name AND x.band = b AND x.log_offset = o;
+    ELSIF kind = 'reject' THEN
+        PERFORM topic.share_archive(s, t, g.group_name, b, o, deliveries, coalesce(reason, 'rejected'));
+    ELSE
+        PERFORM topic.share_return(s, t, g, b, o, deliveries,
+                                   coalesce(wait, topic.share_backoff(g.backoff, deliveries)));
+    END IF;
+    RETURN true;
 END
 $$;
 
@@ -611,68 +781,59 @@ DECLARE
     t text := substr(share_ack.topic, length(s) + 2);
     g topic.share_groups := topic.share_access(share_ack.topic, share_ack.group_name);
     a record;
-    deliveries int;
-    touched smallint[] := '{}';
 BEGIN
-    IF jsonb_typeof(share_ack.acks) IS DISTINCT FROM 'array' THEN
-        RAISE EXCEPTION 'topic.share_ack: acks must be a JSON array' USING ERRCODE = '22023';
-    END IF;
-    FOR a IN SELECT (e.value->>'band')::smallint AS band, (e.value->>'offset')::bigint AS log_offset,
-                    e.value->>'kind' AS kind, (e.value->>'after')::interval AS wait, e.value->>'reason' AS reason
-             FROM jsonb_array_elements(share_ack.acks) e ORDER BY 1, 2 LOOP
-        IF a.band IS NULL OR a.log_offset IS NULL OR a.wait < interval '0'
-           OR coalesce(a.kind NOT IN ('accept', 'release', 'reject', 'renew'), true) THEN
-            RAISE EXCEPTION 'topic.share_ack: each ack needs band, offset and a kind of accept, release, reject or renew, and after must not be negative'
-                USING ERRCODE = '22023';
-        END IF;
-        SELECT x.delivery_count INTO deliveries FROM topic.share_records x
-        WHERE x.schema_name = s AND x.topic = t AND x.group_name = g.group_name
-          AND x.band = a.band AND x.log_offset = a.log_offset
-          AND x.state = 'acquired' AND x.member_id = share_ack.member_id AND x.lock_until > clock_timestamp()
-        FOR UPDATE;
-        IF NOT FOUND THEN
+    FOR a IN SELECT * FROM topic.share_ack_items(share_ack.acks) LOOP
+        IF NOT topic.share_ack_one(s, t, g, share_ack.member_id, a.band, a.log_offset, a.kind, a.wait, a.reason) THEN
             RETURN QUERY SELECT a.band::int, a.log_offset, a.kind, 'this member does not hold the record'::text;
-            CONTINUE;
         END IF;
-        IF a.kind = 'reject' THEN
-            PERFORM topic.share_archive(s, t, g.group_name, a.band, a.log_offset, deliveries,
-                                        coalesce(a.reason, 'rejected'));
-        ELSIF a.kind = 'release' THEN
-            -- The default wait doubles with each delivery. The exponent stops at 16.
-            PERFORM topic.share_return(s, t, g, a.band, a.log_offset, deliveries,
-                coalesce(a.wait, g.backoff * (2 ^ least(deliveries - 1, 16))));
-        ELSE
-            UPDATE topic.share_records x
-            SET state = CASE a.kind WHEN 'accept' THEN 'acknowledged' ELSE x.state END,
-                member_id = CASE a.kind WHEN 'accept' THEN NULL ELSE x.member_id END,
-                lock_until = CASE a.kind WHEN 'renew' THEN clock_timestamp() + g.lock_duration END
-            WHERE x.schema_name = s AND x.topic = t AND x.group_name = g.group_name
-              AND x.band = a.band AND x.log_offset = a.log_offset;
-        END IF;
-        touched := touched || a.band;
     END LOOP;
-    PERFORM topic.share_advance(s, t, g.group_name, u.band)
-    FROM (SELECT DISTINCT unnest(touched) AS band) u ORDER BY u.band;
 END
 $$;
 
--- A worker that shuts down cleanly gives back what it holds, with no backoff.
+-- Gives back what a member holds on one topic.
+CREATE FUNCTION topic.share_release_topic(s text, t text, g topic.share_groups, member text) RETURNS int
+LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp
+AS $$
+DECLARE
+    r record;
+    released int := 0;
+BEGIN
+    FOR r IN SELECT x.band, x.log_offset, x.delivery_count FROM topic.share_records x
+             WHERE x.schema_name = s AND x.topic = t AND x.group_name = g.group_name
+               AND x.member_id = member AND x.state = 'acquired'
+             ORDER BY x.band, x.log_offset FOR UPDATE LOOP
+        PERFORM topic.share_return(s, t, g, r.band, r.log_offset, r.delivery_count, interval '0');
+        released := released + 1;
+    END LOOP;
+    RETURN released;
+END
+$$;
+
+-- A worker that shuts down cleanly gives back what it holds, with no backoff. A topic it may no longer
+-- use is passed over with a warning, and its records return when their locks run out.
 CREATE FUNCTION topic.share_release_member(group_name text, member_id text) RETURNS int
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp
 AS $$
 DECLARE
     g topic.share_groups;
-    r record;
+    q record;
     released int := 0;
 BEGIN
-    FOR r IN SELECT x.schema_name, x.topic, x.band, x.log_offset, x.delivery_count FROM topic.share_records x
+    IF NOT EXISTS (SELECT FROM topic.share_groups x WHERE x.group_name = share_release_member.group_name) THEN
+        RETURN 0;
+    END IF;
+    g := topic.owned_share_group(share_release_member.group_name);
+    FOR q IN SELECT DISTINCT x.schema_name, x.topic FROM topic.share_records x
              WHERE x.group_name = share_release_member.group_name
                AND x.member_id = share_release_member.member_id AND x.state = 'acquired'
-             ORDER BY x.schema_name, x.topic, x.band, x.log_offset FOR UPDATE LOOP
-        g := topic.share_access(r.schema_name || '.' || r.topic, share_release_member.group_name);
-        PERFORM topic.share_return(r.schema_name, r.topic, g, r.band, r.log_offset, r.delivery_count, interval '0');
-        PERFORM topic.share_advance(r.schema_name, r.topic, g.group_name, r.band);
-        released := released + 1;
+             ORDER BY x.schema_name, x.topic LOOP
+        BEGIN
+            g := topic.share_access(q.schema_name || '.' || q.topic, share_release_member.group_name);
+        EXCEPTION WHEN insufficient_privilege THEN
+            RAISE WARNING 'topic.share_release_member: %', SQLERRM;
+            CONTINUE;
+        END;
+        released := released + topic.share_release_topic(q.schema_name, q.topic, g, share_release_member.member_id);
     END LOOP;
     RETURN released;
 END
@@ -782,38 +943,138 @@ BEGIN
 END
 $$;
 
+-- When retention could first have dropped the partition with this bound.
+CREATE FUNCTION topic.share_hold_since(bound text, retention interval) RETURNS timestamptz
+LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp
+AS $$
+    SELECT substring($1 FROM ' TO \(''([^'']+)''\)$')::timestamptz + $2
+$$;
+
+-- Takes up to 10,000 records of one window, up to an offset, out of it.
+CREATE FUNCTION topic.share_take_window(s text, t text, grp text, b smallint, highest bigint,
+                                        OUT offsets bigint[], OUT counts int[])
+LANGUAGE sql SET search_path = pg_catalog, pg_temp
+AS $$
+    WITH picked AS MATERIALIZED (
+        SELECT r.log_offset FROM topic.share_records r
+        WHERE r.schema_name = $1 AND r.topic = $2 AND r.group_name = $3 AND r.band = $4 AND r.log_offset <= $5
+        ORDER BY r.log_offset LIMIT 10000 FOR UPDATE SKIP LOCKED),
+    gone AS (
+        DELETE FROM topic.share_records r USING picked k
+        WHERE r.schema_name = $1 AND r.topic = $2 AND r.group_name = $3 AND r.band = $4 AND r.log_offset = k.log_offset
+        RETURNING r.log_offset, r.delivery_count)
+    SELECT coalesce(array_agg(log_offset ORDER BY log_offset), '{}'),
+           coalesce(array_agg(delivery_count ORDER BY log_offset), '{}')
+    FROM gone
+$$;
+
+-- Moves the unfinished records of one band, up to the highest offset of a partition, to share_dead.
+-- One call moves at most 10,000: those of the window first, then records not yet taken.
+CREATE FUNCTION topic.share_give_up_band(s text, t text, grp text, b smallint, highest bigint) RETURNS void
+LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp
+AS $$
+DECLARE
+    p topic.share_positions;
+    offsets bigint[];
+    counts int[];
+    first_offset bigint;
+    last_offset bigint;
+BEGIN
+    SELECT * INTO p FROM topic.share_positions x
+    WHERE x.schema_name = s AND x.topic = t AND x.group_name = grp AND x.band = b
+    FOR NO KEY UPDATE SKIP LOCKED;
+    IF NOT FOUND THEN
+        RETURN;
+    END IF;
+    SELECT w.offsets, w.counts INTO offsets, counts FROM topic.share_take_window(s, t, grp, b, highest) w;
+    SELECT greatest(p.end_offset, q.oldest_offset) INTO first_offset FROM topic.topic_band_position q
+    WHERE q.schema_name = s AND q.topic = t AND q.band = b;
+    last_offset := least(highest, first_offset + 9999 - cardinality(offsets));
+    IF last_offset >= first_offset THEN
+        offsets := offsets || ARRAY(SELECT generate_series(first_offset, last_offset));
+        counts := counts || array_fill(0, ARRAY[(last_offset - first_offset + 1)::int]);
+        p.end_offset := last_offset + 1;
+    END IF;
+    IF cardinality(offsets) > 0 THEN
+        PERFORM topic.share_bury(s, t, grp, b, offsets, counts, 'retention');
+        RAISE WARNING 'topic: retention moved % unfinished records of band % of %.% to share_dead, after max_hold',
+            cardinality(offsets), b, s, t;
+    END IF;
+    UPDATE topic.share_positions x
+    SET end_offset = p.end_offset,
+        start_offset = coalesce((SELECT min(r.log_offset) FROM topic.share_records r
+                                 WHERE r.schema_name = s AND r.topic = t AND r.group_name = grp AND r.band = b),
+                                p.end_offset)
+    WHERE x.schema_name = s AND x.topic = t AND x.group_name = grp AND x.band = b;
+END
+$$;
+
+-- Retention wins over a group that has held a partition for longer than its max_hold.
+CREATE FUNCTION topic.share_give_up(s text, t text, held regclass, since timestamptz) RETURNS void
+LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp
+AS $$
+BEGIN
+    IF NOT EXISTS (SELECT FROM topic.share_positions p JOIN topic.share_groups g ON g.group_name = p.group_name
+                   WHERE p.schema_name = s AND p.topic = t AND since + g.max_hold < now()) THEN
+        RETURN;
+    END IF;
+    PERFORM topic.share_give_up_band(s, t, p.group_name, p.band, x.highest)
+    FROM topic.partition_highest(s, t, held) x
+    JOIN topic.share_positions p ON p.schema_name = s AND p.topic = t AND p.band = x.band
+    JOIN topic.share_groups g ON g.group_name = p.group_name AND since + g.max_hold < now()
+    ORDER BY p.group_name, p.band;
+END
+$$;
+
+-- What holds a partition: each group with an unfinished record in it, and whether one of them is past
+-- its max_hold. NULL when no group does.
+CREATE FUNCTION topic.share_hold_reason(s text, t text, held regclass, since timestamptz,
+                                        OUT why text, OUT overdue boolean)
+LANGUAGE sql SET search_path = pg_catalog, pg_temp
+AS $$
+    -- A group name with other characters is quoted as JSON, so it cannot forge the text around it.
+    SELECT string_agg(format('share group %s holds %s unfinished records past retention%s',
+                          CASE WHEN h.group_name ~ '^[A-Za-z0-9_.:-]+$' THEN h.group_name
+                               ELSE to_json(h.group_name)::text END,
+                          h.n,
+                          ', which go to share_dead after ' || to_char($4 + g.max_hold, 'YYYY-MM-DD HH24:MI:SS "UTC"')),
+                      '; ' ORDER BY h.group_name),
+           bool_or($4 + g.max_hold < now())
+    FROM (SELECT p.group_name,
+                 sum(greatest(x.highest + 1 - greatest(p.end_offset, b.oldest_offset), 0)
+                     + (SELECT count(*) FROM topic.share_records r
+                        WHERE r.schema_name = $1 AND r.topic = $2 AND r.group_name = p.group_name
+                          AND r.band = p.band AND r.log_offset <= x.highest)) AS n
+          FROM topic.partition_highest($1, $2, $3) x
+          JOIN topic.share_positions p ON p.schema_name = $1 AND p.topic = $2 AND p.band = x.band
+          JOIN topic.topic_band_position b ON b.schema_name = $1 AND b.topic = $2 AND b.band = x.band
+          GROUP BY p.group_name) h
+    JOIN topic.share_groups g ON g.group_name = h.group_name
+    WHERE h.n > 0
+$$;
+
 -- True while a share group has not finished a record in the partition, so retention must keep it.
-CREATE FUNCTION topic.share_hold(s text, t text, held regclass) RETURNS boolean
+CREATE FUNCTION topic.share_hold(s text, t text, held regclass, since timestamptz) RETURNS boolean
 LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp
 AS $$
 DECLARE
     why text;
+    overdue boolean;
 BEGIN
     IF EXISTS (SELECT FROM topic.share_positions p WHERE p.schema_name = s AND p.topic = t) THEN
-        SELECT string_agg(format('share group %s holds %s unfinished records past retention', h.group_name, h.n),
-                          '; ' ORDER BY h.group_name)
-        INTO why
-        FROM (SELECT p.group_name,
-                     sum(greatest(x.highest + 1 - greatest(p.end_offset, b.oldest_offset), 0)
-                         + (SELECT count(*) FROM topic.share_records r
-                            WHERE r.schema_name = s AND r.topic = t AND r.group_name = p.group_name
-                              AND r.band = p.band AND r.state IN ('available', 'acquired')
-                              AND r.log_offset <= x.highest)) AS n
-              FROM topic.partition_highest(s, t, held) x
-              JOIN topic.share_positions p ON p.schema_name = s AND p.topic = t AND p.band = x.band
-              JOIN topic.topic_band_position b ON b.schema_name = s AND b.topic = t AND b.band = x.band
-              GROUP BY p.group_name) h
-        WHERE h.n > 0;
+        SELECT r.why, r.overdue INTO why, overdue FROM topic.share_hold_reason(s, t, held, since) r;
     END IF;
     IF why IS NULL THEN
         UPDATE topic.topic_config c SET retention_held = NULL
         WHERE c.schema_name = s AND c.topic = t AND c.retention_held IS NOT NULL;
         RETURN false;
     END IF;
-    -- A short hold: the partition goes soon after the group finishes its records.
+    -- A short hold: the partition goes soon after the group finishes its records. A group past its
+    -- max_hold is looked at again at the next tick.
     UPDATE topic.topic_config c
     SET retention_held = why, detaching = NULL,
-        retention_hold_until = clock_timestamp() + least(c.retention_interval, interval '1 minute')
+        retention_hold_until = CASE WHEN overdue THEN NULL
+                                    ELSE clock_timestamp() + least(c.retention_interval, interval '1 minute') END
     WHERE c.schema_name = s AND c.topic = t;
     RAISE LOG 'topic: retention keeps %: %', held, why;
     RETURN true;
@@ -830,17 +1091,29 @@ GRANT SELECT ON topic.share_groups, topic.share_positions, topic.share_records, 
     TO PUBLIC;
 GRANT INSERT (schema_name, topic, band, key, value, headers, not_before) ON topic.scheduled TO PUBLIC;
 GRANT SELECT ON topic.share_backlog TO pg_monitor;
+REVOKE EXECUTE ON FUNCTION topic.owned_share_group(text) FROM PUBLIC;
 REVOKE EXECUTE ON FUNCTION topic.share_access(text, text) FROM PUBLIC;
 REVOKE EXECUTE ON FUNCTION topic.share_bind(text, text, text) FROM PUBLIC;
 REVOKE EXECUTE ON FUNCTION topic.share_expire(text, text, topic.share_groups) FROM PUBLIC;
 REVOKE EXECUTE ON FUNCTION topic.share_retake(text, text, topic.share_groups, text, int) FROM PUBLIC;
+REVOKE EXECUTE ON FUNCTION topic.share_widen_band(text, text, topic.share_groups, text, smallint, bigint, bigint, int)
+    FROM PUBLIC;
 REVOKE EXECUTE ON FUNCTION topic.share_widen(text, text, topic.share_groups, text, int) FROM PUBLIC;
-REVOKE EXECUTE ON FUNCTION topic.share_advance(text, text, text, smallint) FROM PUBLIC;
+REVOKE EXECUTE ON FUNCTION topic.share_ack_items(jsonb) FROM PUBLIC;
+REVOKE EXECUTE ON FUNCTION topic.share_backoff(interval, int) FROM PUBLIC;
+REVOKE EXECUTE ON FUNCTION topic.share_ack_one(text, text, topic.share_groups, text, smallint, bigint, text, interval, text)
+    FROM PUBLIC;
 REVOKE EXECUTE ON FUNCTION topic.share_archive(text, text, text, smallint, bigint, int, text) FROM PUBLIC;
 REVOKE EXECUTE ON FUNCTION topic.share_return(text, text, topic.share_groups, smallint, bigint, int, interval)
     FROM PUBLIC;
-REVOKE EXECUTE ON FUNCTION topic.share_hold(text, text, regclass) FROM PUBLIC;
-REVOKE EXECUTE ON FUNCTION topic.share_bury(text, text, text, smallint, bigint, int, text) FROM PUBLIC;
+REVOKE EXECUTE ON FUNCTION topic.share_release_topic(text, text, topic.share_groups, text) FROM PUBLIC;
+REVOKE EXECUTE ON FUNCTION topic.share_hold_since(text, interval) FROM PUBLIC;
+REVOKE EXECUTE ON FUNCTION topic.share_take_window(text, text, text, smallint, bigint) FROM PUBLIC;
+REVOKE EXECUTE ON FUNCTION topic.share_give_up_band(text, text, text, smallint, bigint) FROM PUBLIC;
+REVOKE EXECUTE ON FUNCTION topic.share_give_up(text, text, regclass, timestamptz) FROM PUBLIC;
+REVOKE EXECUTE ON FUNCTION topic.share_hold_reason(text, text, regclass, timestamptz) FROM PUBLIC;
+REVOKE EXECUTE ON FUNCTION topic.share_hold(text, text, regclass, timestamptz) FROM PUBLIC;
+REVOKE EXECUTE ON FUNCTION topic.share_bury(text, text, text, smallint, bigint[], int[], text) FROM PUBLIC;
 REVOKE EXECUTE ON FUNCTION topic.partition_highest(text, text, oid) FROM PUBLIC;
 REVOKE EXECUTE ON FUNCTION topic.move_scheduled(text, text, int) FROM PUBLIC;
 

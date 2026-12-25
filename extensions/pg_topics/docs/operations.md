@@ -22,8 +22,9 @@ It returns one row for each topic in the database. Poll it from the tool that al
 | `sync_stalled_since` | When the sync stopped at the record it cannot write. NULL while the sync is not stopped. |
 | `sync_stalled_at_offset` | The offset of that record. `topic.topic_config.sync_stalled_band` holds its band. |
 | `sync_stalled_error` | The error that stopped the sync at that record |
-| `retention_held` | The share group that keeps a partition past retention, and how many records it has not finished. NULL while retention is not held. |
+| `retention_held` | The share group that keeps a partition past retention, how many records it has not finished, and when they become dead letters (`max_hold`). NULL while retention is not held. |
 | `share_dead` | Dead letters of the topic's share groups |
+| `share_expired` | The dead letters among them that retention took after `max_hold`. Alert when it grows. |
 
 `ok` is false when any of these is true:
 
@@ -143,8 +144,9 @@ When `backlog_age` passes `max_backlog_age`, new publishes fail. This stops the 
    superuser. If the log says `cannot connect to <database> over the
    socket`, fix the `local` line in `pg_hba.conf`.
 5. Check `retention_held` in `topic.health()`. A share group has not finished
-   records in the partition. Let its members finish them, or reject them.
-   `ok` stays true while retention is held.
+   records in the partition. Let its members finish them, or reject them. For a
+   group that is no longer used, call `topic.drop_share_group` or
+   `topic.unbind_share_group`. `ok` stays true while retention is held.
 
 ### Publishes hang
 

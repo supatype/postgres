@@ -230,14 +230,53 @@ Delivery is at least once.
 
 ```sql
 SELECT topic.create_share_group('shop.mailer',
-    lock_duration => '30 seconds', delivery_limit => 5, backoff => '10 seconds');
-SELECT topic.grant_consume('shop.orders_q', 'mail_worker');
+    lock_duration => '30 seconds', delivery_limit => 5, backoff => '10 seconds',
+    max_hold => '7 days');
+GRANT shop_owner TO mail_worker;
 ```
 
-The role that creates the group owns it. A share group works on a topic only
-when its owner is a member of the role that owns the topic. A member needs
-`SELECT` on the topic, which `grant_consume` gives. It does not need to be a
-member of the group's owner.
+The role that creates the group owns it, and must own at least one topic. The
+whole database shares group names, so start a name with your schema name. A
+name cannot hold control characters.
+
+To use a group (`share_acquire`, `share_ack`, `share_release_member` and
+`share_lag`), a role needs both of these:
+
+- It is a member of the role that owns the group. Without this the call fails
+  with `GROUP_AUTHORIZATION_FAILED`.
+- It has `SELECT` on the topic.
+
+A share group works on a topic only when the role that owns the group is a
+member of the role that owns the topic.
+
+Warning: a member of the group's owner role therefore also has the rights of
+the topic's owner, unless a grant in the chain does not inherit them. Give
+that membership only to roles that you trust with the topic.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `lock_duration` | 30 seconds | How long a member holds a record |
+| `delivery_limit` | 5 | Deliveries before a record becomes a dead letter |
+| `backoff` | 10 seconds | The wait before a released record is given again |
+| `max_in_flight` | 2,000 | Unfinished records on each band, from 1 to 10,000. Change it with `topic.set_share_max_in_flight(group, n)`. |
+| `max_hold` | 7 days | How long an unfinished record holds retention. NULL holds it for good. Change it with `topic.set_share_max_hold(group, max_hold)`. |
+
+Only a member of the group's owner can change these settings.
+
+### Unbind and drop a group
+
+```sql
+SELECT topic.unbind_share_group('shop.orders_q', 'shop.mailer');
+SELECT topic.drop_share_group('shop.mailer');
+```
+
+`unbind_share_group` removes the group's state on one topic, so it no longer
+holds retention there. Its dead letters stay. Stop the members first: the next
+`share_acquire` on the topic binds the group again, at the oldest record.
+
+`drop_share_group` removes the group with its state and its dead letters on
+every topic. Requeue or copy the dead letters you want to keep before you drop
+it. Only a member of the group's owner can do either.
 
 A group starts on a topic at the oldest record the topic still has, the first
 time a member calls `share_acquire` on it. Until then, retention does not
@@ -257,8 +296,14 @@ member that asks. `share_acquire` never waits for another transaction, so it
 skips a band that another member is using. An empty result means that nothing
 is free for this member now: wait, then ask again.
 
-Run `share_acquire` in a transaction of its own. While its transaction is
-open, other members cannot take new records from the same band.
+Run `share_acquire` in a transaction of its own. While a transaction that took
+new records from a band is open, other members cannot take new records from
+that band. An acquire that took none blocks no one.
+
+When a record's row is no longer in the topic, for example because the owner
+deleted it, `share_acquire` does not return it. It gives the record back after
+the group's `backoff`, and does not count the delivery. Such a record stays
+unfinished until `max_hold` or `unbind_share_group` removes it.
 
 ```sql
 SELECT * FROM topic.share_ack('shop.orders_q', 'shop.mailer', 'worker-1',
@@ -270,7 +315,7 @@ SELECT * FROM topic.share_ack('shop.orders_q', 'shop.mailer', 'worker-1',
 | Kind | Effect |
 |---|---|
 | `accept` | The record is done. |
-| `release` | The record is given again after `after`. The default is the group's `backoff`, doubled for each earlier delivery, at most 65,536 times `backoff`. |
+| `release` | The record is given again after `after`. The default is the group's `backoff`, doubled for each earlier delivery, at most 1 day, or `backoff` when that is longer. |
 | `reject` | The record becomes a dead letter at once, with `reason`. |
 | `renew` | The lock runs for another `lock_duration`. |
 
@@ -278,18 +323,21 @@ SELECT * FROM topic.share_ack('shop.orders_q', 'shop.mailer', 'worker-1',
 member does not hold, for example because the lock ran out.
 
 `share_ack` joins your transaction. Do the work in this database and
-acknowledge in one commit.
+acknowledge in one commit. An open acknowledgement does not keep other members
+off the band.
 
 A worker that shuts down gives back what it holds with
 `topic.share_release_member('shop.mailer', 'worker-1')`. These records are
-ready at once.
+ready at once. A topic that the role can no longer use is passed over with a
+warning.
 
 ### Dead letters
 
 A record that is released or whose lock runs out on its `delivery_limit`th
 delivery is copied to `topic.share_dead` with the reason
 `delivery limit reached`. The copy stays when retention drops the record.
-The owner of the group reads it:
+The owner of the topic reads it. So does a member of the group's owner, for as
+long as that role may use the group on the topic:
 
 ```sql
 SELECT * FROM topic.share_dead WHERE group_name = 'shop.mailer';
@@ -314,9 +362,19 @@ not part of the Kafka protocol.
 ### Retention
 
 Retention keeps a partition while a share group has an unfinished record in
-it. `topic.health()` then shows the group and the count in `retention_held`.
-Finish or reject the records, and the partition is dropped within about a
-minute. Ordinary groups do not hold retention.
+it. `topic.health()` then shows the group, the count, and when retention wins,
+in `retention_held`. Finish or reject the records, and the partition is
+dropped within about a minute. Ordinary groups do not hold retention.
+
+The hold lasts at most `max_hold`, counted from the time retention could first
+have dropped the partition. After that, the group's unfinished records in the
+partition become dead letters with the reason `retention`, and the partition
+is dropped. The partition worker moves up to 10,000 records of each band
+about every 10 seconds. `share_expired` in `health()` counts those dead
+letters.
+
+Warning: a shorter `set_retention` moves that time earlier, so records can
+become dead letters at once.
 
 ### Watch a group
 
@@ -356,4 +414,5 @@ same bytes.
 | `topic.describe_configs(topic)` | The Kafka configs of a topic |
 | `topic.describe_group(group_name)` | The members of a group |
 | `topic.create_share_group`, `topic.share_acquire`, `topic.share_ack`, `topic.share_lag` | A job queue on a topic, see [Share groups](#share-groups) |
+| `topic.set_share_max_in_flight`, `topic.set_share_max_hold`, `topic.unbind_share_group`, `topic.drop_share_group` | Manage a share group |
 | `topic.health()` and the monitoring views | See [Operate](operations.md) |
