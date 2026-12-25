@@ -1,6 +1,6 @@
 [package]
 name = "pg_keyspace"
-version = "0.7.1"
+version = "0.7.2"
 edition = "2021"
 description = "Postgres-native RESP (Redis-compatible) keyspace + transparent PostgREST row cache"
 license = "PostgreSQL"

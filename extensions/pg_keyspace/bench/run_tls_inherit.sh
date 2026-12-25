@@ -75,6 +75,12 @@ resp_tls() {
   printf 'PING\r\n' | timeout 5 openssl s_client -connect 127.0.0.1:$RESP -quiet 2>/dev/null \
     | tr -d '[:space:]' | sed 's/^+//'
 }
+# How many bytes of a 1 MB ECHO come back over TLS. Far more than rustls buffers in
+# either direction, where PING fits in one record.
+resp_tls_echo_1mb() {
+  { printf '*2\r\n$4\r\nECHO\r\n$1000000\r\n'; head -c 1000000 /dev/zero | tr '\0' v; printf '\r\n'; } \
+    | timeout 10 openssl s_client -connect 127.0.0.1:$RESP -quiet 2>/dev/null | tr -cd v | wc -c | tr -d '[:space:]'
+}
 # SHA-256 fingerprint of the certificate a port actually serves.
 fp_served() { timeout 5 openssl s_client -connect 127.0.0.1:$1 ${2:-} </dev/null 2>/dev/null \
   | openssl x509 -noout -fingerprint -sha256 2>/dev/null | sed 's/.*=//'; }
@@ -164,6 +170,7 @@ restart
 chk "postgres is serving TLS" "on" "$(psql_ 'SHOW ssl')"
 chk "no pg_keyspace cert is configured" "" "$(psql_ 'SHOW pg_keyspace.tls_cert_file')"
 chk "the RESP port now speaks TLS" "PONG" "$(resp_tls)"
+chk "and a 1 MB command and reply get through it" "1000000" "$(resp_tls_echo_1mb)"
 chk "and plaintext no longer gets through" "no" \
     "$([ "$(resp_plain)" = "PONG" ] && echo yes || echo no)"
 SERVED=$(fp_served $RESP)
