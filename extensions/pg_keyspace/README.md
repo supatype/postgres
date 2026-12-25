@@ -1524,6 +1524,24 @@ it has bytes in flight: a tenant a full ring is shutting out holds nothing, and
 counting only occupancy makes the tenant that most needs the policy invisible to
 it.
 
+#### Client input
+
+What one connection can make the worker buffer is bounded, whether or not it has
+logged in:
+
+| Limit | Before `AUTH`, when it is required | Otherwise |
+|---|---|---|
+| Line without a newline (inline command, `*<n>`, `$<n>`) | 64 KiB | 1 MiB |
+| Arguments in one command | 10 | 1 048 576 |
+| One argument | 16 KiB | `pg_keyspace.max_value_bytes` |
+| One whole command | (from the two above) | 1 GiB, or a little over `max_value_bytes` if that is larger |
+
+These are the Valkey/Redis figures, except that they stop at 64 KiB for a line
+after `AUTH` too. A command past one of them closes the
+connection. A connection with commands still waiting to run, or with 1 MiB of
+replies it has not read, is not read from until that clears, so a client that
+sends faster than it is served is slowed by TCP rather than buffered.
+
 #### Cache memory
 
 The same shape of problem one layer up: a cold-key flood from one tenant simply

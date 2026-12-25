@@ -21,6 +21,59 @@ pub const DEFAULT_MAX_BULK_LEN: usize = 512 * 1024 * 1024;
 /// client cannot exhaust memory with a header alone.
 pub const MAX_MULTIBULK_LEN: i64 = 1024 * 1024;
 
+/// Longest line this server will wait for the end of: an inline command, or the
+/// `*<n>` / `$<n>` header in front of a RESP one. A line announces no length, so
+/// without this a client that never sends a newline is buffered for as long as it
+/// keeps sending. Valkey/Redis stop at 64 KiB (`PROTO_INLINE_MAX_SIZE`); this is
+/// larger because inline commands past that have always worked here, a 64 KiB
+/// `PUBLISH` through `redis-cli --pipe` among them.
+pub const MAX_LINE_LEN: usize = 1024 * 1024;
+
+/// Largest whole command, headers included. Matches the Valkey/Redis
+/// `client-query-buffer-limit` default. The argument count and the argument
+/// length are each bounded on their own, but their product is not.
+pub const MAX_REQUEST_LEN: usize = 1024 * 1024 * 1024;
+
+/// What a connection that has not logged in may send, on a server that requires
+/// AUTH. The same figures as Valkey/Redis: room for `HELLO 3 AUTH user secret
+/// SETNAME name`, and for a token used as a password.
+pub const UNAUTH_MAX_ARGS: i64 = 10;
+pub const UNAUTH_MAX_BULK_LEN: usize = 16 * 1024;
+pub const UNAUTH_MAX_LINE_LEN: usize = 64 * 1024;
+
+/// How large a command [`parse`] accepts. Past any of these it answers
+/// [`Parse::Error`] on what was announced, before the payload is buffered.
+#[derive(Clone, Copy)]
+pub struct Limits {
+    pub max_args: i64,
+    pub max_bulk: usize,
+    pub max_line: usize,
+    pub max_request: usize,
+}
+
+impl Limits {
+    /// For a client allowed to run commands. `max_bulk` is
+    /// `pg_keyspace.max_value_bytes`; a value that large always fits in a request.
+    pub fn new(max_bulk: usize) -> Limits {
+        Limits {
+            max_args: MAX_MULTIBULK_LEN,
+            max_bulk,
+            max_line: MAX_LINE_LEN,
+            max_request: MAX_REQUEST_LEN.max(max_bulk.saturating_add(MAX_LINE_LEN)),
+        }
+    }
+
+    /// For a client that has yet to AUTH.
+    pub fn unauthenticated(max_bulk: usize) -> Limits {
+        Limits {
+            max_args: UNAUTH_MAX_ARGS,
+            max_bulk: max_bulk.min(UNAUTH_MAX_BULK_LEN),
+            max_line: UNAUTH_MAX_LINE_LEN,
+            ..Limits::new(max_bulk)
+        }
+    }
+}
+
 /// Result of trying to parse one request from the front of `buf`.
 pub enum Parse {
     /// A full command: `args` holds (start,end) byte ranges into `buf`;
@@ -33,26 +86,26 @@ pub enum Parse {
 }
 
 /// Parse one command, appending argument byte-ranges into `args`.
-pub fn parse(buf: &[u8], args: &mut Vec<(usize, usize)>, max_bulk: usize) -> Parse {
+pub fn parse(buf: &[u8], args: &mut Vec<(usize, usize)>, limits: Limits) -> Parse {
     args.clear();
     if buf.is_empty() {
         return Parse::Incomplete;
     }
     if buf[0] == b'*' {
-        parse_array(buf, args, max_bulk)
+        parse_array(buf, args, limits)
     } else {
-        parse_inline(buf, args)
+        parse_inline(buf, args, limits.max_line)
     }
 }
 
-fn parse_array(buf: &[u8], args: &mut Vec<(usize, usize)>, max_bulk: usize) -> Parse {
+fn parse_array(buf: &[u8], args: &mut Vec<(usize, usize)>, limits: Limits) -> Parse {
     let mut pos = 0;
-    let (n, adv) = match read_int_line(&buf[pos..]) {
+    let (n, adv) = match read_int_line(&buf[pos..], limits.max_line) {
         IntLine::Ok(v, a) => (v, a),
         IntLine::NeedMore => return Parse::Incomplete,
         IntLine::Bad => return Parse::Error,
     };
-    if n < 0 || n > MAX_MULTIBULK_LEN {
+    if n < 0 || n > limits.max_args {
         return Parse::Error;
     }
     pos += adv;
@@ -63,7 +116,7 @@ fn parse_array(buf: &[u8], args: &mut Vec<(usize, usize)>, max_bulk: usize) -> P
         if buf[pos] != b'$' {
             return Parse::Error;
         }
-        let (len, adv) = match read_int_line(&buf[pos..]) {
+        let (len, adv) = match read_int_line(&buf[pos..], limits.max_line) {
             IntLine::Ok(v, a) => (v, a),
             IntLine::NeedMore => return Parse::Incomplete,
             IntLine::Bad => return Parse::Error,
@@ -73,11 +126,14 @@ fn parse_array(buf: &[u8], args: &mut Vec<(usize, usize)>, max_bulk: usize) -> P
         // the persistence ring) and must not be buffered either (announcing a
         // huge length is otherwise a memory-exhaustion vector, since the
         // connection would keep reading until the bytes arrived).
-        if len < 0 || len as usize > max_bulk {
+        if len < 0 || len as usize > limits.max_bulk {
             return Parse::Error;
         }
         pos += adv;
         let end = pos + len as usize;
+        if end > limits.max_request {
+            return Parse::Error;
+        }
         if end + 2 > buf.len() {
             return Parse::Incomplete;
         }
@@ -90,10 +146,11 @@ fn parse_array(buf: &[u8], args: &mut Vec<(usize, usize)>, max_bulk: usize) -> P
     Parse::Complete { consumed: pos }
 }
 
-fn parse_inline(buf: &[u8], args: &mut Vec<(usize, usize)>) -> Parse {
+fn parse_inline(buf: &[u8], args: &mut Vec<(usize, usize)>, max_line: usize) -> Parse {
     let nl = match buf.iter().position(|&c| c == b'\n') {
-        Some(i) => i,
-        None => return Parse::Incomplete,
+        Some(i) if i <= max_line => i,
+        None if buf.len() <= max_line => return Parse::Incomplete,
+        _ => return Parse::Error,
     };
     let line_end = if nl > 0 && buf[nl - 1] == b'\r' {
         nl - 1
@@ -137,10 +194,11 @@ enum IntLine {
 /// is free to send twenty of them, and `val * 10` on an i64 either panics in a
 /// debug build or wraps in a release one, handing the caller a length nobody
 /// sent and no client could have sent.
-fn read_int_line(buf: &[u8]) -> IntLine {
+fn read_int_line(buf: &[u8], max_line: usize) -> IntLine {
     let nl = match buf.iter().position(|&c| c == b'\n') {
         Some(n) => n,
-        None => return IntLine::NeedMore,
+        None if buf.len() <= max_line => return IntLine::NeedMore,
+        None => return IntLine::Bad,
     };
     if nl < 2 || buf[nl - 1] != b'\r' {
         return IntLine::Bad;
@@ -378,7 +436,7 @@ mod tests {
         let over = DEFAULT_MAX_BULK_LEN + 1;
         let req = format!("*2\r\n$3\r\nSET\r\n${over}\r\n");
         assert!(
-            matches!(parse(req.as_bytes(), &mut args, DEFAULT_MAX_BULK_LEN), Parse::Error),
+            matches!(parse(req.as_bytes(), &mut args, Limits::new(DEFAULT_MAX_BULK_LEN)), Parse::Error),
             "a bulk length of {over} must be refused without buffering it"
         );
 
@@ -386,7 +444,7 @@ mod tests {
         // more bytes, so the limit is inclusive and off-by-one free.
         let at = DEFAULT_MAX_BULK_LEN;
         let req = format!("*2\r\n$3\r\nSET\r\n${at}\r\n");
-        assert!(matches!(parse(req.as_bytes(), &mut args, DEFAULT_MAX_BULK_LEN), Parse::Incomplete));
+        assert!(matches!(parse(req.as_bytes(), &mut args, Limits::new(DEFAULT_MAX_BULK_LEN)), Parse::Incomplete));
     }
 
     /// A huge announced argument count is refused too, so `args` growth and
@@ -396,7 +454,7 @@ mod tests {
         let mut args = Vec::new();
         let over = MAX_MULTIBULK_LEN + 1;
         let req = format!("*{over}\r\n");
-        assert!(matches!(parse(req.as_bytes(), &mut args, DEFAULT_MAX_BULK_LEN), Parse::Error));
+        assert!(matches!(parse(req.as_bytes(), &mut args, Limits::new(DEFAULT_MAX_BULK_LEN)), Parse::Error));
     }
 
     /// Ordinary commands are unaffected by the caps.
@@ -406,7 +464,7 @@ mod tests {
         match parse(
             b"*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$2\r\nhi\r\n",
             &mut args,
-            DEFAULT_MAX_BULK_LEN,
+            Limits::new(DEFAULT_MAX_BULK_LEN),
         ) {
             Parse::Complete { consumed } => {
                 // *3\r\n $3\r\nSET\r\n $1\r\nk\r\n $2\r\nhi\r\n
@@ -484,7 +542,7 @@ mod fuzz {
         for _ in 0..20_000 {
             let seed = rng.0;
             let buf = gen(&mut rng);
-            if let Parse::Complete { consumed } = parse(&buf, &mut args, DEFAULT_MAX_BULK_LEN) {
+            if let Parse::Complete { consumed } = parse(&buf, &mut args, Limits::new(DEFAULT_MAX_BULK_LEN)) {
                 check_ranges(&buf, &args, consumed, seed);
             }
         }
@@ -500,10 +558,10 @@ mod fuzz {
         for _ in 0..4_000 {
             let seed = rng.0;
             let buf = gen(&mut rng);
-            let full = parse(&buf, &mut args, DEFAULT_MAX_BULK_LEN);
+            let full = parse(&buf, &mut args, Limits::new(DEFAULT_MAX_BULK_LEN));
             if let Parse::Complete { consumed } = full {
                 for cut in 0..consumed {
-                    match parse(&buf[..cut], &mut args, DEFAULT_MAX_BULK_LEN) {
+                    match parse(&buf[..cut], &mut args, Limits::new(DEFAULT_MAX_BULK_LEN)) {
                         Parse::Complete { consumed: c2 } => panic!(
                             "prefix of {cut} bytes parsed as complete ({c2}) when the \
                              whole command needs {consumed} (seed {seed}): {:?}",
@@ -525,11 +583,11 @@ mod fuzz {
         for _ in 0..4_000 {
             let seed = rng.0;
             let buf = gen(&mut rng);
-            if let Parse::Complete { consumed } = parse(&buf, &mut a1, DEFAULT_MAX_BULK_LEN) {
+            if let Parse::Complete { consumed } = parse(&buf, &mut a1, Limits::new(DEFAULT_MAX_BULK_LEN)) {
                 let first = a1.clone();
                 let mut longer = buf[..consumed].to_vec();
                 longer.extend_from_slice(&gen(&mut rng));
-                match parse(&longer, &mut a2, DEFAULT_MAX_BULK_LEN) {
+                match parse(&longer, &mut a2, Limits::new(DEFAULT_MAX_BULK_LEN)) {
                     Parse::Complete { consumed: c2 } => {
                         assert_eq!(c2, consumed, "consumed changed (seed {seed})");
                         assert_eq!(a2, first, "args changed (seed {seed})");
@@ -553,16 +611,53 @@ mod fuzz {
         let mut args = Vec::new();
         let over = format!("*1\r\n${}\r\n", 1024 + 1);
         assert!(matches!(
-            parse(over.as_bytes(), &mut args, 1024),
+            parse(over.as_bytes(), &mut args, Limits::new(1024)),
             Parse::Error
         ));
         // The boundary itself stays acceptable: a length equal to the limit is
         // legal and merely incomplete until its body arrives.
         let at = format!("*1\r\n${}\r\n", 1024);
         assert!(matches!(
-            parse(at.as_bytes(), &mut args, 1024),
+            parse(at.as_bytes(), &mut args, Limits::new(1024)),
             Parse::Incomplete
         ));
+    }
+
+    #[test]
+    fn a_line_that_never_ends_is_refused() {
+        let mut args = Vec::new();
+        for limits in [Limits::new(1024), Limits::unauthenticated(1024)] {
+            let max = limits.max_line;
+            for prefix in ["", "*", "*1\r\n$"] {
+                let mut buf = prefix.as_bytes().to_vec();
+                buf.resize(prefix.len() + max - 1, b'1');
+                assert!(
+                    matches!(parse(&buf, &mut args, limits), Parse::Incomplete),
+                    "{prefix:?} refused below {max}"
+                );
+                buf.resize(prefix.len() + max + 1, b'1');
+                assert!(
+                    matches!(parse(&buf, &mut args, limits), Parse::Error),
+                    "{prefix:?} still waiting past {max}"
+                );
+            }
+            // The answer does not depend on whether the newline came with the rest.
+            let mut line = vec![b'a'; max + 1];
+            line.push(b'\n');
+            assert!(matches!(parse(&line, &mut args, limits), Parse::Error));
+        }
+    }
+
+    #[test]
+    fn a_command_whose_arguments_add_up_past_the_limit_is_refused() {
+        let mut args = Vec::new();
+        let limits = Limits { max_request: 100, ..Limits::new(64) };
+        let one = format!("$60\r\n{}\r\n", "v".repeat(60));
+        let fits = format!("*1\r\n{one}");
+        assert!(matches!(parse(fits.as_bytes(), &mut args, limits), Parse::Complete { .. }));
+        // Refused on the second header, before its body arrives.
+        let over = format!("*2\r\n{one}$60\r\n");
+        assert!(matches!(parse(over.as_bytes(), &mut args, limits), Parse::Error));
     }
 
     #[test]
@@ -570,7 +665,7 @@ mod fuzz {
         let mut args = Vec::new();
         let over = format!("*{}\r\n", MAX_MULTIBULK_LEN + 1);
         assert!(matches!(
-            parse(over.as_bytes(), &mut args, DEFAULT_MAX_BULK_LEN),
+            parse(over.as_bytes(), &mut args, Limits::new(DEFAULT_MAX_BULK_LEN)),
             Parse::Error
         ));
     }
@@ -583,7 +678,7 @@ mod fuzz {
             "*99999999999999999999\r\n",
             "*1\r\n$-9223372036854775808\r\n",
         ] {
-            match parse(text.as_bytes(), &mut args, DEFAULT_MAX_BULK_LEN) {
+            match parse(text.as_bytes(), &mut args, Limits::new(DEFAULT_MAX_BULK_LEN)) {
                 Parse::Error | Parse::Incomplete => {}
                 Parse::Complete { consumed } => {
                     check_ranges(text.as_bytes(), &args, consumed, 0);

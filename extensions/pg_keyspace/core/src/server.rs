@@ -75,7 +75,7 @@ use crate::durability::Policy;
 use crate::expiry::{self, ExpireCond, ExpireOpt, Rule, StringCmd};
 use crate::prob;
 use crate::pubsub;
-use crate::resp::{self, Parse};
+use crate::resp::{self, Limits, Parse};
 use crate::ring;
 use crate::share::{self, RingShare, TenantId, TenantRates};
 use crate::store::{now_micros, Lookup, Store, KIND_HASH, KIND_LIST, KIND_SET, KIND_ZSET};
@@ -90,6 +90,11 @@ use std::time::{Duration, Instant};
 
 const POLL_MAX: usize = 1024;
 const READ_CHUNK: usize = 64 * 1024;
+
+/// How much one connection may read off its socket before what it read is
+/// parsed. The parser's limits only bound memory if the parser gets to run: a
+/// client that sends as fast as this loop reads would otherwise keep it reading.
+const READ_BUDGET: usize = 1 << 20;
 
 /// A staged write: (key, value, expires_at_micros, kind). `kind` is the value's
 /// type tag so aggregates persist and recover as the right type.
@@ -858,6 +863,12 @@ struct Conn {
     // commands buffered. Revisited next pass rather than being drained now, so
     // one busy connection cannot starve the others.
     backlogged: bool,
+    // The socket may still hold bytes: the last read stopped at READ_BUDGET, or
+    // was not made because commands already in `rbuf` have yet to run. The poller
+    // is edge-triggered and will not report them again, so the loop comes back
+    // by itself. Leaving them in the socket is what bounds `rbuf`: TCP then slows
+    // the client down.
+    unread: bool,
     // When set, this connection is TLS: ciphertext on the socket, plaintext in
     // rbuf/wbuf. `wpos` then counts wbuf bytes already fed to the TLS writer.
     tls: Option<Box<rustls::ServerConnection>>,
@@ -923,6 +934,21 @@ impl Conn {
     /// run.
     fn held_reply_bytes(&self) -> usize {
         self.wbuf.len().saturating_sub(self.wpos)
+    }
+
+    /// Too much unsent reply to serve this connection any further for now.
+    fn replies_full(&self) -> bool {
+        self.held_reply_bytes() >= MAX_HELD_REPLY_BYTES
+    }
+
+    /// Commands already in `rbuf` are waiting to run, so nothing more is read.
+    fn has_waiting_commands(&self) -> bool {
+        self.backlogged || self.parked || self.replies_full()
+    }
+
+    /// Has work that no poll event will announce, and that can progress now.
+    fn runnable(&self) -> bool {
+        (self.backlogged || self.unread) && !self.parked && !self.closing && !self.replies_full()
     }
 
     /// Leave MULTI however it ends (EXEC, DISCARD, RESET or an abort): nothing
@@ -1349,7 +1375,7 @@ impl Worker {
             // Both run on every tier now: `relaxed` parks on a full ring too,
             // and any tier can have a connection that hit its per-pass budget.
             self.resume_parked();
-            self.resume_backlogged();
+            self.resume_runnable();
         }
     }
 
@@ -1486,21 +1512,25 @@ impl Worker {
     }
 
     /// Continue connections that hit their per-pass command budget with work
-    /// still buffered.
+    /// still buffered, and those with more to read off the socket.
     ///
-    /// Needed because those bytes are already off the socket: the poller will
-    /// not report the connection readable again, so nothing else would ever come
-    /// back to it. One budget's worth is served per pass, which is what
-    /// interleaves a deep pipeline with everyone else's traffic instead of
-    /// running it to completion first.
-    fn resume_backlogged(&mut self) {
-        let ready: Vec<RawFd> = self
+    /// Needed because the poller will not report the connection readable again,
+    /// so nothing else would ever come back to it. One budget's worth is served
+    /// per pass, which is what interleaves a deep pipeline with everyone else's
+    /// traffic instead of running it to completion first.
+    fn resume_runnable(&mut self) {
+        let ready: Vec<(RawFd, bool)> = self
             .conns
             .iter()
-            .filter(|(_, c)| c.backlogged && !c.parked)
-            .map(|(fd, _)| *fd)
+            .filter(|(_, c)| c.runnable())
+            .map(|(fd, c)| (*fd, c.backlogged))
             .collect();
-        for fd in ready {
+        for (fd, backlogged) in ready {
+            // Buffered commands first; the socket is read once they have run.
+            if !backlogged {
+                self.on_readable(fd, false);
+                continue;
+            }
             self.process(fd);
             if self.conns.contains_key(&fd) {
                 self.flush(fd);
@@ -1509,17 +1539,19 @@ impl Worker {
     }
 
     /// True while some connection has work this loop can actually make progress
-    /// on right now: bytes already read off its socket that no poll event will
-    /// announce.
+    /// on right now: commands already buffered, or bytes left in its socket, that
+    /// no poll event will announce.
     ///
     /// Deliberately NOT true for a parked connection. Parked means waiting on
     /// the persist worker to free ring space, which this loop cannot hurry;
     /// treating it as runnable turns the retry into a busy spin that burns the
     /// core the persist worker and every other connection need. Measured, that
     /// spin was worth a 1.3 s tail on an unrelated connection. Parked
-    /// connections get a short bounded wait instead, via `poll_timeout`.
+    /// connections get a short bounded wait instead, via `poll_timeout`. Nor for
+    /// one whose client is not reading its replies: the socket turning writable
+    /// is what ends that wait, and the poller reports it.
     fn has_runnable_work(&self) -> bool {
-        self.conns.values().any(|c| c.backlogged)
+        self.conns.values().any(Conn::runnable)
     }
 
     /// True while a connection is parked on a full ring, so the loop should
@@ -1601,6 +1633,7 @@ impl Worker {
                     ack: Vec::new(),
                     parked: false,
                     backlogged: false,
+                    unread: false,
                     tls,
                     subs: HashSet::new(),
                     psubs: HashSet::new(),
@@ -1630,20 +1663,39 @@ impl Worker {
     /// loop stops at a short read, and the poller is edge-triggered, so the end
     /// of stream was never read and the connection stayed open for good.
     fn on_readable(&mut self, fd: RawFd, read_closed: bool) {
-        let is_tls = self.conns.get(&fd).map(|c| c.tls.is_some()).unwrap_or(false);
+        let is_tls = match self.conns.get_mut(&fd) {
+            // Its last replies are on their way out and nothing more will run.
+            Some(c) if c.closing => return,
+            Some(c) if c.has_waiting_commands() => {
+                c.unread = true;
+                c.peer_closed |= read_closed;
+                return;
+            }
+            Some(c) => {
+                c.unread = false;
+                c.tls.is_some()
+            }
+            None => return,
+        };
         if is_tls {
             if self.tls_read(fd) {
                 return; // connection closed during TLS read
             }
         } else {
             let mut scratch = [0u8; READ_CHUNK];
+            let mut budget = READ_BUDGET;
             loop {
+                if budget == 0 {
+                    self.conns.get_mut(&fd).unwrap().unread = true;
+                    break;
+                }
                 let r = unsafe {
                     libc::read(fd, scratch.as_mut_ptr() as *mut libc::c_void, scratch.len())
                 };
                 if r > 0 {
                     let c = self.conns.get_mut(&fd).unwrap();
                     c.rbuf.extend_from_slice(&scratch[..r as usize]);
+                    budget = budget.saturating_sub(r as usize);
                     if (r as usize) < scratch.len() {
                         break; // drained the socket
                     }
@@ -1693,6 +1745,8 @@ impl Worker {
             let mut sock = FdIo(fd);
             let mut eof = false;
             let mut res = Res::Ok;
+            let mut tmp = [0u8; READ_CHUNK];
+            let start = c.rbuf.len();
             loop {
                 match tls.read_tls(&mut sock) {
                     Ok(0) => {
@@ -1702,6 +1756,19 @@ impl Worker {
                     Ok(_) => {
                         if tls.process_new_packets().is_err() {
                             res = Res::Close;
+                            break;
+                        }
+                        // Taken after every read, not once at the end: rustls
+                        // holds 16 KiB of plaintext and fails the next
+                        // `read_tls` while more than that is waiting.
+                        while let Ok(n) = tls.reader().read(&mut tmp) {
+                            if n == 0 {
+                                break;
+                            }
+                            c.rbuf.extend_from_slice(&tmp[..n]);
+                        }
+                        if c.rbuf.len() - start >= READ_BUDGET {
+                            c.unread = true;
                             break;
                         }
                     }
@@ -1714,15 +1781,6 @@ impl Worker {
                 }
             }
             if matches!(res, Res::Ok) {
-                let mut tmp = [0u8; READ_CHUNK];
-                loop {
-                    match tls.reader().read(&mut tmp) {
-                        Ok(0) => break,
-                        Ok(n) => c.rbuf.extend_from_slice(&tmp[..n]),
-                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                        Err(_) => break,
-                    }
-                }
                 if eof {
                     c.peer_closed = true;
                 }
@@ -1764,13 +1822,15 @@ impl Worker {
         // The stall is kept only as a memory bound. Past MAX_HELD_REPLY_BYTES of
         // held reply the connection waits for an ack to resolve, and
         // `resolve_acks` resumes it.
-        if self
-            .conns
-            .get(&fd)
-            .map(|c| c.held_reply_bytes() >= MAX_HELD_REPLY_BYTES)
-            .unwrap_or(true)
-        {
-            return;
+        //
+        // `backlogged` is what brings the loop back once there is room again.
+        match self.conns.get_mut(&fd) {
+            Some(c) if c.replies_full() => {
+                c.backlogged = true;
+                return;
+            }
+            Some(_) => {}
+            None => return,
         }
         let mut consumed_total = 0usize;
         // Being serviced now; set again below only if the budget runs out with
@@ -1782,6 +1842,7 @@ impl Worker {
         // Copied out before the borrows below: `self.args` is taken mutably
         // inside the block, so `self.max_value_bytes` cannot also be read there.
         let max_value_bytes = self.max_value_bytes;
+        let auth_in_force = self.auth_in_force();
         loop {
             // Parse one command and materialise its args as owned bytes, so the
             // immutable borrow of rbuf is dropped before we touch wbuf/store.
@@ -1791,7 +1852,14 @@ impl Worker {
                     None => return,
                 };
                 let buf = &c.rbuf[consumed_total..];
-                let parse = resp::parse(buf, &mut self.args, max_value_bytes);
+                // Looked up per command: an AUTH earlier in this same buffer
+                // lifts the tighter limits for what follows it.
+                let limits = if auth_in_force && !c.authed {
+                    Limits::unauthenticated(max_value_bytes)
+                } else {
+                    Limits::new(max_value_bytes)
+                };
+                let parse = resp::parse(buf, &mut self.args, limits);
                 let cmd_args: Vec<Vec<u8>> = if let Parse::Complete { .. } = parse {
                     self.args.iter().map(|&(s, e)| buf[s..e].to_vec()).collect()
                 } else {
@@ -1815,16 +1883,17 @@ impl Worker {
                     }
                     consumed_total += consumed;
                     dispatched += 1;
-                    let stop = self
-                        .conns
-                        .get(&fd)
-                        .map(|c| c.closing || c.held_reply_bytes() >= MAX_HELD_REPLY_BYTES)
-                        .unwrap_or(true);
-                    if stop {
-                        break; // connection closing, or its held replies are capped
+                    match self.conns.get_mut(&fd) {
+                        None => break,
+                        Some(c) if c.closing => break,
+                        Some(c) if c.replies_full() => {
+                            c.backlogged = true;
+                            break;
+                        }
+                        Some(_) => {}
                     }
                     // Yield the loop to the other connections. Anything still in
-                    // `rbuf` is served on the next pass; `resume_backlogged`
+                    // `rbuf` is served on the next pass; `resume_runnable`
                     // guarantees there is one without waiting for readability,
                     // since the bytes have already been read off the socket.
                     if dispatched >= MAX_COMMANDS_PER_PASS {
@@ -1843,7 +1912,7 @@ impl Worker {
             // Everything a half-closed client sent is answered: close once the
             // replies are written. What is left in `rbuf` is a command it
             // never finished, which nothing more will complete.
-            if c.peer_closed && !c.backlogged && !c.parked && c.held_reply_bytes() < MAX_HELD_REPLY_BYTES {
+            if c.peer_closed && !c.unread && !c.has_waiting_commands() {
                 c.closing = true;
             }
         }
@@ -7201,38 +7270,37 @@ impl Worker {
                 return; // hold reply until its durable write commits
             }
             let tls = c.tls.as_mut().unwrap();
-            // Feed not-yet-encrypted plaintext into the session (in-memory).
-            if c.wpos < c.wbuf.len() {
-                if let Ok(n) = tls.writer().write(&c.wbuf[c.wpos..]) {
-                    c.wpos += n;
-                }
-            }
-            // Drain ciphertext (handshake and/or app data) to the socket.
             let mut sock = FdIo(fd);
+            // Until both are empty or the socket is full. The session takes only
+            // 64 KiB of plaintext at a time, and the poller is edge-triggered:
+            // stopping while the socket still has room waits for a writable
+            // event that never comes.
             let mut act = Act::None;
-            while tls.wants_write() {
-                match tls.write_tls(&mut sock) {
-                    Ok(0) => break,
-                    Ok(_) => continue,
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                        act = Act::WantWrite;
-                        break;
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(_) => {
-                        act = Act::Close;
-                        break;
+            while matches!(act, Act::None) {
+                // Feed not-yet-encrypted plaintext into the session (in-memory).
+                if c.wpos < c.wbuf.len() {
+                    if let Ok(n) = tls.writer().write(&c.wbuf[c.wpos..]) {
+                        c.wpos += n;
                     }
                 }
-            }
-            if matches!(act, Act::None) {
-                if c.wpos >= c.wbuf.len() && !tls.wants_write() {
-                    c.wbuf.clear();
-                    c.wpos = 0;
-                    act = Act::Done;
-                } else {
-                    // short plaintext buffering or pending ciphertext: keep going
-                    act = Act::WantWrite;
+                if !tls.wants_write() {
+                    act = if c.wpos >= c.wbuf.len() {
+                        c.wbuf.clear();
+                        c.wpos = 0;
+                        Act::Done
+                    } else {
+                        // Mid-handshake: the client's next message resumes this.
+                        Act::WantWrite
+                    };
+                    break;
+                }
+                // Drain ciphertext (handshake and/or app data) to the socket.
+                match tls.write_tls(&mut sock) {
+                    Ok(0) => act = Act::WantWrite,
+                    Ok(_) => {}
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => act = Act::WantWrite,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    Err(_) => act = Act::Close,
                 }
             }
             act
@@ -9547,5 +9615,128 @@ mod tests {
         let (worker, port) = gate_worker("halfcut", false);
         let got = serve(worker, port, |p| half_close(p, &["*2", "$3", "GET"]));
         assert_eq!(got, (Vec::new(), true));
+    }
+
+    // ---- how much a client can make the server buffer ----
+
+    /// Sends `req` and then `more` over and over until the server closes the
+    /// connection, stops taking bytes, or `cap` bytes went out. Returns how many
+    /// were taken, and whether the connection was closed.
+    fn pour(s: &TcpStream, req: &[u8], more: &[u8], cap: usize) -> (usize, bool) {
+        s.set_write_timeout(Some(Duration::from_millis(500))).unwrap();
+        let mut w = s;
+        let mut sent = 0;
+        let mut part = req;
+        loop {
+            while !part.is_empty() {
+                match w.write(part) {
+                    Ok(n) => {
+                        sent += n;
+                        part = &part[n..];
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => return (sent, false),
+                    Err(_) => return (sent, true),
+                }
+            }
+            if sent >= cap {
+                return (sent, false);
+            }
+            part = more;
+        }
+    }
+
+    #[test]
+    fn a_line_that_never_ends_closes_the_connection() {
+        for (tag, creds) in [("endless", false), ("endlessauth", true)] {
+            let (worker, port) = gate_worker(tag, creds);
+            let (sent, closed) = serve(worker, port, |p| {
+                let s = TcpStream::connect(("127.0.0.1", p)).expect("connect");
+                pour(&s, b"", &[b'A'; 4096], 64 << 20)
+            });
+            assert!(closed, "{tag}: still open after {sent} bytes with no newline");
+        }
+    }
+
+    #[test]
+    fn before_auth_a_large_command_closes_the_connection() {
+        let bulk = format!("*2\r\n$3\r\nGET\r\n${}\r\n", resp::UNAUTH_MAX_BULK_LEN + 1);
+        let args = format!("*{}\r\n$4\r\nMGET\r\n", resp::UNAUTH_MAX_ARGS + 1);
+        for (tag, header) in [("unauthbulk", bulk), ("unauthargs", args)] {
+            // Refused on the header alone, where a login is required.
+            let (worker, port) = gate_worker(tag, true);
+            let h = header.clone();
+            let closed = serve(worker, port, move |p| {
+                let mut c = Client::open(p);
+                c.r.get_mut().write_all(h.as_bytes()).unwrap();
+                c.closed()
+            });
+            assert!(closed, "{tag}: accepted before AUTH");
+
+            // Where none is, the same header is an ordinary command.
+            let (worker, port) = gate_worker(&format!("{tag}open"), false);
+            let closed = serve(worker, port, move |p| {
+                let mut c = Client::open(p);
+                c.r.get_mut().set_read_timeout(Some(Duration::from_millis(300))).unwrap();
+                c.r.get_mut().write_all(header.as_bytes()).unwrap();
+                c.closed()
+            });
+            assert!(!closed, "{tag}: refused with no login required");
+        }
+    }
+
+    /// The tighter limits end at the AUTH, not at the end of the packet it came
+    /// in, and a value several times READ_BUDGET arrives whole.
+    #[test]
+    fn after_auth_a_large_value_is_accepted() {
+        let (worker, port) = gate_worker("authbig", true);
+        let (replies, ok) = serve(worker, port, |p| {
+            let mut c = Client::open(p);
+            let val: Vec<u8> = (0..5 * READ_BUDGET).map(|i| b'a' + (i % 23) as u8).collect();
+            let mut req = format!(
+                "AUTH {} {}\r\n*2\r\n$4\r\nECHO\r\n${}\r\n",
+                SVC.0,
+                SVC.1,
+                val.len()
+            )
+            .into_bytes();
+            req.extend_from_slice(&val);
+            req.extend_from_slice(b"\r\n");
+            c.r.get_mut().write_all(&req).unwrap();
+            let mut lines = Vec::new();
+            for _ in 0..2 {
+                let mut l = String::new();
+                c.r.read_line(&mut l).unwrap();
+                lines.push(l.trim_end().to_string());
+            }
+            let mut got = vec![0; val.len()];
+            let read = c.r.read_exact(&mut got).is_ok();
+            (lines, read && got == val)
+        });
+        assert_eq!(replies, ["+OK", &format!("${}", 5 * READ_BUDGET)]);
+        assert!(ok, "the value came back changed");
+    }
+
+    /// Complete commands, so the parser never objects. What has to stop is the
+    /// reading, or everything the client sends piles up behind the commands
+    /// waiting to run. Once the client reads, every command is still answered.
+    #[test]
+    fn a_client_that_does_not_read_is_not_read_from() {
+        const CAP: usize = 64 << 20;
+        for (tag, creds) in [("noread", false), ("noreadauth", true)] {
+            let (worker, port) = gate_worker(tag, creds);
+            let (sent, answered) = serve(worker, port, |p| {
+                let s = TcpStream::connect(("127.0.0.1", p)).expect("connect");
+                s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let (sent, _) = pour(&s, b"", &b"PING\r\n".repeat(1000), CAP);
+                if sent >= CAP {
+                    return (sent, 0);
+                }
+                s.shutdown(std::net::Shutdown::Write).unwrap();
+                let answered = BufReader::new(&s).lines().map_while(Result::ok).count();
+                (sent, answered)
+            });
+            assert!(sent < CAP, "{tag}: the server took all {sent} bytes");
+            assert_eq!(answered, sent / 6, "{tag}: commands left unanswered");
+        }
     }
 }
