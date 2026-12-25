@@ -1,6 +1,6 @@
 [package]
 name = "pg_topics"
-version = "0.1.4"
+version = "0.2.0"
 edition = "2021"
 description = "pg_topics: a Kafka-protocol broker built into PostgreSQL"
 license = "PostgreSQL"

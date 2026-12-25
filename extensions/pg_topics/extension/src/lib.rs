@@ -17,6 +17,7 @@ use pgrx::{GucContext, GucFlags, GucRegistry, GucSetting};
 
 mod listener;
 mod retention;
+mod share;
 mod stamper;
 mod sync;
 
@@ -313,6 +314,7 @@ fn topic_worker(worker: &str, filter: &str, work: fn(&str, &str) -> spi::Result<
     });
     let mut retry_after: HashMap<(String, String), Instant> = HashMap::new();
     let mut worked: HashMap<(String, String), Instant> = HashMap::new();
+    let mut move_retry_after = HashMap::new();
     let mut topics = Vec::new();
     let mut listed_at: Option<Instant> = None;
     let mut pause = 50;
@@ -326,6 +328,11 @@ fn topic_worker(worker: &str, filter: &str, work: fn(&str, &str) -> spi::Result<
             };
             topics = list;
             listed_at = Some(Instant::now());
+        }
+        if full && wake {
+            for key in share::move_all_due(worker, filter, &mut move_retry_after) {
+                worked.insert(key, Instant::now());
+            }
         }
         for key in &topics {
             if !full && !worked.contains_key(key)
