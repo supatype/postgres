@@ -19,6 +19,7 @@ SELECT topic.publish('shop.orders_q', '{"order_id": 1, "status": "new"}', key =>
 | `value` | A `jsonb` value. NULL makes a tombstone. |
 | `key` | Optional. Text of 40 characters or fewer. Records with the same key go to the same band, and keep their order. |
 | `headers` | Optional. A JSON array of headers, see [Headers](#headers). |
+| `not_before` | Optional. A future time delays the record, see [Delayed publish](#delayed-publish). |
 
 A record with a key goes to the band that Kafka's own partitioner picks for
 that key. A Java producer and `topic.publish` put the same key on the same
@@ -215,6 +216,119 @@ Warning: a group can mix Kafka and SQL members only when every SQL member
 sends the metadata of the Kafka consumer protocol in `protocols`, as a base64
 string. Without it, a Kafka leader gives the SQL member no bands.
 
+## Share groups
+
+A share group is a job queue on a topic. Many members read the same band at
+once, and each record is acknowledged on its own. It follows the share groups
+of Apache Kafka (KIP-932). An ordinary group and a share group can read the
+same topic, so one stored event can feed both history and jobs.
+
+Order is not promised. A topic that needs order uses an ordinary group.
+Delivery is at least once.
+
+### Create a group
+
+```sql
+SELECT topic.create_share_group('shop.mailer',
+    lock_duration => '30 seconds', delivery_limit => 5, backoff => '10 seconds');
+SELECT topic.grant_consume('shop.orders_q', 'mail_worker');
+```
+
+The role that creates the group owns it. A share group works on a topic only
+when its owner is a member of the role that owns the topic. A member needs
+`SELECT` on the topic, which `grant_consume` gives. It does not need to be a
+member of the group's owner.
+
+A group starts on a topic at the oldest record the topic still has, the first
+time a member calls `share_acquire` on it. Until then, retention does not
+wait for the group. To bind a group to a new topic at once, call
+`share_acquire` with `max_records => 0`.
+
+### Take and acknowledge records
+
+```sql
+SELECT * FROM topic.share_acquire('shop.orders_q', 'shop.mailer', 'worker-1', max_records => 10);
+```
+
+It returns `band`, `log_offset`, `delivery_count`, `key`, `value`, `headers`,
+`published_at` and `lock_until`. The member holds each record until
+`lock_until`. A record that is not acknowledged by then is given to the next
+member that asks. `share_acquire` never waits for another transaction, so it
+skips a band that another member is using. An empty result means that nothing
+is free for this member now: wait, then ask again.
+
+Run `share_acquire` in a transaction of its own. While its transaction is
+open, other members cannot take new records from the same band.
+
+```sql
+SELECT * FROM topic.share_ack('shop.orders_q', 'shop.mailer', 'worker-1',
+    '[{"band": 0, "offset": 41, "kind": "accept"},
+      {"band": 0, "offset": 42, "kind": "release", "after": "1 minute"},
+      {"band": 1, "offset": 7, "kind": "reject", "reason": "no such customer"}]');
+```
+
+| Kind | Effect |
+|---|---|
+| `accept` | The record is done. |
+| `release` | The record is given again after `after`. The default is the group's `backoff`, doubled for each earlier delivery, at most 65,536 times `backoff`. |
+| `reject` | The record becomes a dead letter at once, with `reason`. |
+| `renew` | The lock runs for another `lock_duration`. |
+
+`share_ack` returns the acknowledgements it could not apply: records this
+member does not hold, for example because the lock ran out.
+
+`share_ack` joins your transaction. Do the work in this database and
+acknowledge in one commit.
+
+A worker that shuts down gives back what it holds with
+`topic.share_release_member('shop.mailer', 'worker-1')`. These records are
+ready at once.
+
+### Dead letters
+
+A record that is released or whose lock runs out on its `delivery_limit`th
+delivery is copied to `topic.share_dead` with the reason
+`delivery limit reached`. The copy stays when retention drops the record.
+The owner of the group reads it:
+
+```sql
+SELECT * FROM topic.share_dead WHERE group_name = 'shop.mailer';
+SELECT topic.share_requeue('shop.orders_q', 'shop.mailer', 1, 7);
+```
+
+`share_requeue` publishes the record again, as a new record with the same key,
+value, headers and band, and removes the dead letter. Every group on the topic
+reads the new record. Only the owner of the topic can requeue.
+
+### Delayed publish
+
+```sql
+SELECT topic.publish('shop.orders_q', '{"order_id": 3}', not_before => now() + interval '1 hour');
+```
+
+A record with a future `not_before` waits in `topic.scheduled`. The stamper
+moves it into the topic when it is due, usually within 50 ms. Until then no
+reader sees it. The publisher keeps its name in `published_by`. The delay is
+not part of the Kafka protocol.
+
+### Retention
+
+Retention keeps a partition while a share group has an unfinished record in
+it. `topic.health()` then shows the group and the count in `retention_held`.
+Finish or reject the records, and the partition is dropped within about a
+minute. Ordinary groups do not hold retention.
+
+### Watch a group
+
+```sql
+SELECT * FROM topic.share_lag('shop.orders_q', 'shop.mailer');
+```
+
+It returns `available`, `acquired`, `delayed` (delayed publishes of the topic
+that are not due), `dead` and `oldest_available_age`. A released record that
+waits for its backoff counts as available. The view `topic.share_backlog`
+gives the counts per band to `pg_monitor`.
+
 ## Headers
 
 Headers are a JSON array, in record order. A name can occur many
@@ -241,4 +355,5 @@ same bytes.
 | `topic.attach`, `topic.create_table_topic`, `topic.set_sync`, `topic.set_sync_enabled`, `topic.retry_errors` | The table sync, see [Configure](configuration.md#keep-a-table-in-sync-with-a-topic) |
 | `topic.describe_configs(topic)` | The Kafka configs of a topic |
 | `topic.describe_group(group_name)` | The members of a group |
+| `topic.create_share_group`, `topic.share_acquire`, `topic.share_ack`, `topic.share_lag` | A job queue on a topic, see [Share groups](#share-groups) |
 | `topic.health()` and the monitoring views | See [Operate](operations.md) |

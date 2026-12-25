@@ -29,6 +29,9 @@ of records a second, or Kafka transactions, use Kafka.
 | A record value is JSON | pg_topics refuses a value that does not parse as JSON. |
 | A record key is UTF-8 text of 40 characters or fewer | pg_topics refuses a longer key, and a key that is not valid UTF-8. |
 | A topic name is `schema.table_q` | The table name must end in `_q`. |
+| A share group does not keep order | A topic that needs order uses an ordinary group. Share groups are SQL only: a Kafka client cannot join one yet. |
+| A share group holds at most `max_in_flight` unfinished records on each band | 2,000 by default. |
+| An unfinished job holds retention | The partition stays on disk until the share group finishes the record. |
 
 Warning: a Kafka user must use the full topic name. A producer aimed at a topic
 named `orders` gets `TOPIC_AUTHORIZATION_FAILED`. The real topic name is,
@@ -176,6 +179,28 @@ transactions a second.
 | Three nodes, `FIRST 2`, 3 of 3 copies | 91 | 378 | 671 |
 | Three nodes, `ANY 1`, 2 of 3 copies | 115 | 352 | 659 |
 
+### Share groups
+
+One `topic.share_acquire` and then one `topic.share_ack` for the records it
+returned, each in its own transaction, from `pgbench`, for 20 seconds. The
+topic had 4 bands and a backlog of 600,000 records. These numbers come from
+`BENCH_SECONDS=20 BENCH_RECORDS=600000 bash bench/run_share_bench.sh` on
+25 December 2026, on another machine than the numbers above: an Intel Core
+i7-12700H with 20 threads, 31 GiB of RAM, Windows WSL2 with kernel 5.15,
+PostgreSQL 17.11 and a release build of pg_topics.
+
+| Test | 1 consumer | 8 consumers | 32 consumers |
+|---|---:|---:|---:|
+| Batch 1, records/s | 88 | 603 | 579 |
+| Batch 10, records/s | 1,439 | 6,610 | 2,271 |
+| SQL publish on the same run, `durable`, records/s | 292 | 1,730 | 6,544 |
+
+A consumer holds the window of a band until it commits, so a topic serves
+about one acquire or ack for each band at a time. With more consumers than
+bands, many acquires return no record although records wait, and the extra
+calls cost CPU. Use a larger batch, or more bands, and wait before you ask
+again after an empty result.
+
 ### Run the benchmarks
 
 ```bash
@@ -205,7 +230,10 @@ monitoring views and the alert rules are in [Operate](docs/operations.md).
   those records. Each Kafka `Produce` request is its own transaction, so
   Kafka producers get append order.
 - Retention is by time only, and it drops whole partitions. A long query
-  anywhere in the database can hold retention until the query ends.
+  anywhere in the database can hold retention until the query ends. So can
+  a share group with an unfinished record.
+- A share group cannot be deleted by its owner yet. Dropping a topic removes
+  the group's state on that topic.
 - After a `pg_dump` and a restore into another cluster, a restored record
   with no offset can get a higher offset than a new record. Before the
   dump, stamp every record.

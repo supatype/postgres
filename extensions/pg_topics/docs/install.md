@@ -218,6 +218,8 @@ before the upgrade is not remembered.
 
 Version 0.1.4 changes only the Kafka listener, so the SQL catalogue is unchanged. An install at 0.1.3 moves to it through the no-op upgrade script `pg_topics--0.1.3--0.1.4.sql`. The listener now offers `SaslHandshake` v0, so librdkafka before 2.11.1 can log in. It also refuses `DeleteTopics`, `AlterConfigs`, `IncrementalAlterConfigs` and `CreateTopics` on topics that `supatype push` manages.
 
+Version 0.2.0 adds [share groups](sql.md#share-groups) and delayed publish. An install at 0.1.4 moves to it through `pg_topics--0.1.4--0.2.0.sql`. That script adds tables, functions and one column, and it drops and makes again `topic.publish` and `topic.health()`, with the grants they had. A view or a SQL-standard function that depends on one of them must be dropped before the update. Run `ALTER EXTENSION pg_topics UPDATE` right after the restart: until then the workers of 0.2.0 find the 0.1.4 catalogue and log an error each second.
+
 ## Remove pg_topics
 
 Warning: removing the extension deletes every offset, consumer group and topic setting. Export any data that you need first.

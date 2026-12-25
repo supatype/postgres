@@ -118,6 +118,8 @@ The worker makes partitions 3 intervals ahead of the current time. It checks eve
 
 Retention never drops a partition that still has a row with no offset. It attaches such a partition again and waits one more `retention` before it tries again. `detach_waiting` and `health()` show this.
 
+Retention also keeps a partition while a share group has an unfinished record in it. It checks again each minute, and `health()` shows the group in `retention_held`. See [Share groups](sql.md#retention).
+
 A detach must wait for every older snapshot in the database to end. So one long query anywhere in the database stops retention on every topic until the query ends. `topic.oldest_xact` shows the oldest open transaction.
 
 Retention applies only to the queue table. The sync base table and the error table keep every row until you delete it. The sync clears its tombstone table itself (see [How a record becomes a row](#how-a-record-becomes-a-row)).
@@ -195,6 +197,8 @@ Every path runs as a PostgreSQL role. A Kafka client logs in with a role name an
 | Publish, SQL or Kafka | `INSERT` on the queue table columns `band, key, value, headers, producer_timestamp` |
 | Read, SQL or Kafka | `SELECT` on the queue table |
 | Commit a group offset | `SELECT` on the queue table, and membership in the group owner role |
+| Take and acknowledge share group records | `SELECT` on the queue table. The group's owner must be a member of the queue table owner role. |
+| Requeue a dead letter | Membership in the queue table owner role |
 | Change, drop or describe a topic config | Membership in the queue table owner role |
 | Read the monitoring views | Membership in `pg_monitor` |
 

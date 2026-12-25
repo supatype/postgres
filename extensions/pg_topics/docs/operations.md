@@ -22,6 +22,8 @@ It returns one row for each topic in the database. Poll it from the tool that al
 | `sync_stalled_since` | When the sync stopped at the record it cannot write. NULL while the sync is not stopped. |
 | `sync_stalled_at_offset` | The offset of that record. `topic.topic_config.sync_stalled_band` holds its band. |
 | `sync_stalled_error` | The error that stopped the sync at that record |
+| `retention_held` | The share group that keeps a partition past retention, and how many records it has not finished. NULL while retention is not held. |
+| `share_dead` | Dead letters of the topic's share groups |
 
 `ok` is false when any of these is true:
 
@@ -47,6 +49,7 @@ Every view is in the schema `topic`.
 |---|---|---|
 | `stamp_backlog` | Each topic's `backlog_age` and `stamped_at` | `backlog_age` grows toward `max_backlog_age` |
 | `consumer_lag` | Records behind, for each group, topic and band | Lag grows without limit |
+| `share_backlog` | Records available and acquired, for each share group, topic and band | `available` grows without limit |
 | `sync_lag` | Records behind, for each synced topic and band | Lag grows without limit |
 | `error_rows()` | Rows in each sync error table, in total and in the last hour | `recent` is above 0 |
 | `partition_headroom` | How long the newest partition still covers | Below 1 day |
@@ -139,6 +142,9 @@ When `backlog_age` passes `max_backlog_age`, new publishes fail. This stops the 
 4. The partition worker connects over the Unix socket as the bootstrap
    superuser. If the log says `cannot connect to <database> over the
    socket`, fix the `local` line in `pg_hba.conf`.
+5. Check `retention_held` in `topic.health()`. A share group has not finished
+   records in the partition. Let its members finish them, or reject them.
+   `ok` stays true while retention is held.
 
 ### Publishes hang
 
