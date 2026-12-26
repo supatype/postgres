@@ -8,7 +8,7 @@ new_cluster
 
 # The last commit that ships 0.1.4 (tag v20.5.2). Set OLD_SRC to a copy of extensions/pg_topics at
 # that commit where git cannot read the history.
-OLD_REF=a40a8eddee
+OLD_REF=a40a8edd54
 old=${OLD_SRC:-}
 if [ -z "$old" ]; then
   mkdir "$WORK/old"
