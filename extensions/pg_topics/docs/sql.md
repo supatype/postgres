@@ -434,7 +434,7 @@ on a new topic. Only the owner of the topic changes it, and it binds the
 owner's own groups too:
 
 ```sql
-SELECT topic.set_max_share_hold('shop.orders_q', '1 day');
+SELECT topic.set_share_hold_limit('shop.orders_q', '1 day');
 ```
 
 The hold is counted from the time retention could first have dropped the
@@ -447,7 +447,7 @@ letters.
 A change of `max_share_hold` applies within about a minute, to records that
 are already held too.
 
-Warning: a shorter `set_retention` or `set_max_share_hold` moves that time
+Warning: a shorter `set_retention` or `set_share_hold_limit` moves that time
 earlier, so records can become dead letters at once.
 
 ### Watch a group
@@ -482,7 +482,7 @@ same bytes.
 | Function | Use |
 |---|---|
 | `topic.create_topic`, `topic.drop_topic` | Create and drop a topic, see [Configure](configuration.md#topics) |
-| `topic.set_retention`, `topic.set_durability`, `topic.set_backlog_limit`, `topic.set_max_share_hold` | Change a topic |
+| `topic.set_retention`, `topic.set_durability`, `topic.set_backlog_limit`, `topic.set_share_hold_limit` | Change a topic |
 | `topic.grant_publish`, `topic.grant_consume` | Give rights |
 | `topic.attach`, `topic.create_table_topic`, `topic.set_sync`, `topic.set_sync_enabled`, `topic.retry_errors` | The table sync, see [Configure](configuration.md#keep-a-table-in-sync-with-a-topic) |
 | `topic.describe_configs(topic)` | The Kafka configs of a topic |
