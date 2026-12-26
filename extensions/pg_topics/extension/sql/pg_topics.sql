@@ -1994,7 +1994,7 @@ $$;
 
 -- The longest that any share group holds retention on the topic, the groups of the topic owner too.
 -- NULL sets no limit. Only the topic owner sets it.
-CREATE FUNCTION topic.set_max_share_hold(topic text, max_share_hold interval) RETURNS void
+CREATE FUNCTION topic.set_share_hold_limit(topic text, max_share_hold interval) RETURNS void
 LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog, pg_temp
 AS $$
     UPDATE topic.topic_config c SET max_share_hold = $2

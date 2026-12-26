@@ -1116,7 +1116,7 @@ mod tests {
 
     fn set_topic_hold(hold: &str) {
         Spi::run(&format!(
-            "SELECT topic.set_max_share_hold('public.sh_q', {hold})"
+            "SELECT topic.set_share_hold_limit('public.sh_q', {hold})"
         ))
         .unwrap();
     }
@@ -1216,7 +1216,7 @@ mod tests {
     #[pg_test]
     fn share_topic_limit_is_set_by_the_topic_owner_only() {
         consumer_group(1);
-        let set = "SELECT topic.set_max_share_hold('pgt_g.j_q', '1 hour')";
+        let set = "SELECT topic.set_share_hold_limit('pgt_g.j_q', '1 hour')";
         refused("pgt_g_jobs", set, "is not a member of");
         assert_eq!(error_as("pgt_g", set), None);
         assert_eq!(
