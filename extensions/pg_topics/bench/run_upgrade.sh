@@ -12,8 +12,15 @@ OLD_REF=a40a8edd54
 old=${OLD_SRC:-}
 if [ -z "$old" ]; then
   mkdir "$WORK/old"
-  git -C "$HERE/.." archive "$OLD_REF:extensions/pg_topics" | tar -x -C "$WORK/old"
+  # Run from the top of the repository: inside a subdirectory, git archive keeps only the paths
+  # under that subdirectory, and the tree of extensions/pg_topics has none, so the archive is empty.
+  top=$(git -C "$HERE/.." rev-parse --show-toplevel)
+  git -C "$top" archive "$OLD_REF:extensions/pg_topics" | tar -x -C "$WORK/old"
   old="$WORK/old"
+fi
+if [ ! -d "$old/extension" ]; then
+  echo "FAIL  no 0.1.4 sources at $old/extension" >&2
+  exit 1
 fi
 # Adds the 0.1.4 install script, and then puts the library of 0.2.0 back.
 (cd "$old/extension" && CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HERE/../extension/target}-014" \
