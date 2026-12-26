@@ -38,6 +38,8 @@ CREATE TABLE topic.topic_config (
     sync_stalled_at_offset bigint,
     sync_stalled_error text,
     retention_held text,
+    -- The longest that a share group holds retention on the topic. NULL sets no limit.
+    max_share_hold interval DEFAULT '7 days' CHECK (max_share_hold BETWEEN interval '0' AND interval '100 years'),
     PRIMARY KEY (schema_name, topic),
     CHECK ((sync_table IS NULL) = (sync_key IS NULL)),
     CHECK (NOT sync_enabled OR sync_table IS NOT NULL),
@@ -149,7 +151,8 @@ CREATE TABLE topic.share_groups (
     delivery_limit int      NOT NULL DEFAULT 5 CHECK (delivery_limit >= 1),
     max_in_flight  int      NOT NULL DEFAULT 2000 CHECK (max_in_flight BETWEEN 1 AND 10000),
     backoff        interval NOT NULL DEFAULT '10 seconds' CHECK (backoff >= interval '0'),
-    -- How long an unfinished record may hold retention. NULL holds it for good.
+    -- How long an unfinished record may hold retention. NULL sets no limit of its own. The
+    -- max_share_hold of the topic applies too.
     max_hold       interval DEFAULT '7 days' CHECK (max_hold BETWEEN interval '0' AND interval '100 years'),
     -- Each owner has its own names.
     PRIMARY KEY (owner_role, group_name)
@@ -1981,12 +1984,21 @@ AS $$
     FROM topic.owned_share_group($1) o WHERE g.owner_role = o.owner_role AND g.group_name = o.group_name
 $$;
 
--- NULL holds retention for as long as a record is unfinished.
+-- NULL sets no limit of the group's own. The max_share_hold of each topic applies too.
 CREATE FUNCTION topic.set_share_max_hold(group_name text, max_hold interval) RETURNS void
 LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog, pg_temp
 AS $$
     UPDATE topic.share_groups g SET max_hold = $2
     FROM topic.owned_share_group($1) o WHERE g.owner_role = o.owner_role AND g.group_name = o.group_name
+$$;
+
+-- The longest that any share group holds retention on the topic, the groups of the topic owner too.
+-- NULL sets no limit. Only the topic owner sets it.
+CREATE FUNCTION topic.set_max_share_hold(topic text, max_share_hold interval) RETURNS void
+LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog, pg_temp
+AS $$
+    UPDATE topic.topic_config c SET max_share_hold = $2
+    FROM topic.owned_topic($1) q WHERE c.schema_name = q.schema_name AND c.topic = q.topic_name
 $$;
 
 -- The group, when the caller may consume the topic, is a member of the group's owner, and that owner
@@ -2653,34 +2665,42 @@ BEGIN
     END IF;
     IF cardinality(offsets) > 0 THEN
         PERFORM topic.share_bury(s, t, g.owner_role, g.group_name, b, offsets, counts, 'retention');
-        RAISE WARNING 'topic: retention moved % unfinished records of band % of %.% to share_dead, after max_hold',
+        RAISE WARNING 'topic: retention moved % unfinished records of band % of %.% to share_dead, after the share hold',
             cardinality(offsets), b, s, t;
     END IF;
     PERFORM topic.share_move_window(s, t, g, b, p.end_offset);
 END
 $$;
 
--- Retention wins over a group that has held a partition for longer than its max_hold.
+-- The hold that applies to a group on a topic: the lower of the group's max_hold and the topic's
+-- max_share_hold. least ignores a NULL, so a NULL on one side sets no limit from that side.
+CREATE FUNCTION topic.share_max_hold(s text, t text, group_max_hold interval) RETURNS interval
+LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp
+AS $$
+    SELECT least($3, c.max_share_hold) FROM topic.topic_config c WHERE c.schema_name = $1 AND c.topic = $2
+$$;
+
+-- Retention wins over a group that has held a partition for longer than share_max_hold allows.
 CREATE FUNCTION topic.share_give_up(s text, t text, held regclass, since timestamptz) RETURNS void
 LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp
 AS $$
 BEGIN
     IF NOT EXISTS (SELECT FROM topic.share_positions p
                    JOIN topic.share_groups g ON g.owner_role = p.owner_role AND g.group_name = p.group_name
-                   WHERE p.schema_name = s AND p.topic = t AND since + g.max_hold < now()) THEN
+                   WHERE p.schema_name = s AND p.topic = t AND since + topic.share_max_hold(s, t, g.max_hold) < now()) THEN
         RETURN;
     END IF;
     PERFORM topic.share_give_up_band(s, t, g, p.band, x.highest)
     FROM topic.partition_highest(s, t, held) x
     JOIN topic.share_positions p ON p.schema_name = s AND p.topic = t AND p.band = x.band
     JOIN topic.share_groups g ON g.owner_role = p.owner_role AND g.group_name = p.group_name
-     AND since + g.max_hold < now() AND topic.may_consume(g.owner_role, s, t)
+     AND since + topic.share_max_hold(s, t, g.max_hold) < now() AND topic.may_consume(g.owner_role, s, t)
     ORDER BY p.owner_role, p.group_name, p.band;
 END
 $$;
 
 -- What holds a partition: each group with an unfinished record in it, and whether one of them is past
--- its max_hold. NULL when no group does. A group whose owner may no longer consume the topic holds
+-- its hold. NULL when no group does. A group whose owner may no longer consume the topic holds
 -- nothing.
 CREATE FUNCTION topic.share_hold_reason(s text, t text, held regclass, since timestamptz,
                                         OUT why text, OUT overdue boolean)
@@ -2692,9 +2712,10 @@ AS $$
                               CASE WHEN h.group_name ~ '^[A-Za-z0-9_.:-]+$' THEN h.group_name
                                    ELSE to_json(h.group_name)::text END),
                           h.n,
-                          ', which go to share_dead after ' || to_char($4 + g.max_hold, 'YYYY-MM-DD HH24:MI:SS "UTC"')),
+                          ', which go to share_dead after ' || to_char($4 + topic.share_max_hold($1, $2, g.max_hold),
+                              'YYYY-MM-DD HH24:MI:SS "UTC"')),
                       '; ' ORDER BY h.owner_role, h.group_name),
-           bool_or($4 + g.max_hold < now())
+           bool_or($4 + topic.share_max_hold($1, $2, g.max_hold) < now())
     FROM (SELECT p.owner_role, p.group_name,
                  sum(greatest(x.highest + 1 - greatest(p.end_offset, b.oldest_offset), 0)
                      + (SELECT count(*) FROM topic.share_records r
@@ -2725,7 +2746,7 @@ BEGIN
         RETURN false;
     END IF;
     -- A short hold: the partition goes soon after the group finishes its records. A group past its
-    -- max_hold is looked at again at the next tick.
+    -- hold is looked at again at the next tick.
     UPDATE topic.topic_config c
     SET retention_held = why, detaching = NULL,
         retention_hold_until = CASE WHEN overdue THEN NULL
@@ -2956,6 +2977,7 @@ REVOKE EXECUTE ON FUNCTION topic.share_give_up_band(text, text, topic.share_grou
 REVOKE EXECUTE ON FUNCTION topic.share_give_up(text, text, regclass, timestamptz) FROM PUBLIC;
 REVOKE EXECUTE ON FUNCTION topic.share_hold_reason(text, text, regclass, timestamptz) FROM PUBLIC;
 REVOKE EXECUTE ON FUNCTION topic.share_hold(text, text, regclass, timestamptz) FROM PUBLIC;
+REVOKE EXECUTE ON FUNCTION topic.share_max_hold(text, text, interval) FROM PUBLIC;
 REVOKE EXECUTE ON FUNCTION topic.share_bury(text, text, text, text, smallint, bigint[], int[], text) FROM PUBLIC;
 REVOKE EXECUTE ON FUNCTION topic.share_missing(text, text, smallint[], bigint[]) FROM PUBLIC;
 REVOKE EXECUTE ON FUNCTION topic.share_bury_missing(text, text, topic.share_groups, text, smallint[], bigint[])

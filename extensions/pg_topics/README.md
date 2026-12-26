@@ -31,9 +31,9 @@ of records a second, or Kafka transactions, use Kafka.
 | A topic name is `schema.table_q` | The table name must end in `_q`. |
 | A share group does not keep order | A topic that needs order uses an ordinary group. Share groups are SQL only: a Kafka client cannot join one yet. |
 | A share group holds at most `max_in_flight` unfinished records on each band | 2,000 by default. |
-| An unfinished job holds retention | The partition stays on disk until the share group finishes the record, or for the group's `max_hold` (7 days by default). |
+| An unfinished job holds retention | The partition stays on disk until the share group finishes the record, or for the share hold: the lower of the group's `max_hold` and the topic's `max_share_hold` (both 7 days by default). |
 | A delayed publish is for SQL only | It is inserted when it is due, as the role that published it. A burst drains at about 11,000 rows a second on the test machine, see [Delayed publishes are late](docs/operations.md#delayed-publishes-are-late). |
-| A role that may consume a topic can hold its retention with a share group | The group's owner sets `max_hold`. The topic owner stops the hold by revoking `SELECT`. See [Share groups](docs/sql.md#who-can-use-a-group). |
+| A role that may consume a topic can hold its retention with a share group | The topic owner limits the hold with `topic.set_max_share_hold`, or stops it by revoking `SELECT`. See [Share groups](docs/sql.md#who-can-use-a-group). |
 
 Warning: a Kafka user must use the full topic name. A producer aimed at a topic
 named `orders` gets `TOPIC_AUTHORIZATION_FAILED`. The real topic name is,

@@ -1103,6 +1103,7 @@ mod tests {
     #[pg_test]
     fn share_group_with_no_max_hold_keeps_its_partition() {
         held("Mail jobs");
+        set_topic_hold("NULL");
         Spi::run("SELECT topic.set_share_max_hold('Mail jobs', NULL)").unwrap();
         assert_eq!(retention(), None);
         let me = one::<String>("SELECT quote_ident(current_user)").unwrap();
@@ -1111,6 +1112,119 @@ mod tests {
             format!("share group {me}.\"Mail jobs\" holds 3 unfinished records past retention")
         );
         assert_eq!(rows("share_dead"), 0);
+    }
+
+    fn set_topic_hold(hold: &str) {
+        Spi::run(&format!(
+            "SELECT topic.set_max_share_hold('public.sh_q', {hold})"
+        ))
+        .unwrap();
+    }
+
+    /// The time the records held by `held` become dead letters, for a hold of `hold`.
+    fn dies_after(hold: &str) -> String {
+        one::<String>(&format!(
+            "SELECT to_char((topic.partition_upper(pg_get_expr(relpartbound, oid)) + interval '1 minute'
+                             + interval '{hold}') AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS \"UTC\"')
+             FROM pg_class WHERE oid = 'public.sh_q_old'::regclass"
+        ))
+        .unwrap()
+    }
+
+    /// A consumer role that owns a group with no `max_hold` of its own.
+    fn held_forever_by_a_consumer() {
+        Spi::run("CREATE ROLE pgt_sh_hold").unwrap();
+        held_as("pgt_sh_hold", "jobs");
+        run_as(
+            "pgt_sh_hold",
+            "SELECT topic.set_share_max_hold('jobs', NULL)",
+        );
+    }
+
+    #[pg_test]
+    fn share_topic_limit_cuts_off_a_consumer_group_with_no_max_hold() {
+        held_forever_by_a_consumer();
+        set_topic_hold("'1 minute'");
+        assert!(retention().is_some_and(|c| c.contains("DETACH PARTITION")));
+        assert_eq!(
+            dead(),
+            Some("0:0:1:retention:1,0:1:1:retention:2,0:2:0:retention:3".into())
+        );
+    }
+
+    #[pg_test]
+    fn share_topic_limit_can_be_raised_and_lowered() {
+        held_forever_by_a_consumer();
+        assert_eq!(
+            one::<String>(
+                "SELECT max_share_hold::text FROM topic.topic_config WHERE topic = 'sh_q'"
+            ),
+            Some("7 days".into())
+        );
+        for hold in ["7 days", "1 hour", "1 day"] {
+            set_topic_hold(&format!("'{hold}'"));
+            assert_eq!(retention(), None);
+            let text = held_text();
+            assert!(text.ends_with(&dies_after(hold)), "{hold}: {text}");
+        }
+        assert_eq!(rows("share_dead"), 0);
+        set_topic_hold("'1 minute'");
+        assert!(retention().is_some_and(|c| c.contains("DETACH PARTITION")));
+        assert_eq!(rows("share_dead"), 3);
+    }
+
+    #[pg_test]
+    fn share_topic_limit_binds_the_groups_of_the_topic_owner() {
+        held("jobs");
+        set_topic_hold("'1 minute'");
+        assert!(retention().is_some_and(|c| c.contains("DETACH PARTITION")));
+        assert_eq!(rows("share_dead"), 3);
+    }
+
+    #[pg_test]
+    fn share_group_max_hold_bounds_a_topic_with_no_limit() {
+        held("jobs");
+        set_topic_hold("NULL");
+        Spi::run("SELECT topic.set_share_max_hold('jobs', '1 minute')").unwrap();
+        assert!(retention().is_some_and(|c| c.contains("DETACH PARTITION")));
+        assert_eq!(rows("share_dead"), 3);
+    }
+
+    #[pg_test]
+    fn share_effective_hold_is_the_lower_of_both_limits() {
+        Spi::run("SELECT topic.create_topic('public.sh_q', 1)").unwrap();
+        let cases = [
+            ("NULL", "NULL", "unlimited"),
+            ("NULL", "'1 hour'", "01:00:00"),
+            ("'1 hour'", "NULL", "01:00:00"),
+            ("'1 hour'", "'2 hours'", "01:00:00"),
+            ("'2 hours'", "'1 hour'", "01:00:00"),
+        ];
+        for (group, topic, effective) in cases {
+            set_topic_hold(topic);
+            let got = one::<String>(&format!(
+                "SELECT coalesce(topic.share_max_hold('public', 'sh_q', {group})::text, 'unlimited')"
+            ));
+            assert_eq!(
+                got.as_deref(),
+                Some(effective),
+                "group {group}, topic {topic}"
+            );
+        }
+    }
+
+    #[pg_test]
+    fn share_topic_limit_is_set_by_the_topic_owner_only() {
+        consumer_group(1);
+        let set = "SELECT topic.set_max_share_hold('pgt_g.j_q', '1 hour')";
+        refused("pgt_g_jobs", set, "is not a member of");
+        assert_eq!(error_as("pgt_g", set), None);
+        assert_eq!(
+            one::<String>(
+                "SELECT max_share_hold::text FROM topic.topic_config WHERE topic = 'j_q'"
+            ),
+            Some("01:00:00".into())
+        );
     }
 
     /// The tenant `pgt_d` with the topic `pgt_d.j_q` and the publisher `pgt_d_pub`.

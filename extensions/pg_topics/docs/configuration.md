@@ -124,7 +124,7 @@ The worker makes partitions 3 intervals ahead of the current time. It checks eve
 
 Retention never drops a partition that still has a row with no offset. It attaches such a partition again and waits one more `retention` before it tries again. `detach_waiting` and `health()` show this.
 
-Retention also keeps a partition while a share group has an unfinished record in it, for at most the group's `max_hold` (7 days by default). It checks again each minute, and `health()` shows the group in `retention_held`. See [Share groups](sql.md#retention).
+Retention also keeps a partition while a share group has an unfinished record in it. The hold lasts at most the lower of the group's `max_hold` and the topic's `max_share_hold`, both 7 days by default. The topic owner sets `max_share_hold` with `topic.set_max_share_hold(topic, interval)`. NULL sets no limit from that side. It checks again each minute, and `health()` shows the group in `retention_held`. See [Share groups](sql.md#retention).
 
 A detach must wait for every older snapshot in the database to end. So one long query anywhere in the database stops retention on every topic until the query ends. `topic.oldest_xact` shows the oldest open transaction.
 

@@ -261,10 +261,9 @@ group's owner. The group then gets no records, and holds no retention. Its
 state stays. If the right comes back, the records it held whose rows retention
 dropped in the meantime become dead letters with the reason `missing`.
 
-Warning: a role that may consume a topic can create a share group on it, and
-so can hold its retention. The group's owner chooses `max_hold`, up to 100
-years, or NULL for no limit. Give consume rights only to roles that you trust
-with that, and watch `retention_held` in `topic.health()`.
+A role that may consume a topic can create a share group on it, and so can
+hold its retention. The topic owner limits how long with `max_share_hold`, see
+[Retention](#retention).
 
 ### Group names
 
@@ -284,7 +283,7 @@ The owner of a topic can name the group of any role in `share_requeue`.
 | `delivery_limit` | 5 | Deliveries before a record becomes a dead letter |
 | `backoff` | 10 seconds | The wait before a released record is given again |
 | `max_in_flight` | 2,000 | Unfinished records on each band, from 1 to 10,000. Change it with `topic.set_share_max_in_flight(group, n)`. |
-| `max_hold` | 7 days | How long an unfinished record holds retention. NULL holds it for good. Change it with `topic.set_share_max_hold(group, max_hold)`. |
+| `max_hold` | 7 days | How long an unfinished record holds retention. NULL sets no limit of the group's own. The topic's `max_share_hold` applies too. Change it with `topic.set_share_max_hold(group, max_hold)`. |
 
 Only a member of the group's owner can change these settings.
 
@@ -333,8 +332,8 @@ counted.
 When row level security hides the row from the member, the row is still there.
 `share_acquire` then gives the record back after the group's `backoff`, and
 does not count the delivery. It also does this while retention is detaching a
-partition of the topic. A hidden record stays unfinished until `max_hold` or
-`unbind_share_group` removes it. A row that the topic owner cannot see either,
+partition of the topic. A hidden record stays unfinished until the share hold
+runs out or `unbind_share_group` removes it. A row that the topic owner cannot see either,
 because the table forces row level security on its owner, counts as missing.
 
 ```sql
@@ -428,15 +427,28 @@ it. `topic.health()` then shows the group, the count, and when retention wins,
 in `retention_held`. Finish or reject the records, and the partition is
 dropped within about a minute. Ordinary groups do not hold retention.
 
-The hold lasts at most `max_hold`, counted from the time retention could first
-have dropped the partition. After that, the group's unfinished records in the
+The hold of a group on a topic is the lower of two limits: the group's
+`max_hold` and the topic's `max_share_hold`. NULL sets no limit on either side,
+so a group holds for good only when both are NULL. `max_share_hold` is 7 days
+on a new topic. Only the owner of the topic changes it, and it binds the
+owner's own groups too:
+
+```sql
+SELECT topic.set_max_share_hold('shop.orders_q', '1 day');
+```
+
+The hold is counted from the time retention could first have dropped the
+partition. After that, the group's unfinished records in the
 partition become dead letters with the reason `retention`, and the partition
 is dropped. The partition worker moves up to 10,000 records of each band
 about every 10 seconds. `share_expired` in `health()` counts those dead
 letters.
 
-Warning: a shorter `set_retention` moves that time earlier, so records can
-become dead letters at once.
+A change of `max_share_hold` applies within about a minute, to records that
+are already held too.
+
+Warning: a shorter `set_retention` or `set_max_share_hold` moves that time
+earlier, so records can become dead letters at once.
 
 ### Watch a group
 
@@ -470,7 +482,7 @@ same bytes.
 | Function | Use |
 |---|---|
 | `topic.create_topic`, `topic.drop_topic` | Create and drop a topic, see [Configure](configuration.md#topics) |
-| `topic.set_retention`, `topic.set_durability`, `topic.set_backlog_limit` | Change a topic |
+| `topic.set_retention`, `topic.set_durability`, `topic.set_backlog_limit`, `topic.set_max_share_hold` | Change a topic |
 | `topic.grant_publish`, `topic.grant_consume` | Give rights |
 | `topic.attach`, `topic.create_table_topic`, `topic.set_sync`, `topic.set_sync_enabled`, `topic.retry_errors` | The table sync, see [Configure](configuration.md#keep-a-table-in-sync-with-a-topic) |
 | `topic.describe_configs(topic)` | The Kafka configs of a topic |

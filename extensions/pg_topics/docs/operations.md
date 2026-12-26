@@ -22,9 +22,9 @@ It returns one row for each topic in the database. Poll it from the tool that al
 | `sync_stalled_since` | When the sync stopped at the record it cannot write. NULL while the sync is not stopped. |
 | `sync_stalled_at_offset` | The offset of that record. `topic.topic_config.sync_stalled_band` holds its band. |
 | `sync_stalled_error` | The error that stopped the sync at that record |
-| `retention_held` | The share groups, by qualified name (`owner.group`), that keep a partition past retention, how many records it has not finished, and when they become dead letters (`max_hold`). NULL while retention is not held. |
+| `retention_held` | The share groups, by qualified name (`owner.group`), that keep a partition past retention, how many records it has not finished, and when they become dead letters (the lower of the group's `max_hold` and the topic's `max_share_hold`). NULL while retention is not held. |
 | `share_dead` | Dead letters of the topic's share groups |
-| `share_expired` | The dead letters among them that retention took after `max_hold`. Alert when it grows. |
+| `share_expired` | The dead letters among them that retention took after the share hold. Alert when it grows. |
 | `scheduled_due` | [Delayed publishes](sql.md#delayed-publish) of the topic that are due and not yet moved |
 | `scheduled_overdue_age` | How long ago the oldest of those fell due. NULL when none is due. |
 | `scheduled_failed` | Delayed publishes that could not be inserted. See `topic.scheduled_failed`. Alert when it grows. |
