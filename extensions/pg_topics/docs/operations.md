@@ -22,6 +22,12 @@ It returns one row for each topic in the database. Poll it from the tool that al
 | `sync_stalled_since` | When the sync stopped at the record it cannot write. NULL while the sync is not stopped. |
 | `sync_stalled_at_offset` | The offset of that record. `topic.topic_config.sync_stalled_band` holds its band. |
 | `sync_stalled_error` | The error that stopped the sync at that record |
+| `retention_held` | The share groups, by qualified name (`owner.group`), that keep a partition past retention, how many records it has not finished, and when they become dead letters (the lower of the group's `max_hold` and the topic's `max_share_hold`). NULL while retention is not held. |
+| `share_dead` | Dead letters of the topic's share groups |
+| `share_expired` | The dead letters among them that retention took after the share hold. Alert when it grows. |
+| `scheduled_due` | [Delayed publishes](sql.md#delayed-publish) of the topic that are due and not yet moved |
+| `scheduled_overdue_age` | How long ago the oldest of those fell due. NULL when none is due. |
+| `scheduled_failed` | Delayed publishes that could not be inserted. See `topic.scheduled_failed`. Alert when it grows. |
 
 `ok` is false when any of these is true:
 
@@ -32,6 +38,7 @@ It returns one row for each topic in the database. Poll it from the tool that al
 - Any connection waits on `SyncRep`.
 - The queue table is gone.
 - The sync is stopped at a record (`sync_stalled_since` is set).
+- `scheduled_due` is above `pg_topics.scheduled_due_limit`.
 
 Only members of `pg_monitor` can run `health()` and read the views below. Give your monitoring role that membership:
 
@@ -47,6 +54,7 @@ Every view is in the schema `topic`.
 |---|---|---|
 | `stamp_backlog` | Each topic's `backlog_age` and `stamped_at` | `backlog_age` grows toward `max_backlog_age` |
 | `consumer_lag` | Records behind, for each group, topic and band | Lag grows without limit |
+| `share_backlog` | Records available and acquired, for each share group, topic and band | `available` grows without limit |
 | `sync_lag` | Records behind, for each synced topic and band | Lag grows without limit |
 | `error_rows()` | Rows in each sync error table, in total and in the last hour | `recent` is above 0 |
 | `partition_headroom` | How long the newest partition still covers | Below 1 day |
@@ -128,6 +136,35 @@ The stamper gives out offsets for every topic in the database, one topic after a
 
 When `backlog_age` passes `max_backlog_age`, new publishes fail. This stops the disk from getting full. Records that were already committed are safe.
 
+### Delayed publishes are late
+
+`scheduled_due` and `scheduled_overdue_age` in `topic.health()` show the
+backlog. The stamper moves at most `pg_topics.scheduled_batch_total` due rows
+in one tick, and at most `pg_topics.scheduled_batch_per_topic` of one topic,
+so topics with due rows take turns. It moves none of a topic while a publish to
+that topic would be refused, see [the backlog](#the-backlog-grows).
+
+This is what `bash bench/run_scheduled_burst.sh` measured on 25 December 2026
+with the default settings. 1,000,000 rows fell due at the same instant,
+700,000 on one topic and 100,000 on each of three others, on an Intel Core
+i7-12700H with 20 threads, 31 GiB of RAM, Windows WSL2 with kernel 5.15,
+PostgreSQL 17.11 and a release build of pg_topics. Another topic took 200
+publishes a second from 4 connections.
+
+| Measure | Result |
+|---|---|
+| Time to drain all rows | 85 to 94 s in six runs, 10,700 to 11,700 rows/s |
+| Each of the three small topics empty | after 19 to 23 s |
+| The large topic empty | after all the others, at the drain time above |
+| Publish to the other topic before the burst, send to commit | p50 2.3 ms, p99 5.1 ms, max 7.7 ms |
+| The same during the burst | p50 2.4 ms, p99 37 ms, max 218 ms |
+
+During the burst commits are slower at times, and a publisher that sends at a
+fixed rate on few connections falls behind. Counted from the time each publish
+was due to start, the same run had a p99 of 1.1 s and a maximum of 1.8 s. In
+four earlier runs that figure was between 14 ms and 1.0 s. With the default
+`max_wal_size` a burst of this size starts checkpoints while it drains.
+
 ### Retention does not drop old partitions
 
 1. Check `topic.oldest_xact`. A detach waits for every older snapshot. End
@@ -139,6 +176,11 @@ When `backlog_age` passes `max_backlog_age`, new publishes fail. This stops the 
 4. The partition worker connects over the Unix socket as the bootstrap
    superuser. If the log says `cannot connect to <database> over the
    socket`, fix the `local` line in `pg_hba.conf`.
+5. Check `retention_held` in `topic.health()`. A share group has not finished
+   records in the partition. Let its members finish them, or reject them. For a
+   group that is no longer used, call `topic.drop_share_group` or
+   `topic.unbind_share_group`, or revoke `SELECT` on the topic from the
+   group's owner. `ok` stays true while retention is held.
 
 ### Publishes hang
 

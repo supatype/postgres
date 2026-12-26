@@ -10,7 +10,9 @@ P2=$(free_port)
 D2=$WORK/s
 K1=$(free_port)
 K2=$(free_port)
-trap 'PGDATA=$D2 stop_pg >/dev/null 2>&1 || true; cleanup' EXIT
+before_cleanup() {
+  PGDATA=$D2 stop_pg >/dev/null 2>&1 || true
+}
 
 on() {
   local port=$1

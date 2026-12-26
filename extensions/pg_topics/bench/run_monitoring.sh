@@ -39,6 +39,25 @@ wait_for "[ \"\$(unstamped public.mon_backlog_q)\" = 0 ]"
 chk "health() reports ok=true again once the stamper catches up" yes \
   "$(wait_for "[ \"\$(psql_as postgres \"SELECT ok FROM topic.health() WHERE topic = 'mon_backlog_q'\")\" = t ]" && echo yes || echo no)"
 
+# Delayed publishes that are due and not moved make health() report the topic as not ok.
+psql_as postgres "ALTER SYSTEM SET pg_topics.scheduled_due_limit = 2" >/dev/null
+psql_as postgres "SELECT pg_reload_conf()" >/dev/null
+psql_as postgres "SELECT topic.create_topic('public.mon_due_q', 1);
+  SELECT topic.publish('public.mon_due_q', '{}', not_before => now() + interval '3 seconds') FROM generate_series(1, 3)" >/dev/null
+"$PGBIN/psql" -h /tmp -p "$PORT" -U postgres -d postgres -qtAc "BEGIN;
+  SELECT id FROM topic.scheduled WHERE topic = 'mon_due_q' FOR UPDATE; SELECT pg_sleep(8); COMMIT" >/dev/null 2>&1 &
+held=$!
+due() {
+  psql_as postgres "SELECT ok || ':' || scheduled_due || ':' || coalesce(scheduled_overdue_age > interval '0', false)
+                    FROM topic.health() WHERE topic = 'mon_due_q'"
+}
+sleep 4.5
+chk "health() reports ok=false while more delayed publishes are due than the limit" "false:3:true" "$(due)"
+wait "$held"
+chk "health() reports ok=true again once they are moved" yes \
+  "$(wait_for "[ \"\$(due)\" = true:0:false ]" && echo yes || echo no)"
+
+
 psql_as postgres "SELECT topic.create_topic('public.mon_head_q', 1)" >/dev/null
 out=$("$PGBIN/psql" -h /tmp -p "$PORT" -U postgres -d postgres -tA -v ON_ERROR_STOP=1 <<'SQL'
 BEGIN;

@@ -5,7 +5,7 @@ use pgrx::datum::Interval;
 use pgrx::prelude::*;
 use pgrx::spi::{self, quote_qualified_identifier};
 
-use crate::{arg, as_owner, in_transaction, queue_owner, read_one, text_arg, wait_latch};
+use crate::{arg, as_role, in_transaction, queue_owner, read_one, text_arg, wait_latch};
 
 #[pg_extern]
 #[search_path(pg_catalog, pg_temp)]
@@ -32,7 +32,7 @@ fn retention_check(detached: pg_sys::Oid) -> spi::Result<i64> {
         vec![arg(detached, PgBuiltInOids::OIDOID.oid())],
     )?
     .unwrap_or_default();
-    as_owner(owner, || {
+    as_role(owner, || {
         read_one::<i64>(
             &format!("SELECT count(*) FROM {table} WHERE log_offset IS NULL"),
             vec![],
@@ -56,7 +56,7 @@ fn retention_floor(
     )?;
     let (bands, next) = (bands.unwrap_or_default(), next.unwrap_or_default());
     let queue = quote_qualified_identifier(schema_name, topic);
-    let lowest = as_owner(owner, || {
+    let lowest = as_role(owner, || {
         read_one::<Vec<Option<i64>>>(
             &format!(
                 "SELECT array_agg((SELECT min(q.log_offset) FROM {queue} q
@@ -107,7 +107,7 @@ fn check_duplicates(
              WHERE d.copies > 1 ORDER BY 1, 2"
         )
     };
-    let rows = as_owner(owner, || {
+    let rows = as_role(owner, || {
         Spi::connect(|client| {
             client
                 .select(

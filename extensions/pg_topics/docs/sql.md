@@ -19,6 +19,7 @@ SELECT topic.publish('shop.orders_q', '{"order_id": 1, "status": "new"}', key =>
 | `value` | A `jsonb` value. NULL makes a tombstone. |
 | `key` | Optional. Text of 40 characters or fewer. Records with the same key go to the same band, and keep their order. |
 | `headers` | Optional. A JSON array of headers, see [Headers](#headers). |
+| `not_before` | Optional. A future time delays the record, see [Delayed publish](#delayed-publish). |
 
 A record with a key goes to the band that Kafka's own partitioner picks for
 that key. A Java producer and `topic.publish` put the same key on the same
@@ -215,6 +216,251 @@ Warning: a group can mix Kafka and SQL members only when every SQL member
 sends the metadata of the Kafka consumer protocol in `protocols`, as a base64
 string. Without it, a Kafka leader gives the SQL member no bands.
 
+## Share groups
+
+A share group is a job queue on a topic. Many members read the same band at
+once, and each record is acknowledged on its own. It follows the share groups
+of Apache Kafka (KIP-932). An ordinary group and a share group can read the
+same topic, so one stored event can feed both history and jobs.
+
+Order is not promised. A topic that needs order uses an ordinary group.
+Delivery is at least once.
+
+### Create a group
+
+```sql
+-- The topic owner lets the role consume the topic.
+SELECT topic.grant_consume('shop.orders_q', 'shop_mail');
+GRANT shop_mail TO mail_worker;
+
+-- A member creates the group as that role.
+SET ROLE shop_mail;
+SELECT topic.create_share_group('mailer',
+    lock_duration => '30 seconds', delivery_limit => 5, backoff => '10 seconds',
+    max_hold => '7 days');
+```
+
+The role that creates the group owns it. A name cannot hold control
+characters.
+
+### Who can use a group
+
+To use a group on a topic (`share_acquire`, `share_ack`,
+`share_release_member` and `share_lag`), all of these must hold:
+
+- The caller is a member of the role that owns the group. Without this the
+  call fails with `GROUP_AUTHORIZATION_FAILED`.
+- The role that owns the group may consume the topic: it has `SELECT` on the
+  queue table, for example from `topic.grant_consume`. It does not need any
+  right of the topic owner.
+- The caller has `SELECT` on the topic. A member that inherits the rights of
+  the group's owner has it.
+
+The topic owner takes a group off a topic by revoking `SELECT` from the
+group's owner. The group then gets no records, and holds no retention. Its
+state stays. If the right comes back, the records it held whose rows retention
+dropped in the meantime become dead letters with the reason `missing`.
+
+A role that may consume a topic can create a share group on it, and so can
+hold its retention. The topic owner limits how long with `max_share_hold`, see
+[Retention](#retention).
+
+### Group names
+
+Each owner has its own names, so two roles can each have a group `mailer`.
+Every function takes the name alone and looks among the groups whose owner the
+caller is a member of. When more than one of them has that name, the call
+fails and lists the qualified names. A qualified name is the owner, a dot and
+the group name: `shop_mail.mailer`. An owner that needs quotes as an SQL
+identifier is quoted in it: `"Shop-Mail".mailer`. A qualified name wins over
+a bare name that reads the same.
+
+The owner of a topic can name the group of any role in `share_requeue`.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `lock_duration` | 30 seconds | How long a member holds a record |
+| `delivery_limit` | 5 | Deliveries before a record becomes a dead letter |
+| `backoff` | 10 seconds | The wait before a released record is given again |
+| `max_in_flight` | 2,000 | Unfinished records on each band, from 1 to 10,000. Change it with `topic.set_share_max_in_flight(group, n)`. |
+| `max_hold` | 7 days | How long an unfinished record holds retention. NULL sets no limit of the group's own. The topic's `max_share_hold` applies too. Change it with `topic.set_share_max_hold(group, max_hold)`. |
+
+Only a member of the group's owner can change these settings.
+
+### Unbind and drop a group
+
+```sql
+SELECT topic.unbind_share_group('shop.orders_q', 'mailer');
+SELECT topic.drop_share_group('mailer');
+```
+
+`unbind_share_group` removes the group's state on one topic, so it no longer
+holds retention there. Its dead letters stay. Stop the members first: the next
+`share_acquire` on the topic binds the group again, at the oldest record.
+
+`drop_share_group` removes the group with its state and its dead letters on
+every topic. Requeue or copy the dead letters you want to keep before you drop
+it. Only a member of the group's owner can do either.
+
+A group starts on a topic at the oldest record the topic still has, the first
+time a member calls `share_acquire` on it. Until then, retention does not
+wait for the group. To bind a group to a new topic at once, call
+`share_acquire` with `max_records => 0`.
+
+### Take and acknowledge records
+
+```sql
+SELECT * FROM topic.share_acquire('shop.orders_q', 'mailer', 'worker-1', max_records => 10);
+```
+
+It returns `band`, `log_offset`, `delivery_count`, `key`, `value`, `headers`,
+`published_at` and `lock_until`. The member holds each record until
+`lock_until`. A record that is not acknowledged by then is given to the next
+member that asks. `share_acquire` never waits for another transaction, so it
+skips a band that another member is using. An empty result means that nothing
+is free for this member now: wait, then ask again.
+
+Run `share_acquire` in a transaction of its own. While a transaction that took
+new records from a band is open, other members cannot take new records from
+that band. An acquire that took none blocks no one.
+
+When a record's row is no longer in the topic, for example because the owner
+deleted it, `share_acquire` does not return it. The record becomes a dead
+letter with the reason `missing` and no payload, and the delivery is not
+counted.
+
+When row level security hides the row from the member, the row is still there.
+`share_acquire` then gives the record back after the group's `backoff`, and
+does not count the delivery. It also does this while retention is detaching a
+partition of the topic. A hidden record stays unfinished until the share hold
+runs out or `unbind_share_group` removes it. A row that the topic owner cannot see either,
+because the table forces row level security on its owner, counts as missing.
+
+```sql
+SELECT * FROM topic.share_ack('shop.orders_q', 'mailer', 'worker-1',
+    '[{"band": 0, "offset": 41, "kind": "accept"},
+      {"band": 0, "offset": 42, "kind": "release", "after": "1 minute"},
+      {"band": 1, "offset": 7, "kind": "reject", "reason": "no such customer"}]');
+```
+
+| Kind | Effect |
+|---|---|
+| `accept` | The record is done. |
+| `release` | The record is given again after `after`. The default is the group's `backoff`, doubled for each earlier delivery, at most 1 day, or `backoff` when that is longer. |
+| `reject` | The record becomes a dead letter at once, with `reason`. |
+| `renew` | The lock runs for another `lock_duration`. |
+
+`share_ack` returns the acknowledgements it could not apply: records this
+member does not hold, for example because the lock ran out.
+
+`share_ack` joins your transaction. Do the work in this database and
+acknowledge in one commit. An open acknowledgement does not keep other members
+off the band.
+
+A worker that shuts down gives back what it holds with
+`topic.share_release_member('mailer', 'worker-1')`. These records are
+ready at once. A topic that the role can no longer use is passed over with a
+warning.
+
+### Dead letters
+
+A record that is released or whose lock runs out on its `delivery_limit`th
+delivery is copied to `topic.share_dead` with the reason
+`delivery limit reached`. The copy stays when retention drops the record.
+The owner of the topic reads it. So does a member of the group's owner, while
+that owner may consume the topic. A dead letter is a copy made as the topic
+owner, so row level security cannot filter it. A member that row level security
+on the queue table applies to therefore reads no dead letters.
+
+```sql
+SELECT * FROM topic.share_dead WHERE group_name = 'mailer';
+SELECT topic.share_requeue('shop.orders_q', 'mailer', 1, 7);
+```
+
+`share_requeue` publishes the record again, as a new record with the same key,
+value, headers and band, and removes the dead letter. Every group on the topic
+reads the new record. Only the owner of the topic can requeue. A dead letter
+whose row was already gone has no payload, and `share_requeue` refuses it.
+
+### Delayed publish
+
+```sql
+SELECT topic.publish('shop.orders_q', '{"order_id": 3}', not_before => now() + interval '1 hour');
+```
+
+A record with a future `not_before` waits in `topic.scheduled`. The stamper
+moves it into the topic when it is due, usually within 50 ms when few rows are
+due. Until then no reader sees it. The delay is not part of the Kafka protocol.
+
+The record is inserted as the role that published it, kept in `published_by`.
+So the rights, row level security policies and triggers of the queue table
+apply to that role at the time of the move, as they do for an immediate
+publish. A trigger sees it as `current_user`. Deferred constraint triggers
+cannot run in that insert.
+
+A delayed publish is refused while a publish to the topic would be refused,
+see [Backlog limit](configuration.md#backlog-limit). For the same reason the
+stamper moves no due rows of a topic while the topic is in that state.
+
+`topic.publish` returns nothing. The publisher and the owner of the topic find
+the `id` of a waiting record in `topic.scheduled`, and can cancel it:
+
+```sql
+SELECT id, not_before, value FROM topic.scheduled WHERE topic = 'orders_q';
+SELECT topic.cancel_scheduled(42);
+```
+
+`cancel_scheduled` returns false when there is no such record, or the caller
+may not cancel it.
+
+A record that cannot be inserted, for example because the publisher lost the
+right to publish or a constraint of the queue table refuses it, moves to
+`topic.scheduled_failed` with the error. The other records of the topic still
+move. `cancel_scheduled` also removes a failed record. An error that can pass
+by itself, such as a lock timeout or a full disk, leaves the record in
+`topic.scheduled`, and the stamper tries again.
+
+### Retention
+
+Retention keeps a partition while a share group has an unfinished record in
+it. `topic.health()` then shows the group, the count, and when retention wins,
+in `retention_held`. Finish or reject the records, and the partition is
+dropped within about a minute. Ordinary groups do not hold retention.
+
+The hold of a group on a topic is the lower of two limits: the group's
+`max_hold` and the topic's `max_share_hold`. NULL sets no limit on either side,
+so a group holds for good only when both are NULL. `max_share_hold` is 7 days
+on a new topic. Only the owner of the topic changes it, and it binds the
+owner's own groups too:
+
+```sql
+SELECT topic.set_max_share_hold('shop.orders_q', '1 day');
+```
+
+The hold is counted from the time retention could first have dropped the
+partition. After that, the group's unfinished records in the
+partition become dead letters with the reason `retention`, and the partition
+is dropped. The partition worker moves up to 10,000 records of each band
+about every 10 seconds. `share_expired` in `health()` counts those dead
+letters.
+
+A change of `max_share_hold` applies within about a minute, to records that
+are already held too.
+
+Warning: a shorter `set_retention` or `set_max_share_hold` moves that time
+earlier, so records can become dead letters at once.
+
+### Watch a group
+
+```sql
+SELECT * FROM topic.share_lag('shop.orders_q', 'mailer');
+```
+
+It returns `available`, `acquired`, `delayed` (delayed publishes of the topic
+that are not due), `dead` and `oldest_available_age`. A released record that
+waits for its backoff counts as available. The view `topic.share_backlog`
+gives the counts per band to `pg_monitor`.
+
 ## Headers
 
 Headers are a JSON array, in record order. A name can occur many
@@ -236,9 +482,11 @@ same bytes.
 | Function | Use |
 |---|---|
 | `topic.create_topic`, `topic.drop_topic` | Create and drop a topic, see [Configure](configuration.md#topics) |
-| `topic.set_retention`, `topic.set_durability`, `topic.set_backlog_limit` | Change a topic |
+| `topic.set_retention`, `topic.set_durability`, `topic.set_backlog_limit`, `topic.set_max_share_hold` | Change a topic |
 | `topic.grant_publish`, `topic.grant_consume` | Give rights |
 | `topic.attach`, `topic.create_table_topic`, `topic.set_sync`, `topic.set_sync_enabled`, `topic.retry_errors` | The table sync, see [Configure](configuration.md#keep-a-table-in-sync-with-a-topic) |
 | `topic.describe_configs(topic)` | The Kafka configs of a topic |
 | `topic.describe_group(group_name)` | The members of a group |
+| `topic.create_share_group`, `topic.share_acquire`, `topic.share_ack`, `topic.share_lag` | A job queue on a topic, see [Share groups](#share-groups) |
+| `topic.set_share_max_in_flight`, `topic.set_share_max_hold`, `topic.unbind_share_group`, `topic.drop_share_group` | Manage a share group |
 | `topic.health()` and the monitoring views | See [Operate](operations.md) |

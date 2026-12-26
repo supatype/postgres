@@ -4,7 +4,7 @@ use pgrx::pg_sys::panic::CaughtError;
 use pgrx::prelude::*;
 use pgrx::spi::{self, quote_identifier, quote_literal, quote_qualified_identifier};
 
-use crate::{arg, as_owner, caller, queue_owner, read_one, text_arg};
+use crate::{arg, as_role, caller, queue_owner, read_one, text_arg};
 
 const SAVEPOINTS: usize = 50;
 
@@ -208,7 +208,7 @@ fn forget_tombstones(
         return Ok(());
     };
     let errors = quote_qualified_identifier(schema_name, &format!("{topic}e"));
-    as_owner(writer, || {
+    as_role(writer, || {
         Spi::run_with_args(
             &format!(
                 "DELETE FROM {tombstones}
@@ -374,7 +374,7 @@ pub(crate) fn sync_batch(schema_name: &str, topic: &str, max_rows: i32) -> spi::
     let cols = columns(base)?;
     let key = target.key.unwrap_or_default();
     let queue = quote_qualified_identifier(schema_name, topic);
-    let records = as_owner(reader, || {
+    let records = as_role(reader, || {
         read_one::<Vec<String>>(
             &format!(
                 "SELECT coalesce(array_agg(pg_catalog.to_jsonb(b)::text ORDER BY b.log_offset, b.band), '{{}}')
@@ -413,7 +413,7 @@ pub(crate) fn sync_batch(schema_name: &str, topic: &str, max_rows: i32) -> spi::
     let apply = |batch: &[String]| {
         let json = format!("[{}]", batch.join(","));
         savepoint(|| {
-            as_owner(writer, || {
+            as_role(writer, || {
                 statements
                     .iter()
                     .try_for_each(|sql| Spi::run_with_args(sql, &[text_arg(&json)]))
@@ -426,7 +426,7 @@ pub(crate) fn sync_batch(schema_name: &str, topic: &str, max_rows: i32) -> spi::
         let (failed, errors) = (outcome.failed, outcome.errors);
         if !failed.is_empty() {
             let errors_table = quote_qualified_identifier(schema_name, &format!("{topic}e"));
-            as_owner(writer, || {
+            as_role(writer, || {
                 Spi::run_with_args(
                     &format!(
                         "INSERT INTO {errors_table} (band, log_offset, seq, key, value, headers, published_by,
@@ -609,7 +609,7 @@ fn retry_errors(
               WHERE band = $1 AND log_offset = $2)"
         ),
     );
-    let (retried, failed) = as_owner(writer, || -> spi::Result<(i32, i32)> {
+    let (retried, failed) = as_role(writer, || -> spi::Result<(i32, i32)> {
         let rows = Spi::connect(|client| {
             client
                 .select(

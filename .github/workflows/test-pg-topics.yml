@@ -150,6 +150,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         if: needs.changes.outputs.pgt == 'true'
+        with:
+          # run_upgrade.sh builds the last published version from the history.
+          fetch-depth: 0
 
       - name: Cache cargo
         if: needs.changes.outputs.pgt == 'true'
@@ -197,9 +200,9 @@ jobs:
           PG_CONFIG: /home/runner/.cache/pg_topics/pg${{ matrix.pg }}/usr/lib/postgresql/${{ matrix.pg }}/bin/pg_config
         run: |
           failed=""
-          for h in stamp_order stamper durability ordering stamper_split retention sync sql_consumer \
+          for h in stamp_order stamper durability ordering stamper_split retention sync sql_consumer share_groups \
                    kafka_basic check_violation listener_restart kafka_groups kafka_idempotent kafka_admin security \
-                   monitoring failover replicated band_spread client_matrix; do
+                   monitoring failover replicated band_spread client_matrix upgrade; do
             echo "::group::run_$h.sh"
             timeout 20m bash "bench/run_$h.sh" || failed="$failed run_$h.sh"
             echo "::endgroup::"

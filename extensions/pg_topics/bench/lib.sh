@@ -3,10 +3,12 @@ fail=0
 
 if docker info --format '{{.OperatingSystem}}' 2>/dev/null | grep -qx 'Docker Desktop'; then
   BOOTSTRAP_HOST=host.docker.internal
-  DOCKER_NET_ARGS=()
+  DOCKER_NET_ARGS=(--add-host host.docker.internal:host-gateway)
+  DOCKER_WARM_UP=yes
 else
   BOOTSTRAP_HOST=127.0.0.1
   DOCKER_NET_ARGS=(--network host)
+  DOCKER_WARM_UP=
 fi
 
 chk() {
@@ -29,10 +31,13 @@ stop_pg() {
   "$PGBIN/pg_ctl" -D "$PGDATA" -m fast -w stop
 }
 
+# The postmaster is stopped first, so that it starts no child between the listing and the kill. Such a
+# child would hold the shared memory and the cluster could not start again.
 kill9_pg() {
   local pid
   pid=$(head -1 "$PGDATA/postmaster.pid")
-  kill -9 "$pid" $(pgrep -P "$pid")
+  kill -STOP "$pid"
+  kill -9 $(pgrep -P "$pid") "$pid"
 }
 
 # The range overlaps the kernel's ephemeral ports, so a port can be the local end of an outgoing connection
@@ -73,8 +78,22 @@ wait_for() {
   return 1
 }
 
+# A harness with more to stop than its first cluster defines this again.
+before_cleanup() {
+  :
+}
+
+# Kafka client containers that a harness named for its cluster and did not stop.
+remove_containers() {
+  local ids
+  ids=$(docker ps -aq --filter "name=pgt_${PORT}_" 2>/dev/null || true)
+  [ -z "$ids" ] || docker rm -f $ids >/dev/null 2>&1 || true
+}
+
 cleanup() {
   local rc=$?
+  remove_containers
+  before_cleanup
   kill $(jobs -p) 2>/dev/null || true
   stop_pg >/dev/null 2>&1 || true
   if [ "$rc" -ne 0 ] && [ -f "$PGDATA/log" ]; then
@@ -164,7 +183,7 @@ restart_listener() {
 warm_up_docker_net() {
   local i
   for i in $(seq 1 50); do
-    docker run --rm pg_topics_python:2.15.1 \
+    docker run --rm "${DOCKER_NET_ARGS[@]}" pg_topics_python:2.15.1 \
       python3 -c "import socket; socket.create_connection(('$BOOTSTRAP_HOST', $KPORT), timeout=1)" >/dev/null 2>&1 && return 0
     sleep 0.1
   done
@@ -180,7 +199,7 @@ start_listener() {
   psql_as postgres "SELECT pg_reload_conf()" >/dev/null
   psql_as postgres "ALTER DATABASE postgres SET pg_topics.port = $KPORT" >/dev/null
   restart_listener
-  if [ ${#DOCKER_NET_ARGS[@]} -eq 0 ]; then
+  if [ -n "$DOCKER_WARM_UP" ]; then
     warm_up_docker_net
   fi
 }

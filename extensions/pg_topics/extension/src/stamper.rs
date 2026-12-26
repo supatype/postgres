@@ -2,7 +2,7 @@ use pgrx::datum::Interval;
 use pgrx::prelude::*;
 use pgrx::spi::{self, quote_qualified_identifier};
 
-use crate::{arg, as_owner, queue_owner, read_one, text_arg, topic_worker};
+use crate::{arg, as_role, queue_owner, read_one, text_arg, topic_worker};
 
 #[pg_extern]
 #[search_path(pg_catalog, pg_temp)]
@@ -45,7 +45,7 @@ fn stamp(schema_name: &str, topic: &str, max_rows: i32, skip_locked: bool) -> sp
             &args(),
         )
     };
-    let pending = as_owner(owner, || {
+    let pending = as_role(owner, || {
         read_one::<bool>(
             &format!(
                 "SELECT (SELECT xact FROM {queue} WHERE log_offset IS NULL ORDER BY xact, seq LIMIT 1) IS NOT NULL"
@@ -79,7 +79,7 @@ fn stamp(schema_name: &str, topic: &str, max_rows: i32, skip_locked: bool) -> sp
     )?
     .unwrap_or_default();
 
-    let (bands, counts, backlog) = as_owner(owner, || -> spi::Result<_> {
+    let (bands, counts, backlog) = as_role(owner, || -> spi::Result<_> {
         // Cut the last transaction only when no older one is open: no new row can then sort before its rest.
         let (bands, counts, exact) = Spi::get_three_with_args::<Vec<i16>, Vec<i64>, bool>(
             &format!(

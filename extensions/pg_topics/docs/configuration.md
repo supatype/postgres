@@ -30,6 +30,12 @@ Only a superuser can change these settings.
 | `pg_topics.group_min_session_ms` | `6000` | Reload | The shortest session timeout that a consumer group member may ask for. |
 | `pg_topics.group_max_session_ms` | `1800000` | Reload | The longest session timeout that a consumer group member may ask for. |
 | `pg_topics.group_initial_rebalance_delay_ms` | `3000` | Reload | How long the first join window of a new or empty group stays open. |
+| `pg_topics.scheduled_batch_per_topic` | `500` | Reload | The most due [delayed publishes](sql.md#delayed-publish) of one topic that a stamper moves in one tick. |
+| `pg_topics.scheduled_batch_total` | `2000` | Reload | The most due delayed publishes that a stamper moves in one tick, for all topics. Topics take turns. |
+| `pg_topics.scheduled_due_limit` | `10000` | Reload | The most due delayed publishes of a topic before `topic.health()` reports `ok = false`. |
+
+A larger batch setting drains a burst of delayed publishes faster, and makes
+each stamper tick longer, so other records wait longer for their offsets.
 
 To reload, edit the file and run `SELECT pg_reload_conf();`.
 
@@ -118,6 +124,8 @@ The worker makes partitions 3 intervals ahead of the current time. It checks eve
 
 Retention never drops a partition that still has a row with no offset. It attaches such a partition again and waits one more `retention` before it tries again. `detach_waiting` and `health()` show this.
 
+Retention also keeps a partition while a share group has an unfinished record in it. The hold lasts at most the lower of the group's `max_hold` and the topic's `max_share_hold`, both 7 days by default. The topic owner sets `max_share_hold` with `topic.set_max_share_hold(topic, interval)`. NULL sets no limit from that side. It checks again each minute, and `health()` shows the group in `retention_held`. See [Share groups](sql.md#retention).
+
 A detach must wait for every older snapshot in the database to end. So one long query anywhere in the database stops retention on every topic until the query ends. `topic.oldest_xact` shows the oldest open transaction.
 
 Retention applies only to the queue table. The sync base table and the error table keep every row until you delete it. The sync clears its tombstone table itself (see [How a record becomes a row](#how-a-record-becomes-a-row)).
@@ -130,6 +138,8 @@ Each topic has a `max_backlog_age`. The default is 60 seconds and the minimum is
 - The stamper has not run on the topic for this long.
 
 The error text starts with `topic: <schema>.<table> backlog_age` or `topic: the stamper has not run on`.
+
+A delayed publish is refused in the same two cases.
 
 This limit stops a stuck stamper from filling the disk. A Kafka producer gets `UNKNOWN_SERVER_ERROR` for these batches.
 
@@ -195,6 +205,8 @@ Every path runs as a PostgreSQL role. A Kafka client logs in with a role name an
 | Publish, SQL or Kafka | `INSERT` on the queue table columns `band, key, value, headers, producer_timestamp` |
 | Read, SQL or Kafka | `SELECT` on the queue table |
 | Commit a group offset | `SELECT` on the queue table, and membership in the group owner role |
+| Take and acknowledge share group records | `SELECT` on the queue table, and membership of the group's owner. The group's owner needs `SELECT` on the queue table too. |
+| Requeue a dead letter | Membership in the queue table owner role |
 | Change, drop or describe a topic config | Membership in the queue table owner role |
 | Read the monitoring views | Membership in `pg_monitor` |
 

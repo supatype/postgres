@@ -1,5 +1,5 @@
 comment = 'pg_topics: a Kafka-protocol broker built into PostgreSQL'
-default_version = '0.1.4'
+default_version = '0.2.0'
 module_pathname = '$libdir/pg_topics'
 relocatable = false
 schema = topic

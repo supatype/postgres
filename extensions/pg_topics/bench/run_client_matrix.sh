@@ -4,7 +4,6 @@ set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 source "$HERE/lib.sh"
 new_cluster
-trap 'docker rm -f $(docker ps -aq --filter "name=pgt_${PORT}_") >/dev/null 2>&1 || true; cleanup' EXIT
 
 psql_as postgres "CREATE ROLE alice LOGIN PASSWORD 'alice-pw'; CREATE SCHEMA alice AUTHORIZATION alice" >/dev/null
 start_listener
