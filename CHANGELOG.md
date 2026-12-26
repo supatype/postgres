@@ -1,5 +1,18 @@
 # Changelog
 
+## [20.6.0](https://github.com/supatype/postgres/compare/v20.5.2...v20.6.0) (2026-12-26)
+
+
+### Features
+
+* **pg_topics:** share groups and delayed publish in 0.2.0 ([#251](https://github.com/supatype/postgres/issues/251)) ([64d854a](https://github.com/supatype/postgres/commit/64d854a08d4d509e51d2528c76addc5a6f0c33b8))
+
+
+### Bug Fixes
+
+* **pg_keyspace:** bound what a client can make the server buffer, before AUTH too ([#249](https://github.com/supatype/postgres/issues/249)) ([702a5e6](https://github.com/supatype/postgres/commit/702a5e66e56684bcd25ba48a9b3588ce7eaf2a5d))
+* **pg_topics:** rename set_max_share_hold to set_share_hold_limit ([#252](https://github.com/supatype/postgres/issues/252)) ([af09bce](https://github.com/supatype/postgres/commit/af09bce1a011f80bab070657434f2cddb20b55a7))
+
 ## [20.5.2](https://github.com/supatype/postgres/compare/v20.5.1...v20.5.2) (2026-12-24)
 
 
