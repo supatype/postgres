@@ -33,7 +33,7 @@ of records a second, or Kafka transactions, use Kafka.
 | A share group holds at most `max_in_flight` unfinished records on each band | 2,000 by default. |
 | An unfinished job holds retention | The partition stays on disk until the share group finishes the record, or for the group's `max_hold` (7 days by default). |
 | A delayed publish is for SQL only | It is inserted when it is due, as the role that published it. A burst drains at about 11,000 rows a second on the test machine, see [Delayed publishes are late](docs/operations.md#delayed-publishes-are-late). |
-| A share group member has the rights of the topic owner | It must be a member of the group's owner, which must be a member of the topic's owner. |
+| A role that may consume a topic can hold its retention with a share group | The group's owner sets `max_hold`. The topic owner stops the hold by revoking `SELECT`. See [Share groups](docs/sql.md#who-can-use-a-group). |
 
 Warning: a Kafka user must use the full topic name. A producer aimed at a topic
 named `orders` gets `TOPIC_AUTHORIZATION_FAILED`. The real topic name is,

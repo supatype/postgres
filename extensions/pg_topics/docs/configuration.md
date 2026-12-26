@@ -205,7 +205,7 @@ Every path runs as a PostgreSQL role. A Kafka client logs in with a role name an
 | Publish, SQL or Kafka | `INSERT` on the queue table columns `band, key, value, headers, producer_timestamp` |
 | Read, SQL or Kafka | `SELECT` on the queue table |
 | Commit a group offset | `SELECT` on the queue table, and membership in the group owner role |
-| Take and acknowledge share group records | `SELECT` on the queue table, and membership of the group's owner. The group's owner must be a member of the queue table owner role. |
+| Take and acknowledge share group records | `SELECT` on the queue table, and membership of the group's owner. The group's owner needs `SELECT` on the queue table too. |
 | Requeue a dead letter | Membership in the queue table owner role |
 | Change, drop or describe a topic config | Membership in the queue table owner role |
 | Read the monitoring views | Membership in `pg_monitor` |

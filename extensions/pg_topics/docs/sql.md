@@ -229,29 +229,54 @@ Delivery is at least once.
 ### Create a group
 
 ```sql
-SELECT topic.create_share_group('shop.mailer',
+-- The topic owner lets the role consume the topic.
+SELECT topic.grant_consume('shop.orders_q', 'shop_mail');
+GRANT shop_mail TO mail_worker;
+
+-- A member creates the group as that role.
+SET ROLE shop_mail;
+SELECT topic.create_share_group('mailer',
     lock_duration => '30 seconds', delivery_limit => 5, backoff => '10 seconds',
     max_hold => '7 days');
-GRANT shop_owner TO mail_worker;
 ```
 
-The role that creates the group owns it, and must own at least one topic. The
-whole database shares group names, so start a name with your schema name. A
-name cannot hold control characters.
+The role that creates the group owns it. A name cannot hold control
+characters.
 
-To use a group (`share_acquire`, `share_ack`, `share_release_member` and
-`share_lag`), a role needs both of these:
+### Who can use a group
 
-- It is a member of the role that owns the group. Without this the call fails
-  with `GROUP_AUTHORIZATION_FAILED`.
-- It has `SELECT` on the topic.
+To use a group on a topic (`share_acquire`, `share_ack`,
+`share_release_member` and `share_lag`), all of these must hold:
 
-A share group works on a topic only when the role that owns the group is a
-member of the role that owns the topic.
+- The caller is a member of the role that owns the group. Without this the
+  call fails with `GROUP_AUTHORIZATION_FAILED`.
+- The role that owns the group may consume the topic: it has `SELECT` on the
+  queue table, for example from `topic.grant_consume`. It does not need any
+  right of the topic owner.
+- The caller has `SELECT` on the topic. A member that inherits the rights of
+  the group's owner has it.
 
-Warning: a member of the group's owner role therefore also has the rights of
-the topic's owner, unless a grant in the chain does not inherit them. Give
-that membership only to roles that you trust with the topic.
+The topic owner takes a group off a topic by revoking `SELECT` from the
+group's owner. The group then gets no records, and holds no retention. Its
+state stays. If the right comes back, the records it held whose rows retention
+dropped in the meantime become dead letters with the reason `missing`.
+
+Warning: a role that may consume a topic can create a share group on it, and
+so can hold its retention. The group's owner chooses `max_hold`, up to 100
+years, or NULL for no limit. Give consume rights only to roles that you trust
+with that, and watch `retention_held` in `topic.health()`.
+
+### Group names
+
+Each owner has its own names, so two roles can each have a group `mailer`.
+Every function takes the name alone and looks among the groups whose owner the
+caller is a member of. When more than one of them has that name, the call
+fails and lists the qualified names. A qualified name is the owner, a dot and
+the group name: `shop_mail.mailer`. An owner that needs quotes as an SQL
+identifier is quoted in it: `"Shop-Mail".mailer`. A qualified name wins over
+a bare name that reads the same.
+
+The owner of a topic can name the group of any role in `share_requeue`.
 
 | Setting | Default | Meaning |
 |---|---|---|
@@ -266,8 +291,8 @@ Only a member of the group's owner can change these settings.
 ### Unbind and drop a group
 
 ```sql
-SELECT topic.unbind_share_group('shop.orders_q', 'shop.mailer');
-SELECT topic.drop_share_group('shop.mailer');
+SELECT topic.unbind_share_group('shop.orders_q', 'mailer');
+SELECT topic.drop_share_group('mailer');
 ```
 
 `unbind_share_group` removes the group's state on one topic, so it no longer
@@ -286,7 +311,7 @@ wait for the group. To bind a group to a new topic at once, call
 ### Take and acknowledge records
 
 ```sql
-SELECT * FROM topic.share_acquire('shop.orders_q', 'shop.mailer', 'worker-1', max_records => 10);
+SELECT * FROM topic.share_acquire('shop.orders_q', 'mailer', 'worker-1', max_records => 10);
 ```
 
 It returns `band`, `log_offset`, `delivery_count`, `key`, `value`, `headers`,
@@ -301,12 +326,19 @@ new records from a band is open, other members cannot take new records from
 that band. An acquire that took none blocks no one.
 
 When a record's row is no longer in the topic, for example because the owner
-deleted it, `share_acquire` does not return it. It gives the record back after
-the group's `backoff`, and does not count the delivery. Such a record stays
-unfinished until `max_hold` or `unbind_share_group` removes it.
+deleted it, `share_acquire` does not return it. The record becomes a dead
+letter with the reason `missing` and no payload, and the delivery is not
+counted.
+
+When row level security hides the row from the member, the row is still there.
+`share_acquire` then gives the record back after the group's `backoff`, and
+does not count the delivery. It also does this while retention is detaching a
+partition of the topic. A hidden record stays unfinished until `max_hold` or
+`unbind_share_group` removes it. A row that the topic owner cannot see either,
+because the table forces row level security on its owner, counts as missing.
 
 ```sql
-SELECT * FROM topic.share_ack('shop.orders_q', 'shop.mailer', 'worker-1',
+SELECT * FROM topic.share_ack('shop.orders_q', 'mailer', 'worker-1',
     '[{"band": 0, "offset": 41, "kind": "accept"},
       {"band": 0, "offset": 42, "kind": "release", "after": "1 minute"},
       {"band": 1, "offset": 7, "kind": "reject", "reason": "no such customer"}]');
@@ -327,7 +359,7 @@ acknowledge in one commit. An open acknowledgement does not keep other members
 off the band.
 
 A worker that shuts down gives back what it holds with
-`topic.share_release_member('shop.mailer', 'worker-1')`. These records are
+`topic.share_release_member('mailer', 'worker-1')`. These records are
 ready at once. A topic that the role can no longer use is passed over with a
 warning.
 
@@ -336,17 +368,20 @@ warning.
 A record that is released or whose lock runs out on its `delivery_limit`th
 delivery is copied to `topic.share_dead` with the reason
 `delivery limit reached`. The copy stays when retention drops the record.
-The owner of the topic reads it. So does a member of the group's owner, for as
-long as that role may use the group on the topic:
+The owner of the topic reads it. So does a member of the group's owner, while
+that owner may consume the topic. A dead letter is a copy made as the topic
+owner, so row level security cannot filter it. A member that row level security
+on the queue table applies to therefore reads no dead letters.
 
 ```sql
-SELECT * FROM topic.share_dead WHERE group_name = 'shop.mailer';
-SELECT topic.share_requeue('shop.orders_q', 'shop.mailer', 1, 7);
+SELECT * FROM topic.share_dead WHERE group_name = 'mailer';
+SELECT topic.share_requeue('shop.orders_q', 'mailer', 1, 7);
 ```
 
 `share_requeue` publishes the record again, as a new record with the same key,
 value, headers and band, and removes the dead letter. Every group on the topic
-reads the new record. Only the owner of the topic can requeue.
+reads the new record. Only the owner of the topic can requeue. A dead letter
+whose row was already gone has no payload, and `share_requeue` refuses it.
 
 ### Delayed publish
 
@@ -406,7 +441,7 @@ become dead letters at once.
 ### Watch a group
 
 ```sql
-SELECT * FROM topic.share_lag('shop.orders_q', 'shop.mailer');
+SELECT * FROM topic.share_lag('shop.orders_q', 'mailer');
 ```
 
 It returns `available`, `acquired`, `delayed` (delayed publishes of the topic

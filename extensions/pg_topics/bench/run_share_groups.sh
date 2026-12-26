@@ -191,7 +191,7 @@ kept() {
 chk "health() reports the held partition" yes \
   "$(wait_for "[ -n \"\$(health)\" ]" && echo yes || echo no)"
 chk "health() counts records that no member has taken yet" \
-  "share group kept holds 3 unfinished records past retention" "$(health)"
+  "share group owner.kept holds 3 unfinished records past retention" "$(health)"
 chk "health() says when retention wins" t \
   "$(psql_as postgres "SELECT retention_held LIKE '%, which go to share_dead after % UTC' FROM topic.health() WHERE topic = 'kept_q'")"
 chk "retention keeps the partition" t "$(kept)"
@@ -200,7 +200,7 @@ got=$(acquire kept_q kept a 2)
 ack accept kept_q kept a "$got" >/dev/null
 psql_as postgres "UPDATE topic.topic_config SET retention_hold_until = NULL WHERE topic = 'kept_q'" >/dev/null
 chk "retention keeps it while one record is unfinished" yes \
-  "$(wait_for "[ \"\$(health)\" = 'share group kept holds 1 unfinished records past retention' ]" && echo yes || echo no)"
+  "$(wait_for "[ \"\$(health)\" = 'share group owner.kept holds 1 unfinished records past retention' ]" && echo yes || echo no)"
 chk "the partition is still there" t "$(kept)"
 
 got=$(acquire kept_q kept a 1)
