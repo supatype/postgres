@@ -144,6 +144,7 @@ equally `DISABLE ROW LEVEL SECURITY`; this is no weaker than RLS against the sam
 |---|---|
 | `SELECT`, any reference | masked to NULL per row |
 | `WHERE`, `ORDER BY`, `GROUP BY`, joins, subqueries | masked, so a qual cannot be used as an oracle |
+| `RETURNING old.*`, `new.*` (PostgreSQL 18) | each side masked by its own version of the row |
 | `sum(salary)`, `max(salary)`, `string_agg(salary::text, ',')` etc. | rejected per unreadable row, so a total is either correct or an error, never quietly partial |
 | aggregate over a subquery (`jsonb_agg((SELECT q.salary FROM t q ...))`) | the subquery's own reads mask to NULL; the aggregate consumes what the subquery returns |
 | window aggregate (`sum(salary) OVER (...)`, `count(*) FILTER (WHERE salary > 0) OVER ()`) | rejected per unreadable row, like `sum(salary)` |
@@ -156,7 +157,8 @@ equally `DISABLE ROW LEVEL SECURITY`; this is no weaker than RLS against the sam
 | `INSERT`, column left out, `DEFAULT`, NULL, or the default's own value | the column default |
 | `COPY t TO` | rewritten through the planner, so masked |
 | `COPY t FROM` | refused |
-| `MERGE` | refused |
+| `MERGE` into a table with masked columns | refused |
+| `MERGE` from one, into a table without | the source's columns are masked |
 | whole-row reference (`to_jsonb(t)`, `SELECT t FROM t`, `f(t)`) | the masked row: each masked column in it masked as above |
 | whole-row reference inside an aggregate (`jsonb_agg(t)`) | rejected per unreadable row, like `sum(salary)` |
 
@@ -235,7 +237,7 @@ design rests on them.
 ```bash
 docker build -t supatype-mask-build -f test/Dockerfile test
 docker run --rm -v "$PWD:/src" -w /src supatype-mask-build bash -c \
-  "make install && chown -R postgres /tmp && su postgres -c 'SKIP_INSTALL=1 bash test/run-tests.sh supatype_mask'"
+  "make install && chown -R postgres /tmp && su postgres -c 'SKIP_INSTALL=1 bash test/run-tests.sh'"
 ```
 
 The server cannot run as root, hence the two-step: install as root, test as `postgres`.

@@ -1,7 +1,9 @@
 #!/bin/bash
-# Build, install and run the regression suite against a throwaway PG17 cluster.
-# Used by CI and by the Docker one-liner in the README.
+# Install and run the regression suite against a throwaway cluster: the tests named as
+# arguments, or every one in test/sql. Used by CI and by the Docker one-liner in the README.
 set -e
+
+[ $# -gt 0 ] || set -- $(basename -a -s .sql test/sql/*.sql)
 
 PG_BIN=${PG_BIN:-/usr/lib/postgresql/17/bin}
 # Not ${PGDATA:-...}: the postgres image already exports a PGDATA that points at a

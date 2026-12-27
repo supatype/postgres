@@ -1,0 +1,5 @@
+-- What only Postgres 18 has. Older servers stop here and match the short expected file,
+-- because the syntax below does not parse on them.
+SELECT current_setting('server_version_num')::int < 180000 AS before_18 \gset
+\if :before_18
+\quit
