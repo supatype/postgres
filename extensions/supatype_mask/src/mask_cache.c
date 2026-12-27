@@ -10,6 +10,10 @@
 static HTAB         *mask_cache     = NULL;
 static MemoryContext mask_cache_cxt = NULL;
 
+/// Counts invalidations. Reading a label can process one, which empties the cache, so an
+/// entry is stored only if this has not moved since the read began.
+static uint64 mask_cache_generation = 0;
+
 static Oid deny_fn_oid = InvalidOid;
 
 /// A label is `MASK READ <fn> [WRITE <fn>]`. Keywords are case-insensitive; the
@@ -204,7 +208,8 @@ resolve_column(Oid relid, Oid rowtype, const char *relname, AttrNumber attno,
   return true;
 }
 
-/// Read every `supatype` label on `relid` and resolve it.
+/// Read every `supatype` label on `entry->relid` and resolve it, into the current memory
+/// context.
 static void
 build_entry(MaskEntry *entry) {
   Relation      rel;
@@ -214,7 +219,6 @@ build_entry(MaskEntry *entry) {
   MaskedColumn *cols;
   int           ncols = 0;
   int           attno;
-  MemoryContext old;
 
   entry->ncols = 0;
   entry->cols  = NULL;
@@ -247,15 +251,8 @@ build_entry(MaskEntry *entry) {
       ncols++;
   }
 
-  if (ncols > 0) {
-    old          = MemoryContextSwitchTo(mask_cache_cxt);
-    entry->cols  = (MaskedColumn *) palloc(sizeof(MaskedColumn) * ncols);
-    memcpy(entry->cols, cols, sizeof(MaskedColumn) * ncols);
-    entry->ncols = ncols;
-    MemoryContextSwitchTo(old);
-  }
-
-  pfree(cols);
+  entry->cols  = cols;
+  entry->ncols = ncols;
   relation_close(rel, NoLock);
 }
 
@@ -270,6 +267,7 @@ mask_cache_invalidate(Datum arg, Oid relid) {
   (void) arg;
   (void) relid;
 
+  mask_cache_generation++;
   if (mask_cache == NULL) return;
 
   hash_destroy(mask_cache);
@@ -311,15 +309,61 @@ ensure_cache(void) {
                            HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
 }
 
-MaskEntry *
-supatype_mask_lookup(Oid relid) {
-  MaskEntry *entry;
-  bool       found;
+static MaskedColumn *
+copy_columns(MemoryContext cxt, const MaskEntry *entry) {
+  Size size = sizeof(MaskedColumn) * entry->ncols;
+
+  if (entry->ncols == 0) return NULL;
+
+  return (MaskedColumn *) memcpy(MemoryContextAlloc(cxt, size), entry->cols, size);
+}
+
+static void
+store_entry(const MaskEntry *built) {
+  MaskedColumn *cols;
+  MaskEntry    *entry;
+
+  cols         = copy_columns(mask_cache_cxt, built);
+  entry        = (MaskEntry *) hash_search(mask_cache, &built->relid, HASH_ENTER, NULL);
+  entry->ncols = built->ncols;
+  entry->cols  = cols;
+}
+
+/// The relation's masked columns, valid until the next catalog access: `entry->cols` may
+/// point into the cache, which any invalidation empties.
+static MaskEntry
+find_entry(Oid relid) {
+  MaskEntry  built = {.relid = relid};
+  MaskEntry *cached;
+  uint64     generation;
 
   ensure_cache();
+  cached = (MaskEntry *) hash_search(mask_cache, &relid, HASH_FIND, NULL);
+  if (cached != NULL) return *cached;
 
-  entry = (MaskEntry *) hash_search(mask_cache, &relid, HASH_ENTER, &found);
-  if (!found) build_entry(entry);
+  generation = mask_cache_generation;
+  build_entry(&built);
+  if (generation == mask_cache_generation) store_entry(&built);
+
+  return built;
+}
+
+/// Whether any column of the relation carries a label. Allocates nothing once the answer
+/// is cached: this is asked about every table of every statement.
+bool
+supatype_mask_is_masked(Oid relid) {
+  return find_entry(relid).ncols > 0;
+}
+
+/// The relation's masked columns, as a copy the caller keeps. A pointer into the cache
+/// would dangle: rewriting a statement reads the catalogs, and any schema change in the
+/// database, to any table, can empty the cache while it does.
+MaskEntry *
+supatype_mask_lookup(Oid relid) {
+  MaskEntry *entry = (MaskEntry *) palloc(sizeof(MaskEntry));
+
+  *entry      = find_entry(relid);
+  entry->cols = copy_columns(CurrentMemoryContext, entry);
 
   return entry;
 }
