@@ -1,5 +1,12 @@
 # Changelog
 
+## [20.6.1](https://github.com/supatype/postgres/compare/v20.6.0...v20.6.1) (2026-12-27)
+
+
+### Bug Fixes
+
+* **supatype_mask:** mask every place a query can read a restricted column ([#253](https://github.com/supatype/postgres/issues/253)) ([245dc0f](https://github.com/supatype/postgres/commit/245dc0f210c4f8de255a092e93b2179d61f0d1fe))
+
 ## [20.6.0](https://github.com/supatype/postgres/compare/v20.5.2...v20.6.0) (2026-12-26)
 
 
