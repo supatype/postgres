@@ -245,7 +245,11 @@ design rests on them.
 - **Tables without row-level security.** Two parts of Postgres show a stored value outside any
   query, and both hold back only where row-level security applies to the caller: the
   `Failing row contains (...)` detail of a constraint error, and `pg_stats`. Enable row-level
-  security on every table with a masked column.
+  security on every table with a masked column, and `FORCE` it if the table's owner can be a
+  caller, since it does not otherwise apply to the owner.
+- **A broken function that would never have run.** Functions in `FROM` are opened before the
+  planner drops dead branches and unused CTEs, so one that names a missing table fails the
+  statement there too.
 - **Values derived from a masked column.** A generated column holds or computes its own value,
   so it needs a label of its own.
 - **Labels on a partition or child table.** A query on the parent follows the parent's labels.
