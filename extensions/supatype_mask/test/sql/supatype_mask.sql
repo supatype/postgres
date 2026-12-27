@@ -100,6 +100,48 @@ SELECT id FROM posts WHERE salary::text LIKE '2%' ORDER BY id;
 SELECT id FROM posts ORDER BY salary NULLS LAST, id;
 SELECT id FROM posts GROUP BY id, salary ORDER BY id;
 
+-- Grouping by the masked column itself: the group key, an expression over it, HAVING,
+-- grouping sets, a grouped join, a grouped whole row and an outer reference to the group
+-- all see the masked value.
+SELECT salary FROM posts GROUP BY salary ORDER BY 1;
+SELECT salary, salary + 1 AS more FROM posts GROUP BY salary ORDER BY 1;
+SELECT count(*) FROM posts GROUP BY salary HAVING salary > 150;
+SELECT salary, count(*) FROM posts GROUP BY ROLLUP (salary) ORDER BY 1, 2;
+SELECT salary + 0 AS s FROM posts GROUP BY salary + 0 ORDER BY 1;
+SELECT salary FROM posts JOIN (VALUES (1), (2)) v(id) USING (id) GROUP BY salary ORDER BY 1;
+SELECT to_jsonb(p)->>'salary' AS s FROM posts p GROUP BY to_jsonb(p)->>'salary' ORDER BY 1;
+SELECT (SELECT p.salary) AS s FROM posts p GROUP BY p.salary ORDER BY 1;
+
+-- A window aggregate over the group key is refused like any other, never quietly partial.
+SELECT salary, sum(salary) OVER () FROM posts GROUP BY salary;
+SELECT salary, sum(salary) OVER () FROM posts WHERE id = 1 GROUP BY salary;
+
+-- Places a subquery is allowed that are not a qual or a projection: a window frame's
+-- offset and a sampling percentage. Reading the real 200 gives 201 and 2.
+SELECT max(c) FROM (
+  SELECT count(*) OVER (ORDER BY g ROWS BETWEEN
+    (SELECT coalesce(salary, 0)::int8 FROM posts WHERE id = 2) PRECEDING AND CURRENT ROW) AS c
+  FROM generate_series(1, 1000) g) w;
+SELECT count(*) FROM posts TABLESAMPLE bernoulli(
+  (SELECT CASE WHEN salary > 150 THEN 100 ELSE 0 END FROM posts WHERE id = 2));
+
+-- MERGE into a table with no masked column still reads a masked source: the values it
+-- writes, its conditions and its join are masked.
+CREATE TEMP TABLE merged (id int, salary numeric);
+MERGE INTO merged m USING posts p ON m.id = p.id
+  WHEN NOT MATCHED THEN INSERT VALUES (p.id, p.salary);
+SELECT * FROM merged ORDER BY id;
+UPDATE merged SET salary = 200;
+MERGE INTO merged m USING posts p ON m.salary = p.salary
+  WHEN MATCHED THEN UPDATE SET id = -1;
+MERGE INTO merged m USING posts p ON m.id = p.id
+  WHEN MATCHED AND p.salary = 200 THEN DELETE;
+SELECT * FROM merged ORDER BY id;
+MERGE INTO merged m USING posts p ON m.id = p.id
+  WHEN MATCHED THEN UPDATE SET salary = p.salary;
+SELECT * FROM merged ORDER BY id;
+DROP TABLE merged;
+
 -- Outer reference from inside a correlated subquery: the level stack is what makes
 -- this one masked rather than compared against the real value.
 SELECT p.id FROM posts p

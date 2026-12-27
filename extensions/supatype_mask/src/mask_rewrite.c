@@ -19,6 +19,13 @@
 
 #include <nodes/bitmapset.h>
 
+// The rewrite names the fields it masks, so a field a new major adds is a column nobody
+// masks: PG18's RTE_GROUP was one. Before raising this, compare Query, RangeTblEntry and
+// Var with the previous major and cover whatever is new.
+#if PG_VERSION_NUM >= 190000
+#error "supatype_mask: review the parse tree changes of this PostgreSQL major first"
+#endif
+
 /// One masked relation in one query level, and the varno that reaches it there.
 typedef struct RelMask {
   Index          varno;
@@ -26,7 +33,7 @@ typedef struct RelMask {
   MaskEntry     *entry;
 } RelMask;
 
-/// One query level: its masked relations, and whether the walk is inside an
+/// One query level: the query, its masked relations, and whether the walk is inside an
 /// aggregate (plain or window) written at this level.
 ///
 /// The aggregate flag is per level because a subquery is its own scope. An aggregate
@@ -36,8 +43,9 @@ typedef struct RelMask {
 /// Carrying a single flag across levels refused every nested relation pg_graphql
 /// builds, since each child connection is a subquery inside the parent's `jsonb_agg`.
 typedef struct MaskLevel {
-  List *rels;
-  bool  in_aggregate;
+  Query *query;
+  List  *rels;
+  bool   in_aggregate;
 } MaskLevel;
 
 /// `levels` is innermost-first: a `Var` with `varlevelsup = k` belongs to
@@ -99,6 +107,7 @@ build_level(Query *query) {
   ListCell  *lc;
   Index      varno = 0;
 
+  level->query = query;
   foreach (lc, query->rtable) {
     RangeTblEntry *rte = lfirst_node(RangeTblEntry, lc);
     MaskEntry     *entry;
@@ -178,7 +187,32 @@ build_norow_predicate(Oid funcid) {
   return (Node *) sublink;
 }
 
-/// `can_read_<table>__<column>(<table>)` over a whole-row reference.
+/// Makes a fresh `Var` read the same version of the same row as the one it stands beside.
+///
+/// On the nullable side of an outer join it needs the same varnullingrels, or the planner
+/// rejects the tree. In a PG18 `RETURNING` list it needs the same OLD or NEW marker, or
+/// `old.col` is judged against the new row and `RETURNING old` returns the new one.
+static void
+read_same_row(Var *fresh, const Var *beside) {
+  fresh->varnullingrels = bms_copy(beside->varnullingrels);
+#if PG_VERSION_NUM >= 180000
+  fresh->varreturningtype = beside->varreturningtype;
+#endif
+}
+
+/// Whether a reference may name a row that is not there: the nullable side of an outer
+/// join, or OLD or NEW in a PG18 `RETURNING` list (an INSERT has no old row, a DELETE no
+/// new one).
+static bool
+row_may_be_absent(const Var *rowvar) {
+#if PG_VERSION_NUM >= 180000
+  if (rowvar->varreturningtype != VAR_RETURNING_DEFAULT) return true;
+#endif
+  return !bms_is_empty(rowvar->varnullingrels);
+}
+
+/// `can_read_<table>__<column>(<table>)` over a whole-row reference: the row `beside`
+/// reads, or the statement's target row when it is NULL.
 ///
 /// A bare `FuncExpr` rather than `(SELECT ...)`: the argument is a `Var`, so the
 /// planner cannot constant-fold the call at plan time whatever the caller's identity,
@@ -191,7 +225,7 @@ build_norow_predicate(Oid funcid) {
 /// the containing query as carrying a SubLink so the planner processes it.
 static Node *
 build_predicate_call(MaskCtx *ctx, RelMask *rm, Oid funcid, bool norow,
-                     Index levelsup, const Bitmapset *nullingrels) {
+                     const Var *beside) {
   Var *rowvar;
 
   if (norow) {
@@ -199,7 +233,7 @@ build_predicate_call(MaskCtx *ctx, RelMask *rm, Oid funcid, bool norow,
     return build_norow_predicate(funcid);
   }
 
-  rowvar = makeWholeRowVar(rm->rte, rm->varno, levelsup, false);
+  rowvar = makeWholeRowVar(rm->rte, rm->varno, beside ? beside->varlevelsup : 0, false);
 
   if (rowvar == NULL)
     ereport(ERROR,
@@ -207,9 +241,7 @@ build_predicate_call(MaskCtx *ctx, RelMask *rm, Oid funcid, bool norow,
             errmsg("supatype_mask cannot build a row reference for \"%s\"",
                    rm->rte->eref ? rm->rte->eref->aliasname : "?"));
 
-  // On the nullable side of an outer join a fresh Var must carry the same
-  // varnullingrels as the one it stands beside, or the planner rejects the tree.
-  rowvar->varnullingrels = bms_copy((Bitmapset *) nullingrels);
+  if (beside != NULL) read_same_row(rowvar, beside);
 
   return (Node *) makeFuncExpr(funcid, BOOLOID, list_make1(rowvar), InvalidOid,
                                InvalidOid, COERCE_EXPLICIT_CALL);
@@ -251,8 +283,7 @@ build_read_mask(MaskCtx *ctx, RelMask *rm, Var *var, MaskedColumn *col) {
   if (col->force_mask || !OidIsValid(col->read_fn)) return fallback;
 
   when         = makeNode(CaseWhen);
-  when->expr   = (Expr *) build_predicate_call(ctx, rm, col->read_fn, col->read_norow,
-                                               var->varlevelsup, var->varnullingrels);
+  when->expr   = (Expr *) build_predicate_call(ctx, rm, col->read_fn, col->read_norow, var);
   when->result = (Expr *) copyObject(var);
 
   caseexpr             = makeNode(CaseExpr);
@@ -282,7 +313,7 @@ build_write_test(MaskCtx *ctx, RelMask *rm, MaskedColumn *col, Node *inserted) {
   bool norow       = valid_write ? col->write_norow : col->read_norow;
 
   if (inserted == NULL || norow)
-    return build_predicate_call(ctx, rm, funcid, norow, 0, NULL);
+    return build_predicate_call(ctx, rm, funcid, norow, NULL);
 
   // Judged as an RLS `WITH CHECK` judges a new row. When every value the statement
   // supplies is a constant, so is the argument, which is why mask_cache.c refuses an
@@ -340,7 +371,7 @@ build_update_coercion(MaskCtx *ctx, RelMask *rm, MaskedColumn *col, Node *submit
     preserve       = makeNode(CaseWhen);
     preserve->expr = (Expr *) makeBoolExpr(
         NOT_EXPR,
-        list_make1(build_predicate_call(ctx, rm, col->read_fn, col->read_norow, 0, NULL)),
+        list_make1(build_predicate_call(ctx, rm, col->read_fn, col->read_norow, NULL)),
         -1);
     preserve->result = (Expr *) oldvalue;
 
@@ -749,7 +780,13 @@ mask_range_table(Query *query, MaskCtx *ctx) {
   foreach (lc, query->rtable) {
     RangeTblEntry *rte = lfirst_node(RangeTblEntry, lc);
 
+    // No `default`, so a kind this does not name fails the build (-Wswitch, -Werror).
     switch (rte->rtekind) {
+    case RTE_RELATION:
+      // The sampling percentage can be a subquery over a masked column.
+      rte->tablesample =
+          (TableSampleClause *) mask_mutator((Node *) rte->tablesample, ctx);
+      break;
     case RTE_SUBQUERY:
       rte->subquery = (Query *) mask_mutator((Node *) rte->subquery, ctx);
       break;
@@ -767,7 +804,17 @@ mask_range_table(Query *query, MaskCtx *ctx) {
       // planner, so masking them is what stops a join alias reaching the real value.
       rte->joinaliasvars = (List *) mask_mutator((Node *) rte->joinaliasvars, ctx);
       break;
-    default:
+#if PG_VERSION_NUM >= 180000
+    case RTE_GROUP:
+      // From PG18 a query with GROUP BY reads its grouped columns through this entry: the
+      // target list and HAVING hold only a Var of the group, so this is the one place the
+      // reference to the table can be masked.
+      rte->groupexprs = (List *) mask_mutator((Node *) rte->groupexprs, ctx);
+      break;
+#endif
+    case RTE_CTE:             // its query is in cteList
+    case RTE_NAMEDTUPLESTORE: // a trigger's transition table: no expression
+    case RTE_RESULT:
       break;
     }
 
@@ -816,6 +863,11 @@ mask_query_fields(Query *query, MaskCtx *ctx) {
   query->limitOffset   = mask_mutator(query->limitOffset, ctx);
   query->limitCount    = mask_mutator(query->limitCount, ctx);
   query->cteList       = (List *) mask_mutator((Node *) query->cteList, ctx);
+  // A frame offset can be a subquery over a masked column.
+  query->windowClause = (List *) mask_mutator((Node *) query->windowClause, ctx);
+  // A MERGE whose target has no masked column still reads its source.
+  query->mergeActionList = (List *) mask_mutator((Node *) query->mergeActionList, ctx);
+  query->mergeJoinCondition = mask_mutator(query->mergeJoinCondition, ctx);
 
   mask_on_conflict(query, ctx);
   mask_range_table(query, ctx);
@@ -847,7 +899,7 @@ mask_row_column(MaskCtx *ctx, RelMask *rm, const Var *rowvar, AttrNumber attnum,
 
   colvar = makeVar(rowvar->varno, attnum, att->atttypid, att->atttypmod,
                    att->attcollation, rowvar->varlevelsup);
-  colvar->varnullingrels = bms_copy(rowvar->varnullingrels);
+  read_same_row(colvar, rowvar);
 
   col = supatype_mask_column(rm->entry, attnum);
   if (col == NULL) return (Node *) colvar;
@@ -896,8 +948,8 @@ build_masked_row_expr(MaskCtx *ctx, RelMask *rm, const Var *rowvar) {
 /// same values a column-by-column select would, so the reference works rather than
 /// refusing, and nothing the role may not read reaches the function or the client.
 ///
-/// On the nullable side of an outer join an unmatched row is a NULL row, which a
-/// `ROW()` of NULL columns is not, so the original reference decides nullness. Testing
+/// A row that is not there (`row_may_be_absent`) is a NULL row, which a `ROW()` of NULL
+/// columns is not, so the original reference decides nullness. Testing
 /// a datum for NULL reads none of its fields.
 static Node *
 build_masked_row(MaskCtx *ctx, RelMask *rm, Var *rowvar) {
@@ -906,7 +958,7 @@ build_masked_row(MaskCtx *ctx, RelMask *rm, Var *rowvar) {
   CaseWhen *when;
   CaseExpr *caseexpr;
 
-  if (bms_is_empty(rowvar->varnullingrels)) return (Node *) row;
+  if (!row_may_be_absent(rowvar)) return (Node *) row;
 
   unmatched               = makeNode(NullTest);
   unmatched->arg          = (Expr *) rowvar;
@@ -928,14 +980,67 @@ build_masked_row(MaskCtx *ctx, RelMask *rm, Var *rowvar) {
   return (Node *) caseexpr;
 }
 
+#if PG_VERSION_NUM >= 180000
+/// A grouped column consumed by a window aggregate: `sum(salary) OVER ()` in a query that
+/// groups by `salary`.
+///
+/// The group key is masked to NULL, which the aggregate would skip and so return a quietly
+/// partial total. `CASE WHEN <the key, denying> IS NULL THEN key ELSE key END` refuses an
+/// unreadable row as any other aggregate does. The value is still taken from the key, which
+/// is what a grouping set sets to NULL.
+///
+/// Runs before `mask_range_table` masks `groupexprs`, so the expression here is the one the
+/// query was written with.
+static Node *
+mask_aggregated_group_key(MaskCtx *ctx, Query *query, Var *var) {
+  RangeTblEntry *rte = rt_fetch(var->varno, query->rtable);
+  Node          *key;
+  Node          *denying;
+  NullTest      *test;
+  CaseWhen      *when;
+  CaseExpr      *caseexpr;
+
+  if (rte->rtekind != RTE_GROUP) return (Node *) var;
+
+  key = (Node *) copyObject(list_nth(rte->groupexprs, var->varattno - 1));
+  IncrementVarSublevelsUp(key, var->varlevelsup, 0);
+  denying = mask_mutator((Node *) copyObject(key), ctx);
+  if (equal(denying, key)) return (Node *) var;
+
+  test               = makeNode(NullTest);
+  test->arg          = (Expr *) denying;
+  test->nulltesttype = IS_NULL;
+  test->argisrow     = false;
+  test->location     = -1;
+
+  when         = makeNode(CaseWhen);
+  when->expr   = (Expr *) test;
+  when->result = (Expr *) copyObject(var);
+
+  caseexpr             = makeNode(CaseExpr);
+  caseexpr->casetype   = var->vartype;
+  caseexpr->casecollid = var->varcollid;
+  caseexpr->args       = list_make1(when);
+  caseexpr->defresult  = (Expr *) var;
+
+  return (Node *) caseexpr;
+}
+#endif
+
 static Node *
 mask_var(MaskCtx *ctx, Var *var) {
+  MaskLevel    *level;
   RelMask      *rm;
   MaskedColumn *col;
 
   if (var->varlevelsup >= (Index) list_length(ctx->levels)) return (Node *) var;
 
-  rm = find_rel((MaskLevel *) list_nth(ctx->levels, var->varlevelsup), var->varno);
+  level = (MaskLevel *) list_nth(ctx->levels, var->varlevelsup);
+  rm    = find_rel(level, var->varno);
+#if PG_VERSION_NUM >= 180000
+  if (rm == NULL && reference_is_aggregated(ctx, var->varlevelsup))
+    return mask_aggregated_group_key(ctx, level->query, var);
+#endif
   if (rm == NULL) return (Node *) var;
 
   // Only a read restriction makes a whole-row reference a disclosure. A table whose

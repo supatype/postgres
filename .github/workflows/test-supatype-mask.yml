@@ -57,7 +57,7 @@ jobs:
           # As the runner user, not `sudo -u postgres`: the harness runs `initdb -U postgres`, so the
           # cluster superuser is `postgres` whoever starts it, and Postgres refuses to run only as
           # *root*. Running as `postgres` meant pg_regress could not read the checkout it was pointed
-          # at — "could not open test/resultmap: Permission denied" — because the working tree belongs
+          # at ("could not open test/resultmap: Permission denied"), because the working tree belongs
           # to the runner. Installation already happened above, with sudo, so nothing here needs
           # privileges.
           # /var/run/postgresql belongs to the `postgres` user the Debian package created, and the
@@ -68,7 +68,7 @@ jobs:
           sudo install -d -o "$(id -u)" -g "$(id -g)" /var/run/postgresql
           SKIP_INSTALL=1 \
             PG_BIN=/usr/lib/postgresql/${{ matrix.pg }}/bin \
-            bash test/run-tests.sh supatype_mask
+            bash test/run-tests.sh
 
       # The harness sends initdb to /dev/null and the server log to a file, so a startup failure
       # arrives as "pg_ctl: could not start server" and nothing else. Print both rather than guess.
