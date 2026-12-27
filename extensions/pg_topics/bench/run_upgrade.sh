@@ -1,5 +1,5 @@
 #!/bin/bash
-# An install of 0.1.4 updated to 0.2.0 has the same catalogue as a fresh install of 0.2.0.
+# An install of 0.1.4 updated to the default version has the same catalogue as a fresh install.
 set -euo pipefail
 
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -22,7 +22,7 @@ if [ ! -d "$old/extension" ]; then
   echo "FAIL  no 0.1.4 sources at $old/extension" >&2
   exit 1
 fi
-# Adds the 0.1.4 install script, and then puts the library of 0.2.0 back.
+# Adds the 0.1.4 install script, and then puts the current library back.
 (cd "$old/extension" && CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HERE/../extension/target}-014" \
   cargo pgrx install --pg-config "$PG_CONFIG" >/dev/null)
 (cd "$HERE/../extension" && cargo pgrx install --pg-config "$PG_CONFIG" >/dev/null)

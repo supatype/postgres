@@ -224,6 +224,8 @@ Version 0.1.4 changes only the Kafka listener, so the SQL catalogue is unchanged
 
 Version 0.2.0 adds [share groups](sql.md#share-groups) and delayed publish. An install at 0.1.4 moves to it through `pg_topics--0.1.4--0.2.0.sql`. That script adds tables, functions and one column, and it drops and makes again `topic.publish` and `topic.health()`, with the grants they had. A view or a SQL-standard function that depends on one of them must be dropped before the update. Run `ALTER EXTENSION pg_topics UPDATE` right after the restart: until then the workers of 0.2.0 find the 0.1.4 catalogue and log an error each second.
 
+Version 0.2.1 updates the extension by itself after a restart (`pg_topics.auto_upgrade`), so the SQL catalogue is unchanged. An install at 0.2.0 moves to it through the no-op upgrade script `pg_topics--0.2.0--0.2.1.sql`.
+
 ## Remove pg_topics
 
 Warning: removing the extension deletes every offset, consumer group and topic setting. Export any data that you need first.
