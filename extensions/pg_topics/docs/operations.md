@@ -80,7 +80,7 @@ Each worker writes to the PostgreSQL log. Each line starts with a fixed text:
 | `pg_topics listener: <topic>:` | A server error inside a Kafka request |
 | `pg_topics partition worker:` | Partition creation, retention and the hourly duplicate check |
 | `pg_topics sync worker:` | The table sync |
-| `pg_topics stamper:` | An error in the stamper |
+| `pg_topics stamper:` | An error in the stamper, or the update of the extension after a new build |
 | `pg_topics replicated stamper:` | An error in the stamper of the replicated topics |
 | `topic.stamp_topic:` | The stamper saw a changed `stamped_by`, for example after a promotion |
 

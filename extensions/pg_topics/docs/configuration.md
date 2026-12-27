@@ -19,6 +19,7 @@ Only a superuser can change these settings.
 | Setting | Default | Takes effect | Meaning |
 |---|---|---|---|
 | `pg_topics.databases` | empty | Restart | A comma list of the databases that get the 5 workers. |
+| `pg_topics.auto_upgrade` | `on` | Reload | The stamper runs `ALTER EXTENSION pg_topics UPDATE` when a restart loads a newer build. See [Upgrade](install.md#upgrade-or-reinstall). |
 | `pg_topics.failover_is_fenced` | `off` | Reload | Your promise that the old primary is stopped before a standby takes over. pg_topics does not check it. A topic cannot use the `durable` or `replicated` tier while this is `off`. |
 | `pg_topics.port` | `9092` | Listener restart | The TCP port of the Kafka listener. `0` means no listener. Set it per database with `ALTER DATABASE`. |
 | `pg_topics.advertised_host` | `localhost` | Listener restart | The host name that `Metadata` gives to Kafka clients. Clients reconnect to this name. |

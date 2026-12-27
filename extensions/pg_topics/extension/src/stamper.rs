@@ -197,6 +197,7 @@ pub extern "C-unwind" fn pg_topics_stamper_main(_arg: pg_sys::Datum) {
         "min_durability <> 'replicated'",
         stamp_locked,
         true,
+        true,
     )
 }
 
@@ -208,6 +209,7 @@ pub extern "C-unwind" fn pg_topics_replicated_stamper_main(_arg: pg_sys::Datum) 
         "min_durability = 'replicated'",
         stamp_locked,
         true,
+        false,
     )
 }
 

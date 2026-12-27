@@ -20,12 +20,14 @@ mod retention;
 mod share;
 mod stamper;
 mod sync;
+mod upgrade;
 
 pgrx::pg_module_magic!();
 
 extension_sql_file!("../sql/pg_topics.sql", finalize);
 
 static FAILOVER_IS_FENCED: GucSetting<bool> = GucSetting::<bool>::new(false);
+static AUTO_UPGRADE: GucSetting<bool> = GucSetting::<bool>::new(true);
 static DATABASES: GucSetting<Option<CString>> = GucSetting::<Option<CString>>::new(None);
 static GROUP_MIN_SESSION_MS: GucSetting<i32> = GucSetting::<i32>::new(6000);
 static GROUP_MAX_SESSION_MS: GucSetting<i32> = GucSetting::<i32>::new(1_800_000);
@@ -322,7 +324,14 @@ fn reload_settings() {
     }
 }
 
-fn topic_worker(worker: &str, filter: &str, work: fn(&str, &str) -> spi::Result<i32>, wake: bool) {
+/// `upgrades` makes this the worker that updates the extension after a new library.
+fn topic_worker(
+    worker: &str,
+    filter: &str,
+    work: fn(&str, &str) -> spi::Result<i32>,
+    wake: bool,
+    upgrades: bool,
+) {
     BackgroundWorker::attach_signal_handlers(SignalWakeFlags::SIGHUP | SignalWakeFlags::SIGTERM);
     BackgroundWorker::connect_worker_to_spi(Some(BackgroundWorker::get_extra()), None);
     in_transaction(|| {
@@ -331,11 +340,15 @@ fn topic_worker(worker: &str, filter: &str, work: fn(&str, &str) -> spi::Result<
     let mut retry_after: HashMap<(String, String), Instant> = HashMap::new();
     let mut worked: HashMap<(String, String), Instant> = HashMap::new();
     let mut mover = share::Mover::default();
+    let mut upgrader = upgrade::Upgrader::default();
     let mut topics = Vec::new();
     let mut listed_at: Option<Instant> = None;
     let mut pause = 50;
     while wait_latch(pause) {
         reload_settings();
+        if upgrades {
+            upgrader.tick(worker);
+        }
         worked.retain(|_, at| at.elapsed() < Duration::from_millis(100));
         let full = listed_at.is_none_or(|at| at.elapsed() >= Duration::from_millis(50));
         if full {
@@ -402,6 +415,7 @@ pub extern "C-unwind" fn pg_topics_sync_main(_arg: pg_sys::Datum) {
             Ok(if synced.stalled { -1 } else { synced.done })
         },
         false,
+        false,
     )
 }
 
@@ -416,6 +430,14 @@ pub extern "C-unwind" fn _PG_init() {
         c"create_topic refuses durable and replicated topics while this is off.",
         &FAILOVER_IS_FENCED,
         GucContext::Suset,
+        GucFlags::default(),
+    );
+    GucRegistry::define_bool_guc(
+        c"pg_topics.auto_upgrade",
+        c"A worker runs ALTER EXTENSION pg_topics UPDATE after a restart on a new build.",
+        c"While this is off, the server log says when the update is needed.",
+        &AUTO_UPGRADE,
+        GucContext::Sighup,
         GucFlags::default(),
     );
     GucRegistry::define_string_guc(

@@ -328,6 +328,8 @@ pub(crate) fn drain(
 /// What a stamper keeps between the ticks of its mover.
 #[derive(Default)]
 pub(crate) struct Mover {
+    /// When to look for due topics again after an error, as `guarded` tells the log.
+    list_after: Option<Instant>,
     retry_after: HashMap<Topic, Instant>,
     last: Option<Topic>,
 }
@@ -337,8 +339,13 @@ impl Mover {
     /// transaction of its own, so a failing one never aborts stamping. Returns the topics that got
     /// rows.
     pub(crate) fn tick(&mut self, worker: &str, filter: &str) -> Vec<Topic> {
-        let mut due = guarded(worker, || in_transaction(|| due_topics(filter))).unwrap_or_default();
         let now = Instant::now();
+        if self.list_after.is_some_and(|at| now < at) {
+            return Vec::new();
+        }
+        let listed = guarded(worker, || in_transaction(|| due_topics(filter)));
+        self.list_after = listed.is_none().then(|| now + Duration::from_secs(1));
+        let mut due = listed.unwrap_or_default();
         self.retry_after.retain(|_, at| now < *at);
         due.retain(|topic| !self.retry_after.contains_key(topic));
         let retry_after = &mut self.retry_after;

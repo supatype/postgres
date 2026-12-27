@@ -202,6 +202,10 @@ Warning: a restart takes longer than the session timeout of most Kafka consumers
 
 Build and install as in step 1, then restart.
 
+After the restart, the stamper of each named database runs `ALTER EXTENSION pg_topics UPDATE` itself. The server log says `updated the extension from version ... to ...`. If the update fails, for example because a view of yours depends on `topic.health()`, the log says why, and the stamper tries again every 60 seconds. Topics keep working, but what the new version adds is missing until the update succeeds. Builds before this setting existed do not update themselves: run the command by hand.
+
+To choose the moment yourself, set `pg_topics.auto_upgrade = off` before the restart and run `ALTER EXTENSION pg_topics UPDATE` in each named database.
+
 Version 0.1.1 rebuilds the extension on pgrx 0.20.1 without changing the SQL catalogue. An install at
 0.1.0 moves to it with `ALTER EXTENSION pg_topics UPDATE`, through the no-op upgrade script
 `pg_topics--0.1.0--0.1.1.sql`.
