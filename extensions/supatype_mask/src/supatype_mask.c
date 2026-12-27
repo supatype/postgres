@@ -10,6 +10,8 @@
 
 #include "supatype_mask.h"
 
+#include <nodes/plannodes.h>
+
 PG_MODULE_MAGIC;
 
 void _PG_init(void);
@@ -64,22 +66,63 @@ supatype_mask_role_is_exempt(void) {
 }
 
 static PlannedStmt *
+plan_next(Query *parse, const char *query_string, int cursorOptions,
+          ParamListInfo boundParams) {
+  if (prev_planner_hook != NULL)
+    return prev_planner_hook(parse, query_string, cursorOptions, boundParams);
+
+  return standard_planner(parse, query_string, cursorOptions, boundParams);
+}
+
+/// Below this planner cost a statement calls its predicates without a second look: it is
+/// over in about the time another round of planning takes.
+#define CHEAP_STATEMENT_COST 100.0
+
+/// Plans a statement with its columns masked, calling each predicate per row or reading its
+/// companion once per statement, whichever is estimated to cost less.
+///
+/// Calls win for a page of rows and companions for a scan, and only the planner knows which
+/// a statement is. So the calls are planned first, and the companions only for a statement
+/// dear enough to pay for the helpers they run.
+static PlannedStmt *
 plan_masked(Query *parse, const char *query_string, int cursorOptions,
             ParamListInfo boundParams) {
+  Query         *original = (Query *) copyObject(parse); // both passes edit in place
+  MaskPredicates called   = {0};
+  MaskPredicates inlined  = {.inline_companions = true};
+  PlannedStmt   *by_call;
+  PlannedStmt   *by_companion;
+  double         budget;
+
+  parse   = supatype_mask_rewrite(parse, &called);
+  by_call = plan_next(parse, query_string, cursorOptions, boundParams);
+  budget  = by_call->planTree->total_cost;
+  if (!called.has_companion || budget <= CHEAP_STATEMENT_COST) return by_call;
+
+  original = supatype_mask_rewrite(original, &inlined);
+  if (budget <= inlined.helper_cost + CHEAP_STATEMENT_COST) return by_call;
+
+  by_companion = plan_next(original, query_string, cursorOptions, boundParams);
+  if (by_companion->planTree->total_cost + inlined.helper_cost >= budget) return by_call;
+
+  by_companion->invalItems = list_concat(by_companion->invalItems, inlined.depends_on);
+  return by_companion;
+}
+
+static PlannedStmt *
+plan_statement(Query *parse, const char *query_string, int cursorOptions,
+               ParamListInfo boundParams) {
   PlannedStmt  *stmt;
   MaskExpansion expanded = {0};
 
   if (mask_enabled) expanded = supatype_mask_expand_functions(parse, boundParams);
 
-  if (expanded.reads_masked && !supatype_mask_role_is_exempt())
-    parse = supatype_mask_rewrite(parse);
-
   // From here on a function put in place of its call would never be masked.
   supatype_mask_forbid_inlining(mask_enabled);
-  if (prev_planner_hook != NULL)
-    stmt = prev_planner_hook(parse, query_string, cursorOptions, boundParams);
+  if (expanded.reads_masked && !supatype_mask_role_is_exempt())
+    stmt = plan_masked(parse, query_string, cursorOptions, boundParams);
   else
-    stmt = standard_planner(parse, query_string, cursorOptions, boundParams);
+    stmt = plan_next(parse, query_string, cursorOptions, boundParams);
 
   // Whether the columns are masked was decided by the role planning the statement, so a
   // cached plan must not serve another role. Set for an exempt role above all: its plan
@@ -101,7 +144,7 @@ supatype_mask_planner(Query *parse, const char *query_string, int cursorOptions,
 
   PG_TRY();
   {
-    stmt = plan_masked(parse, query_string, cursorOptions, boundParams);
+    stmt = plan_statement(parse, query_string, cursorOptions, boundParams);
   }
   PG_FINALLY();
   {

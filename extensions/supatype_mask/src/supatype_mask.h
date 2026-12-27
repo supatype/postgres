@@ -126,9 +126,21 @@ extern bool          supatype_mask_forbid_inlining(bool forbid);
 extern MaskExpansion supatype_mask_expand_functions(Query *query, ParamListInfo params);
 
 // mask_rewrite.c
-extern Query *supatype_mask_rewrite(Query *query);
+/// How predicates are written into a query, and what that came to.
+typedef struct MaskPredicates {
+  bool   inline_companions; // in: read companions into the query (mask_inline.c)
+  bool   has_companion;     // out: some predicate has one that may be used
+  double helper_cost;       // out: what running the inlined companions' helpers costs
+  List  *depends_on;        // out: PlanInvalItems for the functions read into the query
+} MaskPredicates;
+
+extern Query *supatype_mask_rewrite(Query *query, MaskPredicates *predicates);
 extern Node  *supatype_mask_build_deny(Oid  type, int32 typmod, Oid collation,
                                        const char *message);
+
+// mask_inline.c
+extern Node *supatype_mask_inline_predicate(Oid funcid, const Var *row,
+                                            MaskPredicates *predicates);
 
 // supatype_mask.c
 extern bool supatype_mask_role_is_exempt(void);

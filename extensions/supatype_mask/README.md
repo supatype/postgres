@@ -80,6 +80,39 @@ same guarantee as the per-row form.
 The whole-row overload wins when both `pred(t)` and `pred()` exist, so making a rule
 row-independent is opt-in by the predicate's signature and fully backward compatible.
 
+### Predicates that read another table (inlined through a companion)
+
+A rule such as "a lead sees their own team's pay" needs the row and another table, so it is
+neither row-independent nor cheap to call per row. Postgres will not inline such a function:
+it refuses a body that holds a sub-select. So the engine writes a second function beside the
+predicate, `_supatype.mask_inline_<hash>(t)`, whose body is one expression over the row with
+the other table read by a set-returning helper in an uncorrelated sub-select:
+
+```sql
+SELECT COALESCE(staff.team_id IN (SELECT _supatype.rule_set_1a2b3c()), false)
+```
+
+supatype_mask can put that expression in the query instead of the call. The planner then runs
+the helper once for each reference to a masked column and probes a hash table for each row.
+Measured on 100k rows with two masked columns: **1416 ms → 19 ms**, with the same values
+returned.
+
+It is not always the cheaper way. A helper reads its whole table, so fetching one row by key
+would pay for every team there is. So a statement is planned with calls first. Only one that
+the planner puts above a small cost is planned again with companions, and the cheaper plan
+runs. The planner cannot see what a helper costs, so that is added from the size of the tables
+the helper reads. A table never analyzed counts as too large.
+
+`<hash>` is the first 32 hex digits of the SHA-256 of the predicate's body (`prosrc`), so a
+predicate edited by hand no longer has a companion. The predicate in the label stays the
+authority, and it is called whenever the companion may not be used: when it is missing, has
+another owner, may not be executed by the caller, is `SECURITY DEFINER`, has a `SET` clause, is
+not `STABLE`, holds a volatile function, or reads a relation itself (row-level security would not
+be added to it). It is also called when it could not be replaced without losing something: a
+`SECURITY DEFINER`, a `SET` other than `supatype.in_rule = 'on'`, or a caller who may not
+execute it. A query that groups calls the predicate too, because the planner matches
+grouped expressions by comparing them and would not match two copies of a sub-select.
+
 ## Install
 
 Bundled in the `supatype/postgres` image. Two halves, and both are needed:
