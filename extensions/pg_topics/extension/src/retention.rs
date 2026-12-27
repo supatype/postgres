@@ -5,7 +5,9 @@ use pgrx::datum::Interval;
 use pgrx::prelude::*;
 use pgrx::spi::{self, quote_qualified_identifier};
 
-use crate::{arg, as_role, in_transaction, queue_owner, read_one, text_arg, wait_latch};
+use crate::{
+    arg, as_role, connect_worker, in_transaction, queue_owner, read_one, text_arg, wait_latch,
+};
 
 #[pg_extern]
 #[search_path(pg_catalog, pg_temp)]
@@ -137,7 +139,7 @@ fn check_duplicates(
 pub extern "C-unwind" fn pg_topics_partition_main(_arg: pg_sys::Datum) {
     BackgroundWorker::attach_signal_handlers(SignalWakeFlags::SIGTERM);
     let database = BackgroundWorker::get_extra();
-    BackgroundWorker::connect_worker_to_spi(Some(database), None);
+    connect_worker(database);
     let user = in_transaction(|| {
         read_one::<String>(
             "SELECT rolname::text FROM pg_catalog.pg_authid WHERE oid = 10",
