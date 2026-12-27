@@ -149,6 +149,7 @@ equally `DISABLE ROW LEVEL SECURITY`; this is no weaker than RLS against the sam
 | aggregate over a subquery (`jsonb_agg((SELECT q.salary FROM t q ...))`) | the subquery's own reads mask to NULL; the aggregate consumes what the subquery returns |
 | window aggregate (`sum(salary) OVER (...)`, `count(*) FILTER (WHERE salary > 0) OVER ()`) | rejected per unreadable row, like `sum(salary)` |
 | window `PARTITION BY` / `ORDER BY` on the column, ranking functions, `lag`, `first_value` | masked to NULL: unreadable rows tie, so no rank or order reaches the caller |
+| `SELECT * FROM f()`, `f` a SQL function that reads the table | masked, as if its query had been written in place of the call. A `SECURITY DEFINER` function reads as its owner, so one owned by an exempt role returns real values |
 | `UPDATE`, caller may write | accepted |
 | `UPDATE`, caller cannot read | old value preserved silently |
 | `UPDATE`, caller can read but not write | rejected |
@@ -200,6 +201,19 @@ admin-only `verified DEFAULT false` left out of a bulk POST, or sent as `false`,
 accepted from anyone, while `true` is refused. A volatile default is never equal to a
 value sent, so it is not compared.
 
+**A function in `FROM` is opened before the rewrite.** The planner replaces a call to a
+simple SQL function with the function's own query, and it does so after the planner hook,
+so the tables in that query would never be seen. `src/mask_functions.c` makes the same
+replacement first, with the planner's own function, and then keeps the planner from replacing
+any that are left. A call left alone runs as a statement of its own and is masked there, for
+the role the function runs as.
+
+**A plan belongs to the role it was built for.** Whether a column is masked at all depends
+on the role being exempt, which is decided when the statement is planned. So a cached plan
+that touches a masked table is marked as depending on the role, and is built again when
+another role runs it. Changing `supatype_mask.enabled` or `supatype_mask.exempt_roles`
+discards cached plans.
+
 ## Fail-closed states
 
 Every undecidable case masks rather than exposes:
@@ -228,6 +242,23 @@ design rests on them.
   own inputs can still disclose something through an error. References to the masked
   column itself are safe: the substitution happens at the `Var`, so the real value never
   reaches any operator.
+- **Tables without row-level security.** Two parts of Postgres show a stored value outside any
+  query, and both hold back only where row-level security applies to the caller: the
+  `Failing row contains (...)` detail of a constraint error, and `pg_stats`. Enable row-level
+  security on every table with a masked column, and `FORCE` it if the table's owner can be a
+  caller, since it does not otherwise apply to the owner.
+- **A broken function that would never have run.** Functions in `FROM` are opened before the
+  planner drops dead branches and unused CTEs, so one that names a missing table fails the
+  statement there too.
+- **Values derived from a masked column.** A generated column holds or computes its own value,
+  so it needs a label of its own.
+- **Labels on a partition or child table.** A query on the parent follows the parent's labels.
+  Label both.
+- **Functions wrongly declared `IMMUTABLE`.** One that reads a masked table is run while the
+  statement is planned, and its answer kept in the plan.
+- **A role switch inside one transaction, on PostgreSQL 17.** A SQL function called from
+  PL/pgSQL keeps its plan until the transaction ends, so one first run as an exempt role
+  answers for the next role too. PostgreSQL 18 plans it again.
 - **Exempt roles.** `service_role` and superusers see everything, by design.
 - **Postgres before 17.** The rewrite touches `Var`, `Query` and the node walkers, which
   are not stable across majors.
@@ -246,6 +277,10 @@ The suite asserts the things the design was gated on, including a prepared state
 executed under `force_generic_plan` as two different identities giving two different
 answers. That one is non-negotiable: a plan built for an admin and reused for a
 non-admin would leak the column with no error and no log line.
+
+`test/concurrent-ddl.sh`, which `run-tests.sh` runs last when given no test names, covers
+the one thing a single session cannot: a schema change that commits while a statement is
+being rewritten.
 
 ## Licence
 

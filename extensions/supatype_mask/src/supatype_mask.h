@@ -41,6 +41,7 @@
 #include <utils/inval.h>
 #include <utils/lsyscache.h>
 #include <utils/memutils.h>
+#include <utils/plancache.h>
 #include <utils/rel.h>
 #include <utils/typcache.h>
 #include <utils/varlena.h>
@@ -104,14 +105,27 @@ typedef struct MaskEntry {
 
 // mask_cache.c
 extern void          supatype_mask_cache_init(void);
+extern bool          supatype_mask_is_masked(Oid relid);
 extern MaskEntry    *supatype_mask_lookup(Oid relid);
 extern MaskedColumn *supatype_mask_column(const MaskEntry *entry, AttrNumber attnum);
 extern void          supatype_mask_check_label(const ObjectAddress *object,
                                                const char          *seclabel);
 extern Oid           supatype_mask_deny_oid(void);
 
+// mask_functions.c
+
+/// What opening a statement's functions showed.
+typedef struct MaskExpansion {
+  bool  reads_masked;  // it touches a table with masked columns
+  bool  reads_by_role; // a function it opened reads a table with row-level security
+  List *depends_on;    // PlanInvalItems for functions no longer visible in the tree
+} MaskExpansion;
+
+extern void          supatype_mask_functions_init(void);
+extern bool          supatype_mask_forbid_inlining(bool forbid);
+extern MaskExpansion supatype_mask_expand_functions(Query *query, ParamListInfo params);
+
 // mask_rewrite.c
-extern bool   supatype_mask_query_is_affected(Query *query);
 extern Query *supatype_mask_rewrite(Query *query);
 extern Node  *supatype_mask_build_deny(Oid  type, int32 typmod, Oid collation,
                                        const char *message);

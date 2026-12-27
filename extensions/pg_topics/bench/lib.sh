@@ -33,11 +33,25 @@ stop_pg() {
 
 # The postmaster is stopped first, so that it starts no child between the listing and the kill. Such a
 # child would hold the shared memory and the cluster could not start again.
+#
+# kill returns before the processes are gone, and PostgreSQL does not start while the process in
+# postmaster.pid exists, so this waits for them. Where process 1 reaps no orphans, as in some containers,
+# they stay as zombies for good. A zombie runs nothing and holds no memory, so its lock files can go.
 kill9_pg() {
-  local pid
+  local pid pids i
   pid=$(head -1 "$PGDATA/postmaster.pid")
   kill -STOP "$pid"
-  kill -9 $(pgrep -P "$pid") "$pid"
+  pids="$(pgrep -d ' ' -P "$pid") $pid"
+  kill -9 $pids
+  for i in $(seq 1 600); do
+    if [ -z "$(ps -o stat= -p "$pids" | grep -v '^Z')" ]; then
+      ! kill -0 "$pid" 2>/dev/null || rm -f "$PGDATA/postmaster.pid" "/tmp/.s.PGSQL.$PORT.lock"
+      return 0
+    fi
+    sleep 0.1
+  done
+  echo "FAIL  the server still runs 60 s after kill -9" >&2
+  return 1
 }
 
 # The range overlaps the kernel's ephemeral ports, so a port can be the local end of an outgoing connection

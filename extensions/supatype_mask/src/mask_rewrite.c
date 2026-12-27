@@ -1115,35 +1115,3 @@ supatype_mask_rewrite(Query *query) {
 
   return mask_query(query, &ctx);
 }
-
-/// Cheap read-only pre-pass.
-///
-/// The rewrite copies every node it walks, so the overwhelmingly common query -- one
-/// that touches no labelled relation at all -- must not pay for it. This walk allocates
-/// nothing and answers from the negative cache after the first look at each relation.
-static bool
-affected_walker(Node *node, void *context) {
-  if (node == NULL) return false;
-
-  if (IsA(node, Query)) {
-    Query    *query = (Query *) node;
-    ListCell *lc;
-
-    foreach (lc, query->rtable) {
-      RangeTblEntry *rte = lfirst_node(RangeTblEntry, lc);
-
-      if (rte->rtekind == RTE_RELATION && OidIsValid(rte->relid) &&
-          supatype_mask_lookup(rte->relid)->ncols > 0)
-        return true;
-    }
-
-    return query_tree_walker(query, affected_walker, context, 0);
-  }
-
-  return expression_tree_walker(node, affected_walker, context);
-}
-
-bool
-supatype_mask_query_is_affected(Query *query) {
-  return affected_walker((Node *) query, NULL);
-}

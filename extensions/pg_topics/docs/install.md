@@ -202,6 +202,10 @@ Warning: a restart takes longer than the session timeout of most Kafka consumers
 
 Build and install as in step 1, then restart.
 
+After the restart, the stamper of each named database runs `ALTER EXTENSION pg_topics UPDATE` itself. The server log says `updated the extension from version ... to ...`. If the update fails, for example because a view of yours depends on `topic.health()`, the log says why, and the stamper tries again every 60 seconds. Topics keep working, but what the new version adds is missing until the update succeeds. Builds before 0.2.1 do not update themselves: after a restart on one of those, run the command by hand.
+
+To choose the moment yourself, set `pg_topics.auto_upgrade = off` before the restart and run `ALTER EXTENSION pg_topics UPDATE` in each named database.
+
 Version 0.1.1 rebuilds the extension on pgrx 0.20.1 without changing the SQL catalogue. An install at
 0.1.0 moves to it with `ALTER EXTENSION pg_topics UPDATE`, through the no-op upgrade script
 `pg_topics--0.1.0--0.1.1.sql`.
@@ -212,19 +216,21 @@ Version 0.1.2 fixes the partition worker's connect error path so the extension b
 
 Version 0.1.3 adds a tombstone table to each sync, so a record older than a tombstone no longer
 makes the deleted row again. An install at 0.1.2 moves to it through `pg_topics--0.1.2--0.1.3.sql`,
-which adds two functions and replaces `topic.attach`. It also adds four `sync_stalled_*` columns to `topic.topic_config` and three to `topic.health()`, which it drops and makes again, so a view on `health()` must be dropped before the update. Run the update right after the restart: until then the sync worker of 0.1.3 finds the 0.1.2 catalogue, logs an error each second and syncs nothing. It makes no table: each sync attached before
+which adds two functions and replaces `topic.attach`. It also adds four `sync_stalled_*` columns to `topic.topic_config` and three to `topic.health()`, which it drops and makes again, so a view on `health()` must be dropped before the update. On a build before 0.2.1, run the update right after the restart: until then the sync worker of 0.1.3 finds the 0.1.2 catalogue, logs an error each second and syncs nothing. It makes no table: each sync attached before
 0.1.3 makes its tombstone table `<topic>t` on its next batch. Until then, a tombstone applied
 before the upgrade is not remembered.
 
 Version 0.1.4 changes only the Kafka listener, so the SQL catalogue is unchanged. An install at 0.1.3 moves to it through the no-op upgrade script `pg_topics--0.1.3--0.1.4.sql`. The listener now offers `SaslHandshake` v0, so librdkafka before 2.11.1 can log in. It also refuses `DeleteTopics`, `AlterConfigs`, `IncrementalAlterConfigs` and `CreateTopics` on topics that `supatype push` manages.
 
-Version 0.2.0 adds [share groups](sql.md#share-groups) and delayed publish. An install at 0.1.4 moves to it through `pg_topics--0.1.4--0.2.0.sql`. That script adds tables, functions and one column, and it drops and makes again `topic.publish` and `topic.health()`, with the grants they had. A view or a SQL-standard function that depends on one of them must be dropped before the update. Run `ALTER EXTENSION pg_topics UPDATE` right after the restart: until then the workers of 0.2.0 find the 0.1.4 catalogue and log an error each second.
+Version 0.2.0 adds [share groups](sql.md#share-groups) and delayed publish. An install at 0.1.4 moves to it through `pg_topics--0.1.4--0.2.0.sql`. That script adds tables, functions and one column, and it drops and makes again `topic.publish` and `topic.health()`, with the grants they had. A view or a SQL-standard function that depends on one of them must be dropped before the update. The build of 0.2.0 does not update itself, so run `ALTER EXTENSION pg_topics UPDATE` right after a restart on it: until then its workers find the 0.1.4 catalogue and log errors. A build of 0.2.1 or later runs this script itself.
 
-Version 0.2.1 makes the share group functions judge the caller by `current_user`, so a `SECURITY DEFINER` function acts with the rights of its owner, see [Who can use a group](sql.md#who-can-use-a-group). It adds `topic.set_share_settings` and `topic.share_dead_delete`. An install at 0.2.0 moves to it through `pg_topics--0.2.0--0.2.1.sql`, which keeps the grants on the functions. Run the update right after the restart: until then the partition worker logs a warning for each topic about every 10 seconds.
+Version 0.2.1 is the first build that updates the extension by itself after the restart. An install at 0.2.0 moves to it through `pg_topics--0.2.0--0.2.1.sql`, which keeps the grants on the functions, and an older one goes through the scripts above first. It makes the share group functions judge the caller by `current_user`, so a `SECURITY DEFINER` function acts with the rights of its owner, see [Who can use a group](sql.md#who-can-use-a-group). It adds `topic.set_share_settings` and `topic.share_dead_delete`. Until the update has run, the share group functions work as in 0.2.0 and the partition worker deletes no dead letters.
 
-Warning: from 0.2.1 the partition worker deletes the dead letters of a topic that are older than its `retention`. 0.2.0 kept them for good. Copy the older ones that you want to keep before you update.
+The two warnings below apply as soon as the update runs, which is within seconds of the restart. Act on them before you restart, or set `pg_topics.auto_upgrade = off` first.
 
-Warning: a `SECURITY DEFINER` function that calls a share group function used the rights of the role that called it, and now uses those of its owner. Check who may call such functions before you update.
+Warning: from 0.2.1 the partition worker deletes the dead letters of a topic that are older than its `retention`. 0.2.0 kept them for good. Copy the older ones that you want to keep.
+
+Warning: a `SECURITY DEFINER` function that calls a share group function used the rights of the role that called it, and now uses those of its owner. Check who may call such functions.
 
 ## Remove pg_topics
 

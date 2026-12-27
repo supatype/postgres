@@ -7,8 +7,9 @@
  * dead letters of a topic that are older than its retention, so copy the older ones that you want to
  * keep before the update.
  *
- * The functions that 0.2.0 has keep their grants. Run the update right after the restart: until then
- * the partition worker of 0.2.1 finds the 0.2.0 catalogue and logs a warning for each topic at each tick.
+ * The functions that 0.2.0 has keep their grants. The stamper of 0.2.1 runs this update itself after the
+ * restart, unless pg_topics.auto_upgrade is off. Until it has run, the partition worker deletes no dead
+ * letters.
  */
 
 -- The letters of a topic that are past its retention.

@@ -100,21 +100,24 @@ fn topics_tick(
     sweep: bool,
     warn: &mut dyn FnMut(String),
 ) -> Result<(), Error> {
-    let installed: bool = client
-        .query_one(
-            "SELECT EXISTS (SELECT FROM pg_catalog.pg_extension WHERE extname = 'pg_topics')",
-            &[],
-        )?
-        .get(0);
+    // Between a restart on a new build and the update of the extension, the catalogue has no
+    // topic.share_dead_expire. The stamper runs that update or logs why not, so nothing is said here.
+    let found = client.query_one(
+        "SELECT EXISTS (SELECT FROM pg_catalog.pg_extension WHERE extname = 'pg_topics'),
+                pg_catalog.to_regprocedure('topic.share_dead_expire(text, text, integer)') IS NOT NULL",
+        &[],
+    )?;
+    let (installed, expire): (bool, bool) = (found.get(0), found.get(1));
     if !installed {
         return Ok(());
     }
+    let steps = Steps { expire, sweep };
     let topics = client.query(
         "SELECT schema_name, topic FROM topic.topic_config ORDER BY schema_name, topic",
         &[],
     )?;
     for row in topics {
-        topic_tick(client, row.get(0), row.get(1), sweep, warn)?;
+        topic_tick(client, row.get(0), row.get(1), &steps, warn)?;
     }
     let expired = client
         .execute("SELECT topic.expire_groups()", &[])
@@ -124,12 +127,20 @@ fn topics_tick(
     report(client, warn, "reap", reaped)
 }
 
+/// The steps of a tick that not every tick has.
+struct Steps {
+    /// Delete the dead letters past the retention.
+    expire: bool,
+    /// Look for duplicate offsets.
+    sweep: bool,
+}
+
 /// What a tick does for one topic. Each step that fails is reported, and the next one still runs.
 fn topic_tick(
     client: &mut Client,
     schema: &str,
     topic: &str,
-    sweep: bool,
+    steps: &Steps,
     warn: &mut dyn FnMut(String),
 ) -> Result<(), Error> {
     let name = format!("{schema}.{topic}");
@@ -142,9 +153,11 @@ fn topic_tick(
     report(client, warn, &format!("{name} partition creation"), created)?;
     let retained = retention(client, schema, topic);
     report(client, warn, &format!("{name} retention"), retained)?;
-    let expired = expire_dead_letters(client, schema, topic);
-    report(client, warn, &format!("{name} dead letter expiry"), expired)?;
-    if sweep {
+    if steps.expire {
+        let expired = expire_dead_letters(client, schema, topic);
+        report(client, warn, &format!("{name} dead letter expiry"), expired)?;
+    }
+    if steps.sweep {
         let swept = duplicates(client, schema, topic).map(|found| {
             for line in found {
                 warn(format!("duplicate offset: {line}"));
