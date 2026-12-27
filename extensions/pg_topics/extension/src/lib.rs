@@ -15,6 +15,7 @@ use pgrx::prelude::*;
 use pgrx::spi;
 use pgrx::{GucContext, GucFlags, GucRegistry, GucSetting};
 
+mod entry;
 mod listener;
 mod retention;
 mod share;

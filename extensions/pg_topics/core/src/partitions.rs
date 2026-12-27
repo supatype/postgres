@@ -36,6 +36,26 @@ fn retention(client: &mut Client, schema: &str, topic: &str) -> Result<(), Error
     Ok(())
 }
 
+/// Rows that one transaction deletes from topic.share_dead, and the most of them for a topic in a tick.
+/// The rest waits for the next tick, so one topic does not keep the others waiting.
+const DEAD_LETTER_BATCH: i32 = 1000;
+const DEAD_LETTER_BATCHES: usize = 10;
+
+fn expire_dead_letters(client: &mut Client, schema: &str, topic: &str) -> Result<(), Error> {
+    for _ in 0..DEAD_LETTER_BATCHES {
+        let deleted: i32 = client
+            .query_one(
+                "SELECT topic.share_dead_expire($1, $2, $3)",
+                &[&schema, &topic, &DEAD_LETTER_BATCH],
+            )?
+            .get(0);
+        if deleted < DEAD_LETTER_BATCH {
+            break;
+        }
+    }
+    Ok(())
+}
+
 fn duplicates(client: &mut Client, schema: &str, topic: &str) -> Result<Vec<String>, Error> {
     Ok(client
         .query(
@@ -94,39 +114,7 @@ fn topics_tick(
         &[],
     )?;
     for row in topics {
-        let (schema, topic): (String, String) = (row.get(0), row.get(1));
-        let created = client
-            .execute(
-                "SELECT topic.ensure_partitions($1, $2, 3)",
-                &[&schema, &topic],
-            )
-            .map(drop);
-        report(
-            client,
-            warn,
-            &format!("{schema}.{topic} partition creation"),
-            created,
-        )?;
-        let retained = retention(client, &schema, &topic);
-        report(
-            client,
-            warn,
-            &format!("{schema}.{topic} retention"),
-            retained,
-        )?;
-        if sweep {
-            let swept = duplicates(client, &schema, &topic).map(|found| {
-                for line in found {
-                    warn(format!("duplicate offset: {line}"));
-                }
-            });
-            report(
-                client,
-                warn,
-                &format!("{schema}.{topic} duplicate check"),
-                swept,
-            )?;
-        }
+        topic_tick(client, row.get(0), row.get(1), sweep, warn)?;
     }
     let expired = client
         .execute("SELECT topic.expire_groups()", &[])
@@ -134,4 +122,35 @@ fn topics_tick(
     report(client, warn, "group expiry", expired)?;
     let reaped = client.execute("SELECT topic.reap()", &[]).map(drop);
     report(client, warn, "reap", reaped)
+}
+
+/// What a tick does for one topic. Each step that fails is reported, and the next one still runs.
+fn topic_tick(
+    client: &mut Client,
+    schema: &str,
+    topic: &str,
+    sweep: bool,
+    warn: &mut dyn FnMut(String),
+) -> Result<(), Error> {
+    let name = format!("{schema}.{topic}");
+    let created = client
+        .execute(
+            "SELECT topic.ensure_partitions($1, $2, 3)",
+            &[&schema, &topic],
+        )
+        .map(drop);
+    report(client, warn, &format!("{name} partition creation"), created)?;
+    let retained = retention(client, schema, topic);
+    report(client, warn, &format!("{name} retention"), retained)?;
+    let expired = expire_dead_letters(client, schema, topic);
+    report(client, warn, &format!("{name} dead letter expiry"), expired)?;
+    if sweep {
+        let swept = duplicates(client, schema, topic).map(|found| {
+            for line in found {
+                warn(format!("duplicate offset: {line}"));
+            }
+        });
+        report(client, warn, &format!("{name} duplicate check"), swept)?;
+    }
+    Ok(())
 }

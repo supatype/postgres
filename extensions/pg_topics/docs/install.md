@@ -220,6 +220,12 @@ Version 0.1.4 changes only the Kafka listener, so the SQL catalogue is unchanged
 
 Version 0.2.0 adds [share groups](sql.md#share-groups) and delayed publish. An install at 0.1.4 moves to it through `pg_topics--0.1.4--0.2.0.sql`. That script adds tables, functions and one column, and it drops and makes again `topic.publish` and `topic.health()`, with the grants they had. A view or a SQL-standard function that depends on one of them must be dropped before the update. Run `ALTER EXTENSION pg_topics UPDATE` right after the restart: until then the workers of 0.2.0 find the 0.1.4 catalogue and log an error each second.
 
+Version 0.2.1 makes the share group functions judge the caller by `current_user`, so a `SECURITY DEFINER` function acts with the rights of its owner, see [Who can use a group](sql.md#who-can-use-a-group). It adds `topic.set_share_settings` and `topic.share_dead_delete`. An install at 0.2.0 moves to it through `pg_topics--0.2.0--0.2.1.sql`, which keeps the grants on the functions. Run the update right after the restart: until then the partition worker logs a warning for each topic about every 10 seconds.
+
+Warning: from 0.2.1 the partition worker deletes the dead letters of a topic that are older than its `retention`. 0.2.0 kept them for good. Copy the older ones that you want to keep before you update.
+
+Warning: a `SECURITY DEFINER` function that calls a share group function used the rights of the role that called it, and now uses those of its owner. Check who may call such functions before you update.
+
 ## Remove pg_topics
 
 Warning: removing the extension deletes every offset, consumer group and topic setting. Export any data that you need first.
