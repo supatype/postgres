@@ -1,5 +1,12 @@
 # Changelog
 
+## [20.6.2](https://github.com/supatype/postgres/compare/v20.6.1...v20.6.2) (2026-12-27)
+
+
+### Bug Fixes
+
+* **supatype_mask:** mask tables read through functions and in reused plans ([#255](https://github.com/supatype/postgres/issues/255)) ([326feaa](https://github.com/supatype/postgres/commit/326feaa0c6b28aef723f45a41ac8f5c6031175e9))
+
 ## [20.6.1](https://github.com/supatype/postgres/compare/v20.6.0...v20.6.1) (2026-12-27)
 
 
