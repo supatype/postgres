@@ -3,7 +3,7 @@
 # arguments, or every one in test/sql. Used by CI and by the Docker one-liner in the README.
 set -e
 
-[ $# -gt 0 ] || set -- $(basename -a -s .sql test/sql/*.sql)
+[ $# -gt 0 ] || { all=1; set -- $(basename -a -s .sql test/sql/*.sql); }
 
 PG_BIN=${PG_BIN:-/usr/lib/postgresql/17/bin}
 # Not ${PGDATA:-...}: the postgres image already exports a PGDATA that points at a
@@ -30,3 +30,5 @@ PG_REGRESS=${PG_REGRESS:-$(dirname "$("$PG_BIN/pg_config" --pgxs)")/../../src/te
   --port="$PGPORT" --user=postgres \
   --dbname=masktest --load-extension=supatype_mask \
   "$@"
+
+[ -z "$all" ] || PG_BIN=$PG_BIN bash test/concurrent-ddl.sh

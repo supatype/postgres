@@ -1,7 +1,7 @@
 /// supatype_mask -- per-column read masking and write rejection, driven by security
 /// labels and enforced in the planner.
 ///
-/// Loaded through `shared_preload_libraries` — not `session_preload_libraries`, which is
+/// Loaded through `shared_preload_libraries` and not `session_preload_libraries`, which is
 /// PGC_SUSET and would let a superuser narrow the preload for the data-plane role alone.
 /// The library registers the `supatype` label provider and two hooks; the SQL extension
 /// supplies only the rejection function. A database can therefore have the library without
@@ -64,16 +64,52 @@ supatype_mask_role_is_exempt(void) {
 }
 
 static PlannedStmt *
-supatype_mask_planner(Query *parse, const char *query_string, int cursorOptions,
-                      ParamListInfo boundParams) {
-  if (IsTransactionState() && !supatype_mask_role_is_exempt() &&
-      supatype_mask_query_is_affected(parse))
+plan_masked(Query *parse, const char *query_string, int cursorOptions,
+            ParamListInfo boundParams) {
+  PlannedStmt  *stmt;
+  MaskExpansion expanded = {0};
+
+  if (mask_enabled) expanded = supatype_mask_expand_functions(parse, boundParams);
+
+  if (expanded.reads_masked && !supatype_mask_role_is_exempt())
     parse = supatype_mask_rewrite(parse);
 
+  // From here on a function put in place of its call would never be masked.
+  supatype_mask_forbid_inlining(mask_enabled);
   if (prev_planner_hook != NULL)
-    return prev_planner_hook(parse, query_string, cursorOptions, boundParams);
+    stmt = prev_planner_hook(parse, query_string, cursorOptions, boundParams);
+  else
+    stmt = standard_planner(parse, query_string, cursorOptions, boundParams);
 
-  return standard_planner(parse, query_string, cursorOptions, boundParams);
+  // Whether the columns are masked was decided by the role planning the statement, so a
+  // cached plan must not serve another role. Set for an exempt role above all: its plan
+  // is the one with no mask in it. The planner does the same for row-level security, and
+  // no longer sees that of a function opened here.
+  if (expanded.reads_masked || expanded.reads_by_role) stmt->dependsOnRole = true;
+  stmt->invalItems = list_concat(stmt->invalItems, expanded.depends_on);
+
+  return stmt;
+}
+
+/// Planning can run a function, which plans statements of its own, so each statement sets
+/// whether inlining is allowed and puts back what it found.
+static PlannedStmt *
+supatype_mask_planner(Query *parse, const char *query_string, int cursorOptions,
+                      ParamListInfo boundParams) {
+  PlannedStmt *volatile stmt;
+  bool         outer = supatype_mask_forbid_inlining(false);
+
+  PG_TRY();
+  {
+    stmt = plan_masked(parse, query_string, cursorOptions, boundParams);
+  }
+  PG_FINALLY();
+  {
+    supatype_mask_forbid_inlining(outer);
+  }
+  PG_END_TRY();
+
+  return stmt;
 }
 
 /// `COPY <table> TO` builds no target list the way a `SELECT` does, so it never reaches
@@ -84,7 +120,7 @@ static bool
 copy_relation_is_masked(CopyStmt *stmt) {
   Oid relid = RangeVarGetRelid(stmt->relation, AccessShareLock, false);
 
-  return supatype_mask_lookup(relid)->ncols > 0;
+  return supatype_mask_is_masked(relid);
 }
 
 static void
@@ -94,10 +130,13 @@ rewrite_copy_to(CopyStmt *stmt) {
   TupleDesc   desc;
   SelectStmt *select;
   List       *targets = NIL;
-  RangeVar   *source  = stmt->relation;
+  RangeVar   *source  = copyObject(stmt->relation);
   ListCell   *lc;
 
   relid = RangeVarGetRelid(source, AccessShareLock, false);
+
+  // COPY of a table leaves out the rows of the tables that inherit from it.
+  if (get_rel_relkind(relid) == RELKIND_RELATION) source->inh = false;
 
   if (stmt->attlist != NIL) {
     foreach (lc, stmt->attlist) {
@@ -237,9 +276,26 @@ supatype_mask_deny(PG_FUNCTION_ARGS) {
   PG_RETURN_NULL();
 }
 
+/// A plan already cached was built under the old value of a setting that decides who sees
+/// through the mask.
+static void
+forget_plans_on_exempt_roles(const char *newval, void *extra) {
+  (void) newval;
+  (void) extra;
+  ResetPlanCache();
+}
+
+static void
+forget_plans_on_enabled(bool newval, void *extra) {
+  (void) newval;
+  (void) extra;
+  ResetPlanCache();
+}
+
 void
 _PG_init(void) {
   supatype_mask_cache_init();
+  supatype_mask_functions_init();
 
   register_label_provider(SUPATYPE_MASK_PROVIDER, supatype_mask_check_label);
 
@@ -252,7 +308,7 @@ _PG_init(void) {
   DefineCustomStringVariable(
       "supatype_mask.exempt_roles",
       "Comma-separated roles that read masked columns unmasked", NULL,
-      &exempt_roles, "service_role", PGC_SIGHUP, 0, NULL, NULL, NULL);
+      &exempt_roles, "service_role", PGC_SIGHUP, 0, NULL, forget_plans_on_exempt_roles, NULL);
 
   // PGC_SIGHUP, not PGC_SUSET, and for the same reason pg_guard makes every one of its
   // own settings SIGHUP: a security control must not be reachable from SQL.
@@ -268,7 +324,7 @@ _PG_init(void) {
   // and reviewable.
   DefineCustomBoolVariable(
       "supatype_mask.enabled", "Whether column masking is applied", NULL,
-      &mask_enabled, true, PGC_SIGHUP, 0, NULL, NULL, NULL);
+      &mask_enabled, true, PGC_SIGHUP, 0, NULL, forget_plans_on_enabled, NULL);
 
   MarkGUCPrefixReserved("supatype_mask");
 
