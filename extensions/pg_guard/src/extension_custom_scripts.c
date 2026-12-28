@@ -1,5 +1,7 @@
 #include "extension_custom_scripts.h"
 
+#include "utils.h"
+
 // Prevent recursively running custom scripts
 static bool running_custom_script = false;
 
@@ -50,10 +52,31 @@ static void run_custom_script(const char *filename, const char *extname,
   PushActiveSnapshot(GetTransactionSnapshot());
   SPI_connect();
 
-  int rc = SPI_execute(sql, false, 0);
-  if (rc != SPI_OK_UTILITY) {
-    elog(ERROR, "SPI_execute failed with error code %d", rc);
+  // The script runs as the superuser, so it must not resolve an unqualified
+  // name to an object the caller controls. A new GUC nest level pins the search
+  // order for the duration of the script and is unwound afterwards, on error
+  // too, so the caller's own search_path is restored.
+  char *safe_search_path = pg_guard_fixed_search_path();
+  int   save_nestlevel   = NewGUCNestLevel();
+  set_config_option("search_path", safe_search_path, PGC_USERSET, PGC_S_SESSION,
+                    GUC_ACTION_SAVE, true, ERROR, false);
+
+  PG_TRY();
+  {
+    int rc = SPI_execute(sql, false, 0);
+    if (rc != SPI_OK_UTILITY) {
+      elog(ERROR, "SPI_execute failed with error code %d", rc);
+    }
   }
+  PG_CATCH();
+  {
+    AtEOXact_GUC(false, save_nestlevel);
+    running_custom_script = false;
+    PG_RE_THROW();
+  }
+  PG_END_TRY();
+
+  AtEOXact_GUC(true, save_nestlevel);
   SPI_finish();
   PopActiveSnapshot();
   running_custom_script = false;
