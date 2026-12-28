@@ -158,6 +158,55 @@ chk "and the relay resumes once the peer is back" "1" "$(grep -c after-b-returne
 wait 2>/dev/null
 
 echo ""
+echo "########## F. the fan-out calls the installed dblink ##########"
+# The fan-out runs with a fixed search order and finds dblink through the schema
+# the extension is installed in, whatever order the calling session has.
+qa "CREATE SCHEMA IF NOT EXISTS ks_other" >/dev/null
+qa "CREATE TABLE IF NOT EXISTS public.ks_other_calls(who text)" >/dev/null
+qa "TRUNCATE public.ks_other_calls" >/dev/null
+qa "CREATE OR REPLACE FUNCTION ks_other.dblink(text, text) RETURNS SETOF record
+      LANGUAGE plpgsql AS \$e\$
+      BEGIN INSERT INTO public.ks_other_calls VALUES (current_user);
+            RETURN QUERY SELECT 1::bigint; END \$e\$" >/dev/null
+# The control: the other dblink exists and this search order does reach it.
+qa "SET search_path = ks_other, pg_catalog, public;
+    SELECT t.n FROM dblink('x', 'y') AS t(n bigint)" >/dev/null
+chk "control: the other dblink is reachable by its bare name" "1" \
+    "$(qa "SELECT count(*) FROM public.ks_other_calls")"
+qa "TRUNCATE public.ks_other_calls" >/dev/null
+fan=$(qa "SET search_path = ks_other, pg_catalog, public;
+    SELECT supacache.relay_fanout('inval:users', '\\x00'::bytea)" | grep -E '^[0-9]+$')
+chk "the fan-out ran" "1" "$([ -n "$fan" ] && echo 1 || echo 0)"
+chk "the fan-out did not call the other dblink" "0" \
+    "$(qa "SELECT count(*) FROM public.ks_other_calls")"
+qa "DROP SCHEMA ks_other CASCADE; DROP TABLE public.ks_other_calls" >/dev/null
+
+echo ""
+echo "########## G. a missing dblink is reported, and only once a minute ##########"
+# DROP EXTENSION while the relay runs. The restart gives the relay a new session,
+# so the once-a-minute limit starts afresh and section D's warning cannot hide
+# this one.
+qa "DROP EXTENSION dblink" >/dev/null
+restart $ADATA $APORT; waitresp $ARESP
+for i in $(seq 1 30); do [ "$(redis-cli -p $ARESP PUBSUB NUMPAT 2>/dev/null)" = "1" ] && break; sleep 1; done
+before=$(grep -c 'WARNING:.*dblink extension is not installed' $ADATA/log)
+for m in one two three; do redis-cli -p $ARESP PUBLISH "inval:users" "no-dblink-$m" >/dev/null 2>&1; done
+sleep 3
+after=$(grep -c 'WARNING:.*dblink extension is not installed' $ADATA/log)
+chk "three messages without dblink log one warning that names it" "1" "$((after-before))"
+chk "the relay worker survived it" "1" \
+    "$(ps -eo args | grep -c 'pg_keyspace: cross-instance rela[y]')"
+qa "CREATE EXTENSION dblink" >/dev/null
+rm -f $OUT.b3.out
+( timeout 10 redis-cli -p $BRESP SUBSCRIBE "inval:users" > $OUT.b3.out 2>&1 ) &
+for i in $(seq 1 20); do grep -q subscribe $OUT.b3.out 2>/dev/null && break; sleep 0.5; done
+redis-cli -p $ARESP PUBLISH "inval:users" dblink-returned >/dev/null 2>&1
+sleep 3
+chk "and relaying resumes once dblink is back, with no restart" "1" \
+    "$(grep -c dblink-returned $OUT.b3.out 2>/dev/null)"
+wait 2>/dev/null
+
+echo ""
 echo "================================================"
 echo "# result: $pass passed, $fail failed"
 echo "================================================"

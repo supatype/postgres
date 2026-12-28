@@ -42,19 +42,65 @@ jobs:
             postgresql-${{ matrix.pg }} \
             postgresql-server-dev-${{ matrix.pg }}
 
-      - name: Build pg_guard
+      - name: Build and install pg_guard
+        # TEST=1 is what the regression suite is written against: it relaxes the
+        # SIGHUP-only GUCs to USERSET so a test can SET them at runtime and watch
+        # the validation hooks. It is a test-only flag; the shipped image never
+        # builds with it. Both the build and the install carry it so the
+        # installed library is the one the suite expects.
         run: |
           PG_CONFIG=/usr/lib/postgresql/${{ matrix.pg }}/bin/pg_config \
-            make -C extensions/pg_guard
+            make -C extensions/pg_guard TEST=1
+          sudo PG_CONFIG=/usr/lib/postgresql/${{ matrix.pg }}/bin/pg_config \
+            make -C extensions/pg_guard TEST=1 install
 
       - name: Run regression tests
-        run: |
-          PG_CONFIG=/usr/lib/postgresql/${{ matrix.pg }}/bin/pg_config \
-            make -C extensions/pg_guard check
+        working-directory: extensions/pg_guard
         env:
-          # pg_regress needs to connect to a running cluster; pg_guard's
-          # test/init.sh handles cluster creation via pg_ctl.
+          PG_CONFIG: /usr/lib/postgresql/${{ matrix.pg }}/bin/pg_config
+          PGHOST: /tmp
           PGUSER: postgres
+          PGDATABASE: postgres
+        run: |
+          set -euo pipefail
+          # `make check` is a no-op for a MODULE_big under PGXS: it prints "not supported" and exits
+          # 0, so the suite ran nowhere. It runs through `make installcheck` against a cluster that
+          # has already preloaded the library. Build that cluster here, the way the suite's files
+          # expect it: pg_guard comes in through session_preload_libraries in test/init.conf, the
+          # per-extension custom scripts from test/init.sh, and the roles from test/init.sql.
+          PGBIN="/usr/lib/postgresql/${{ matrix.pg }}/bin"
+          export PATH="$PGBIN:$PATH"
+          # The PGDG package starts a cluster on 5432; this suite runs its own on another port.
+          sudo systemctl stop postgresql || true
+          WORK="$(mktemp -d)"
+          export TMPDIR="$WORK/tmp"; mkdir -p "$TMPDIR"
+          DATA="$WORK/data"
+          initdb -D "$DATA" -U postgres -A trust >/dev/null
+          # test/init.conf is generated from init.conf.in and still carries the @TMPDIR@ placeholder.
+          make test/init.conf >/dev/null
+          sed "s#@TMPDIR@#$TMPDIR#g" test/init.conf >> "$DATA/postgresql.conf"
+          {
+            echo "port = 5455"
+            echo "unix_socket_directories = '/tmp'"
+            echo "pg_guard.superuser = 'postgres'"
+          } >> "$DATA/postgresql.conf"
+          sh test/init.sh
+          pg_ctl -D "$DATA" -l /tmp/pg_guard-server.log -w start
+          export PGPORT=5455
+          createdb contrib_regression
+          psql -d contrib_regression -v ON_ERROR_STOP=1 -q -f test/init.sql
+          # REGRESS_OPTS carries --use-existing, so pg_regress runs against contrib_regression on
+          # this cluster. A failure leaves regression.diffs for the upload step below.
+          make installcheck
+
+      - name: Show the regression diffs and server log on failure
+        if: failure()
+        working-directory: extensions/pg_guard
+        run: |
+          echo "--- regression.diffs ---"
+          cat regression.diffs 2>/dev/null || echo "(none)"
+          echo "--- server log ---"
+          cat /tmp/pg_guard-server.log 2>/dev/null || echo "(none)"
 
       - name: Upload regression diffs on failure
         if: failure()

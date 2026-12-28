@@ -5,6 +5,6 @@ from pg_get_loaded_modules()
 where module_name = 'pg_guard';
  module_name | version_is_semver 
 -------------+-------------------
- pg_guard   | t
+ pg_guard    | t
 (1 row)
 

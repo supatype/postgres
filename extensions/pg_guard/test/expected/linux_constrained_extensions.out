@@ -1,21 +1,21 @@
 -- constrained by cpu
 create extension adminpack;
 ERROR:  not enough CPUs for using this extension
-DETAIL:  required CPUs: 64
+DETAIL:  required CPUs: 4096
 HINT:  upgrade to an instance with higher resources
 \echo
 
 -- constrained by memory
 create extension cube;
 ERROR:  not enough memory for using this extension
-DETAIL:  required memory: 17 GB
+DETAIL:  required memory: 999 TB
 HINT:  upgrade to an instance with higher resources
 \echo
 
 -- constrained by disk
 create extension lo;
 ERROR:  not enough free disk space for using this extension
-DETAIL:  required free disk space: 100 GB
+DETAIL:  required free disk space: 999 TB
 HINT:  upgrade to an instance with higher resources
 \echo
 

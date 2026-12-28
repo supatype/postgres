@@ -513,6 +513,17 @@ jobs:
           sudo -E env "PATH=$PATH" "PGRX_HOME=$HOME/.pgrx" \
             bash extensions/pg_keyspace/bench/run_relay.sh
 
+      # Every worker runs its SQL with a fixed search order: a database's own
+      # default does not reach it, and a key type installed in public (citext,
+      # ltree) is still found. Its own cluster and ports; builds the C output
+      # plugin itself.
+      - name: Workers run with a fixed search order
+        env:
+          PGKS_BUILD_PROFILE: debug
+        run: |
+          sudo -E env "PATH=$PATH" "PGRX_HOME=$HOME/.pgrx" \
+            bash extensions/pg_keyspace/bench/run_worker_search_path.sh
+
       - name: pg_basebackup + PITR restores the cache
         env:
           PGKS_BUILD_PROFILE: debug
