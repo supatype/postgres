@@ -332,6 +332,25 @@ fn reload_settings() {
     }
 }
 
+extern "C-unwind" {
+    /// PostgreSQL's own handler for a stop request (tcop/postgres.c). Declared here because a handler
+    /// needs the C function itself, and pgrx's binding is a Rust wrapper around it.
+    fn die(signal: std::ffi::c_int, #[cfg(feature = "pg19")] info: *const pg_sys::pg_signal_info);
+}
+
+/// Lets a stop request end whatever the worker waits for. The handler that pgrx attaches for SIGTERM
+/// only sets a flag that `wait_latch` reads, so a commit that waits for a synchronous standby never
+/// saw it: with the standby gone, the worker held the shutdown of the whole server.
+fn stop_on_sigterm() {
+    // SAFETY: called once at the start of a worker, before its signals are unblocked.
+    unsafe {
+        #[cfg(any(feature = "pg15", feature = "pg16", feature = "pg17"))]
+        pg_sys::pqsignal(pg_sys::SIGTERM as i32, Some(die));
+        #[cfg(any(feature = "pg18", feature = "pg19"))]
+        pg_sys::pqsignal_be(pg_sys::SIGTERM as i32, Some(die));
+    }
+}
+
 /// `upgrades` makes this the worker that updates the extension after a new library.
 fn topic_worker(
     worker: &str,
@@ -340,7 +359,8 @@ fn topic_worker(
     wake: bool,
     upgrades: bool,
 ) {
-    BackgroundWorker::attach_signal_handlers(SignalWakeFlags::SIGHUP | SignalWakeFlags::SIGTERM);
+    stop_on_sigterm();
+    BackgroundWorker::attach_signal_handlers(SignalWakeFlags::SIGHUP);
     connect_worker(BackgroundWorker::get_extra());
     in_transaction(|| Spi::run("SET lock_timeout = '100ms'"));
     let mut retry_after: HashMap<(String, String), Instant> = HashMap::new();
