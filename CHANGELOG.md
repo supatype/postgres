@@ -1,5 +1,12 @@
 # Changelog
 
+## [20.7.0](https://github.com/supatype/postgres/compare/v20.6.2...v20.7.0) (2026-12-28)
+
+
+### Features
+
+* **pg_topics:** update after a restart, change share group settings, and expire dead letters ([#257](https://github.com/supatype/postgres/issues/257)) ([d105f37](https://github.com/supatype/postgres/commit/d105f37064834b8e0bc1de3b14774b5791401c04))
+
 ## [20.6.2](https://github.com/supatype/postgres/compare/v20.6.1...v20.6.2) (2026-12-27)
 
 
