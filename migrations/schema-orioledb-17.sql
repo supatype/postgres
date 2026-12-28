@@ -451,7 +451,7 @@ BEGIN
     ON ev.classid = 'pg_extension'::regclass AND ev.objid = ext.oid
     LEFT JOIN pg_namespace AS nsp
     ON ev.classid = 'pg_namespace'::regclass AND ev.objid = nsp.oid
-    WHERE ext.extname = 'pg_topics' OR nsp.nspname = 'topics'
+    WHERE ext.extname = 'pg_topics' OR nsp.nspname IN ('topics', 'queues')
   )
   THEN
     PERFORM extensions.grant_topics_to_sql_editor();
@@ -475,6 +475,8 @@ CREATE FUNCTION extensions.grant_topics_to_sql_editor() RETURNS void
     LANGUAGE plpgsql
     SET search_path TO 'pg_catalog', 'pg_temp'
     AS $$
+DECLARE
+  sch text;
 BEGIN
   IF NOT EXISTS (SELECT FROM pg_extension WHERE extname = 'pg_topics')
      OR NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'supatype_sql_editor') THEN
@@ -485,11 +487,11 @@ BEGIN
   GRANT SELECT ON topic.topic_config, topic.topic_band_position, topic.consumer_lag TO supatype_sql_editor;
   GRANT EXECUTE ON FUNCTION topic.health() TO supatype_sql_editor;
 
-  IF EXISTS (SELECT FROM pg_namespace WHERE nspname = 'topics') THEN
-    GRANT USAGE ON SCHEMA topics TO supatype_sql_editor;
-    GRANT SELECT ON ALL TABLES IN SCHEMA topics TO supatype_sql_editor;
-    ALTER DEFAULT PRIVILEGES IN SCHEMA topics GRANT SELECT ON TABLES TO supatype_sql_editor;
-  END IF;
+  FOR sch IN SELECT nspname FROM pg_namespace WHERE nspname IN ('topics', 'queues') LOOP
+    EXECUTE format('GRANT USAGE ON SCHEMA %I TO supatype_sql_editor', sch);
+    EXECUTE format('GRANT SELECT ON ALL TABLES IN SCHEMA %I TO supatype_sql_editor', sch);
+    EXECUTE format('ALTER DEFAULT PRIVILEGES IN SCHEMA %I GRANT SELECT ON TABLES TO supatype_sql_editor', sch);
+  END LOOP;
 END;
 $$;
 
