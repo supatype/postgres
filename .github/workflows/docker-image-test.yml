@@ -580,6 +580,12 @@ jobs:
           POSTGRES_PASSWORD: testpassword
         run: sh tests/editor-topics/check.sh pg_test supatype_admin
 
+      # Studio's Queues pages, the same way: a push makes schema queues after the migrations.
+      - name: The SQL editor reads what Studio's Queues pages show, and changes none of it
+        env:
+          POSTGRES_PASSWORD: testpassword
+        run: sh tests/editor-queues/check.sh pg_test supatype_admin
+
       # The app MCP's data pool logs in as supatype_mcp_data, which can become authenticated and
       # nothing else (not service_role, which authenticator is a member of).
       - name: The app MCP data login can only become authenticated
@@ -667,6 +673,30 @@ jobs:
             sleep 2
           done
           sh tests/editor-topics/check.sh pg_v2 supatype_admin
+
+      # The same for a cluster whose queues were pushed before the editor could read them.
+      - name: An existing cluster's SQL editor can read Queues after its next start
+        env:
+          POSTGRES_PASSWORD: testpassword
+        run: |
+          set -euo pipefail
+          docker exec -e PGPASSWORD=testpassword -i pg_v2 \
+            psql -v ON_ERROR_STOP=1 -U supatype_admin -d supatype_admin -tAqc "
+              DROP EVENT TRIGGER issue_pg_topics_access;
+              DROP FUNCTION extensions.grant_pg_topics_access();
+              DROP FUNCTION extensions.grant_topics_to_sql_editor();
+              DELETE FROM supatype_migrations.applied
+               WHERE filename IN ('20261224190000_sql_editor_pg_topics.sql',
+                                  '20261228120000_sql_editor_queues.sql');" > /dev/null
+          if sh tests/editor-queues/check.sh pg_v2 supatype_admin; then
+            echo "FAIL: the check passed with the grants taken away"; exit 1
+          fi
+          docker restart pg_v2 > /dev/null
+          for i in $(seq 1 90); do
+            docker exec pg_v2 pg_isready -h 127.0.0.1 -U supatype_admin -q 2>/dev/null && break
+            sleep 2
+          done
+          sh tests/editor-queues/check.sh pg_v2 supatype_admin
 
       # A cluster made before SQ5 has none of those grants; the migration adds them on the next
       # start. Take them away, forget the migration ran, and restart.
