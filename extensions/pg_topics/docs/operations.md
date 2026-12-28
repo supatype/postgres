@@ -23,8 +23,8 @@ It returns one row for each topic in the database. Poll it from the tool that al
 | `sync_stalled_at_offset` | The offset of that record. `topic.topic_config.sync_stalled_band` holds its band. |
 | `sync_stalled_error` | The error that stopped the sync at that record |
 | `retention_held` | The share groups, by qualified name (`owner.group`), that keep a partition past retention, how many records it has not finished, and when they become dead letters (the lower of the group's `max_hold` and the topic's `max_share_hold`). NULL while retention is not held. |
-| `share_dead` | Dead letters of the topic's share groups |
-| `share_expired` | The dead letters among them that retention took after the share hold. Alert when it grows. |
+| `share_dead` | Dead letters of the topic's share groups. The partition worker deletes those older than the topic's `retention`. |
+| `share_expired` | The dead letters among them that retention took after the share hold. Alert when it grows. It falls again when those letters are requeued or deleted. |
 | `scheduled_due` | [Delayed publishes](sql.md#delayed-publish) of the topic that are due and not yet moved |
 | `scheduled_overdue_age` | How long ago the oldest of those fell due. NULL when none is due. |
 | `scheduled_failed` | Delayed publishes that could not be inserted. See `topic.scheduled_failed`. Alert when it grows. |
@@ -80,7 +80,7 @@ Each worker writes to the PostgreSQL log. Each line starts with a fixed text:
 | `pg_topics listener: <topic>:` | A server error inside a Kafka request |
 | `pg_topics partition worker:` | Partition creation, retention and the hourly duplicate check |
 | `pg_topics sync worker:` | The table sync |
-| `pg_topics stamper:` | An error in the stamper |
+| `pg_topics stamper:` | An error in the stamper, or the update of the extension after a new build |
 | `pg_topics replicated stamper:` | An error in the stamper of the replicated topics |
 | `topic.stamp_topic:` | The stamper saw a changed `stamped_by`, for example after a promotion |
 

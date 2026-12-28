@@ -557,6 +557,13 @@ jobs:
           POSTGRES_PASSWORD: testpassword
         run: sh tests/editor-reassign/check.sh pg_test supatype_admin
 
+      # A function that runs with more rights than its caller has to name pg_temp at the end of its
+      # search_path, and CREATE OR REPLACE FUNCTION in a later migration would drop that.
+      - name: Definer and event trigger functions search temporary objects last
+        env:
+          POSTGRES_PASSWORD: testpassword
+        run: sh tests/function-search-path/check.sh pg_test supatype_admin
+
       # On Supatype Cloud the SQL editor is the only way into the database, so it has to be able
       # to schedule a pg_cron job. On a new cluster pg_cron is created after the migrations, so
       # this also covers the grant in the event trigger that runs when pg_cron is created.

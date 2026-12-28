@@ -19,6 +19,7 @@ Only a superuser can change these settings.
 | Setting | Default | Takes effect | Meaning |
 |---|---|---|---|
 | `pg_topics.databases` | empty | Restart | A comma list of the databases that get the 5 workers. |
+| `pg_topics.auto_upgrade` | `on` | Reload | The stamper runs `ALTER EXTENSION pg_topics UPDATE` when a restart loads a newer build. See [Upgrade](install.md#upgrade-or-reinstall). |
 | `pg_topics.failover_is_fenced` | `off` | Reload | Your promise that the old primary is stopped before a standby takes over. pg_topics does not check it. A topic cannot use the `durable` or `replicated` tier while this is `off`. |
 | `pg_topics.port` | `9092` | Listener restart | The TCP port of the Kafka listener. `0` means no listener. Set it per database with `ALTER DATABASE`. |
 | `pg_topics.advertised_host` | `localhost` | Listener restart | The host name that `Metadata` gives to Kafka clients. Clients reconnect to this name. |
@@ -126,6 +127,8 @@ Retention never drops a partition that still has a row with no offset. It attach
 
 Retention also keeps a partition while a share group has an unfinished record in it. The hold lasts at most the lower of the group's `max_hold` and the topic's `max_share_hold`, both 7 days by default. The topic owner sets `max_share_hold` with `topic.set_share_hold_limit(topic, interval)`. NULL sets no limit from that side. It checks again each minute, and `health()` shows the group in `retention_held`. See [Share groups](sql.md#retention).
 
+The partition worker also deletes the dead letters of the topic's share groups that are older than `retention`. See [Dead letters](sql.md#dead-letters).
+
 A detach must wait for every older snapshot in the database to end. So one long query anywhere in the database stops retention on every topic until the query ends. `topic.oldest_xact` shows the oldest open transaction.
 
 Retention applies only to the queue table. The sync base table and the error table keep every row until you delete it. The sync clears its tombstone table itself (see [How a record becomes a row](#how-a-record-becomes-a-row)).
@@ -205,8 +208,8 @@ Every path runs as a PostgreSQL role. A Kafka client logs in with a role name an
 | Publish, SQL or Kafka | `INSERT` on the queue table columns `band, key, value, headers, producer_timestamp` |
 | Read, SQL or Kafka | `SELECT` on the queue table |
 | Commit a group offset | `SELECT` on the queue table, and membership in the group owner role |
-| Take and acknowledge share group records | `SELECT` on the queue table, and membership of the group's owner. The group's owner needs `SELECT` on the queue table too. |
-| Requeue a dead letter | Membership in the queue table owner role |
+| Take and acknowledge share group records | `SELECT` on the queue table, and membership of the group's owner. The group's owner needs `SELECT` on the queue table too. The role is `current_user` at the call, so a `SECURITY DEFINER` function acts with the rights of its owner. |
+| Requeue or delete a dead letter | Membership in the queue table owner role |
 | Change, drop or describe a topic config | Membership in the queue table owner role |
 | Read the monitoring views | Membership in `pg_monitor` |
 

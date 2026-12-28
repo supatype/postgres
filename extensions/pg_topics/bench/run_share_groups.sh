@@ -152,6 +152,35 @@ chk "it keeps its publisher, and was not moved early" "owner|true" \
   "$(psql_as postgres "SELECT published_by || '|' || (published_at >= '$due') FROM owner.late_q")"
 chk "the group gets it" 0:0:1 "$(acquire late_q late a 1)"
 
+# A function with its owner's rights serves a role with none, as an API does: api logs in and takes the
+# role anon. The function acts as owner. anon itself is refused, and keeps its role after the error.
+psql_as postgres "CREATE ROLE anon; CREATE ROLE api LOGIN NOINHERIT; GRANT anon TO api;
+                  GRANT USAGE ON SCHEMA owner TO anon" >/dev/null
+queue api_q 1 3 api
+psql_as owner "CREATE FUNCTION owner.receive() RETURNS SETOF bigint LANGUAGE sql SECURITY DEFINER SET search_path = ''
+               AS \$\$ SELECT log_offset FROM topic.share_acquire('owner.api_q', 'api', 'm', 1) \$\$" >/dev/null
+out=$("$PGBIN/psql" -h /tmp -p "$PORT" -U api -d postgres -qtA -c "BEGIN" -c "SET LOCAL ROLE anon" \
+  -c "SELECT * FROM owner.receive()" -c "SAVEPOINT s" \
+  -c "SELECT * FROM topic.share_acquire('owner.api_q', 'api', 'm', 1)" -c "ROLLBACK TO SAVEPOINT s" \
+  -c "SELECT current_user" -c "SELECT * FROM owner.receive()" -c "COMMIT" 2>&1 | grep -E '^([0-9]+|anon|ERROR:.*)$' || true)
+chk "a definer function of the group's owner serves a role with no rights, which is refused directly" \
+  "0 ERROR:  topic: role anon may not consume topic owner.api_q anon 1" "$(paste -sd' ' <<<"$out")"
+out=$("$PGBIN/psql" -h /tmp -p "$PORT" -U worker -d postgres -qtA -c "BEGIN" -c "SAVEPOINT s" \
+  -c "SELECT * FROM topic.share_claim('owner.api_q', 'api', '', 1)" -c "SELECT 1" -c "ROLLBACK TO SAVEPOINT s" \
+  -c "SELECT current_user" -c "COMMIT" -c "SELECT current_user" 2>&1 | grep -c '^worker$' || true)
+chk "an error inside a share function leaves current_user as it was, in the transaction and after it" 2 "$out"
+
+# The partition worker deletes dead letters that are older than the topic's retention, in batches.
+queue old_q 1 1 old
+ack reject old_q old a "$(acquire old_q old a 1)" >/dev/null
+psql_as postgres "INSERT INTO topic.share_dead (schema_name, topic, owner_role, group_name, band, log_offset, delivery_count, reason, archived_at)
+                  SELECT 'owner', 'old_q', 'owner', 'old', 0, i, 1, 'old', now() - interval '8 days' FROM generate_series(1, 2500) i" >/dev/null
+letters() {
+  psql_as postgres "SELECT coalesce(string_agg(DISTINCT reason, ','), '') || ':' || count(*) FROM topic.share_dead WHERE topic = 'old_q'"
+}
+wait_for "[ \"\$(letters)\" = rejected:1 ]" || true
+chk "the partition worker deletes the dead letters past the retention, and no newer one" rejected:1 "$(letters)"
+
 # One topic with a large backlog of due rows does not keep the next one waiting.
 psql_as postgres "ALTER SYSTEM SET pg_topics.scheduled_batch_per_topic = 10" >/dev/null
 psql_as postgres "ALTER SYSTEM SET pg_topics.scheduled_batch_total = 10" >/dev/null

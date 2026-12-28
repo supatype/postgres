@@ -15,7 +15,7 @@ grant select on table cron.job to postgres with grant option;
 -- Studio's SQL editor schedules jobs too. See 20261130150000_sql_editor_pg_cron.sql.
 do $$
 begin
-  if exists (select from pg_roles where rolname = 'supatype_sql_editor') then
+  if exists (select from pg_catalog.pg_roles where rolname = 'supatype_sql_editor') then
     grant usage on schema cron to supatype_sql_editor;
   end if;
 end $$;

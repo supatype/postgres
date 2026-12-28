@@ -66,6 +66,62 @@ bool is_string_in_comma_delimited_string(const char *s1, const char *s2) {
   return s1_is_in_s2;
 }
 
+char *pg_guard_fixed_search_path(void) {
+  const char    *cur = GetConfigOption("search_path", true, false);
+  StringInfoData buf;
+  List          *names = NIL;
+  ListCell      *lc;
+  bool           first = true;
+
+  initStringInfo(&buf);
+
+  // The caller's own schemas are kept, in their order, so a script still
+  // creates and installs objects where it always did: the creation target is
+  // the first of these, unchanged. Two things are removed. pg_catalog is
+  // dropped so it is searched implicitly, which puts it ahead of every caller
+  // schema; a name the script reads unqualified then resolves from the real
+  // catalog, never a same-named object in a schema the caller placed first.
+  // pg_temp is dropped from wherever the caller put it and appended last, so a
+  // planted temporary relation cannot stand in for a catalog one either. A
+  // malformed value just yields pg_temp, which is never less safe.
+  if (cur != NULL && *cur != '\0') {
+    char *mutable_path = pstrdup(cur);
+
+    if (SplitIdentifierString(mutable_path, ',', &names)) {
+      foreach (lc, names) {
+        char *tok = (char *)lfirst(lc);
+
+        if (tok == NULL || *tok == '\0') continue;
+        if (strcmp(tok, "pg_catalog") == 0) continue;
+        if (strcmp(tok, "pg_temp") == 0) continue;
+
+        // A caller can also name the temporary schema by its real pg_temp_N
+        // name. Resolve the token and drop it if it is any temp namespace.
+        if (strcmp(tok, "$user") != 0) {
+          Oid nsoid = get_namespace_oid(tok, true);
+          if (OidIsValid(nsoid) && isAnyTempNamespace(nsoid)) continue;
+        }
+
+        if (!first) appendStringInfoString(&buf, ", ");
+        first = false;
+        // "$user" is a placeholder, not an identifier: quoting it would turn it
+        // into a schema literally named $user.
+        if (strcmp(tok, "$user") == 0)
+          appendStringInfoString(&buf, "\"$user\"");
+        else
+          appendStringInfoString(&buf, quote_identifier(tok));
+      }
+    }
+
+    list_free(names);
+    pfree(mutable_path);
+  }
+
+  if (!first) appendStringInfoString(&buf, ", ");
+  appendStringInfoString(&buf, "pg_temp");
+  return buf.data;
+}
+
 bool remove_ending_wildcard(char *elem) {
   bool wildcard_removed = false;
   if (elem) {

@@ -15,17 +15,20 @@ use pgrx::prelude::*;
 use pgrx::spi;
 use pgrx::{GucContext, GucFlags, GucRegistry, GucSetting};
 
+mod entry;
 mod listener;
 mod retention;
 mod share;
 mod stamper;
 mod sync;
+mod upgrade;
 
 pgrx::pg_module_magic!();
 
 extension_sql_file!("../sql/pg_topics.sql", finalize);
 
 static FAILOVER_IS_FENCED: GucSetting<bool> = GucSetting::<bool>::new(false);
+static AUTO_UPGRADE: GucSetting<bool> = GucSetting::<bool>::new(true);
 static DATABASES: GucSetting<Option<CString>> = GucSetting::<Option<CString>>::new(None);
 static GROUP_MIN_SESSION_MS: GucSetting<i32> = GucSetting::<i32>::new(6000);
 static GROUP_MAX_SESSION_MS: GucSetting<i32> = GucSetting::<i32>::new(1_800_000);
@@ -315,6 +318,13 @@ fn wait_latch(ms: i64) -> bool {
     !BackgroundWorker::sigterm_received()
 }
 
+/// Connects a worker to its database as the bootstrap superuser. The search_path keeps out what the
+/// database or its roles set, so no name means an object of a tenant.
+fn connect_worker(database: &str) {
+    BackgroundWorker::connect_worker_to_spi(Some(database), None);
+    in_transaction(|| Spi::run("SET search_path = pg_catalog, pg_temp"));
+}
+
 fn reload_settings() {
     if BackgroundWorker::sighup_received() {
         // SAFETY: called between transactions, from the process that owns the settings.
@@ -322,20 +332,29 @@ fn reload_settings() {
     }
 }
 
-fn topic_worker(worker: &str, filter: &str, work: fn(&str, &str) -> spi::Result<i32>, wake: bool) {
+/// `upgrades` makes this the worker that updates the extension after a new library.
+fn topic_worker(
+    worker: &str,
+    filter: &str,
+    work: fn(&str, &str) -> spi::Result<i32>,
+    wake: bool,
+    upgrades: bool,
+) {
     BackgroundWorker::attach_signal_handlers(SignalWakeFlags::SIGHUP | SignalWakeFlags::SIGTERM);
-    BackgroundWorker::connect_worker_to_spi(Some(BackgroundWorker::get_extra()), None);
-    in_transaction(|| {
-        Spi::run("SET search_path = pg_catalog, pg_temp; SET lock_timeout = '100ms'")
-    });
+    connect_worker(BackgroundWorker::get_extra());
+    in_transaction(|| Spi::run("SET lock_timeout = '100ms'"));
     let mut retry_after: HashMap<(String, String), Instant> = HashMap::new();
     let mut worked: HashMap<(String, String), Instant> = HashMap::new();
     let mut mover = share::Mover::default();
+    let mut upgrader = upgrade::Upgrader::default();
     let mut topics = Vec::new();
     let mut listed_at: Option<Instant> = None;
     let mut pause = 50;
     while wait_latch(pause) {
         reload_settings();
+        if upgrades {
+            upgrader.tick(worker);
+        }
         worked.retain(|_, at| at.elapsed() < Duration::from_millis(100));
         let full = listed_at.is_none_or(|at| at.elapsed() >= Duration::from_millis(50));
         if full {
@@ -402,6 +421,7 @@ pub extern "C-unwind" fn pg_topics_sync_main(_arg: pg_sys::Datum) {
             Ok(if synced.stalled { -1 } else { synced.done })
         },
         false,
+        false,
     )
 }
 
@@ -416,6 +436,14 @@ pub extern "C-unwind" fn _PG_init() {
         c"create_topic refuses durable and replicated topics while this is off.",
         &FAILOVER_IS_FENCED,
         GucContext::Suset,
+        GucFlags::default(),
+    );
+    GucRegistry::define_bool_guc(
+        c"pg_topics.auto_upgrade",
+        c"A worker runs ALTER EXTENSION pg_topics UPDATE after a restart on a new build.",
+        c"While this is off, the server log says when the update is needed.",
+        &AUTO_UPGRADE,
+        GucContext::Sighup,
         GucFlags::default(),
     );
     GucRegistry::define_string_guc(
@@ -1033,16 +1061,87 @@ mod tests {
         );
     }
 
+    /// The functions of the extension, in any schema but that of these tests, whose search_path is not
+    /// pg_catalog and then pg_temp. Without pg_temp at the end, PostgreSQL searches temporary objects first.
+    fn functions_without_pinned_search_path() -> Option<Vec<String>> {
+        one::<Vec<String>>(
+            "SELECT coalesce(array_agg(p.proname::text), '{}') FROM pg_proc p
+             WHERE (p.pronamespace = 'topic'::regnamespace
+                    OR EXISTS (SELECT FROM pg_depend d JOIN pg_extension e ON e.oid = d.refobjid
+                               WHERE d.classid = 'pg_proc'::regclass AND d.objid = p.oid AND d.deptype = 'e'
+                                 AND d.refclassid = 'pg_extension'::regclass AND e.extname = 'pg_topics'))
+             AND p.pronamespace <> 'tests'::regnamespace
+             AND NOT coalesce('search_path=pg_catalog, pg_temp' = ANY (p.proconfig), false)",
+        )
+    }
+
     #[pg_test]
     fn every_function_pins_search_path() {
+        assert_eq!(functions_without_pinned_search_path(), Some(vec![]));
+        // The check notices a definer function that leaves pg_temp out.
+        Spi::run("ALTER FUNCTION topic.unbind_share_group_as SET search_path = ''").unwrap();
         assert_eq!(
-            one::<Vec<String>>(
-                "SELECT coalesce(array_agg(proname::text), '{}') FROM pg_proc
-                 WHERE pronamespace = 'topic'::regnamespace
-                 AND NOT coalesce('search_path=pg_catalog, pg_temp' = ANY (proconfig), false)"
-            ),
-            Some(vec![])
+            functions_without_pinned_search_path(),
+            Some(vec!["unbind_share_group_as".into()])
         );
+    }
+
+    /// The definer functions, called by a tenant with temporary types and tables of the names that they
+    /// use. `ran_as` gets a row when one of those is used with another role's rights.
+    #[pg_test]
+    fn definer_functions_search_temporary_objects_last() {
+        tenant("pgt_tmp");
+        Spi::run(
+            "CREATE TABLE public.ran_as (who name);
+             GRANT INSERT ON public.ran_as TO PUBLIC;
+             SET LOCAL ROLE pgt_tmp;
+             CREATE FUNCTION pg_temp.note() RETURNS bool LANGUAGE plpgsql AS $$ BEGIN
+                 IF current_user <> 'pgt_tmp' THEN INSERT INTO public.ran_as VALUES (current_user); END IF;
+                 RETURN true; END $$;
+             CREATE VIEW pg_temp.pg_class AS SELECT * FROM pg_catalog.pg_class WHERE pg_temp.note();
+             CREATE VIEW pg_temp.pg_namespace AS SELECT * FROM pg_catalog.pg_namespace WHERE pg_temp.note();
+             CREATE VIEW pg_temp.pg_roles AS SELECT * FROM pg_catalog.pg_roles WHERE pg_temp.note();
+             GRANT SELECT ON pg_temp.pg_class, pg_temp.pg_namespace, pg_temp.pg_roles TO PUBLIC;
+             DO $$ DECLARE t pg_catalog.text; BEGIN
+                 FOREACH t IN ARRAY '{jsonb,int4,int8,int2,bool,interval,timestamptz,name,text}'::pg_catalog.text[] LOOP
+                     EXECUTE pg_catalog.format('CREATE DOMAIN pg_temp.%I AS pg_catalog.%I CHECK (pg_temp.note())', t, t);
+                 END LOOP;
+             END $$",
+        )
+        .unwrap();
+        for call in [
+            "topic.create_topic('pgt_tmp.t_q', 1)",
+            "topic.create_share_group('jobs')",
+            "topic.publish('pgt_tmp.t_q', '{}')",
+            "topic.publish('pgt_tmp.t_q', '{}', not_before => now() + '1 hour'::pg_catalog.interval)",
+            "topic.share_acquire('pgt_tmp.t_q', 'jobs', 'm')",
+            "topic.share_lag('pgt_tmp.t_q', 'jobs')",
+            "topic.share_release_member('jobs', 'm')",
+            "topic.set_share_settings('jobs', delivery_limit => 9)",
+            "topic.share_dead_delete('pgt_tmp.t_q', 'jobs', 0, '{0}')",
+            "topic.unbind_share_group('pgt_tmp.t_q', 'jobs')",
+            "topic.drop_share_group('jobs')",
+            "topic.drop_topic('pgt_tmp.t_q')",
+        ] {
+            Spi::run(&format!("SELECT * FROM {call}")).unwrap();
+        }
+        let ran = "SELECT count(*) FROM public.ran_as";
+        Spi::run("RESET ROLE").unwrap();
+        assert_eq!(one::<i64>(ran), Some(0));
+
+        // The same plant is used by a function whose search_path leaves pg_temp out.
+        Spi::run(
+            "ALTER FUNCTION topic.create_share_group_as SET search_path = '';
+             ALTER FUNCTION topic.unbind_share_group_as SET search_path = '';
+             SET LOCAL ROLE pgt_tmp;
+             SELECT topic.create_topic('pgt_tmp.t_q', 1);
+             SELECT topic.create_share_group('jobs');
+             SELECT * FROM topic.share_acquire('pgt_tmp.t_q', 'jobs', 'm');
+             SELECT topic.unbind_share_group('pgt_tmp.t_q', 'jobs');
+             RESET ROLE",
+        )
+        .unwrap();
+        assert!(one::<i64>(ran) > Some(0));
     }
 
     #[pg_test]

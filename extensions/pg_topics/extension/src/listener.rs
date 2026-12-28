@@ -5,7 +5,7 @@ use pgrx::bgworkers::{BackgroundWorker, SignalWakeFlags};
 use pgrx::prelude::*;
 use pgrx::spi;
 
-use crate::{in_transaction, wait_latch};
+use crate::{connect_worker, in_transaction, wait_latch};
 
 type ListenerSettings = Result<Option<pgt::listener::Config>, String>;
 
@@ -68,7 +68,7 @@ fn listener_config(database: &str, settings: &[String]) -> ListenerSettings {
 pub extern "C-unwind" fn pg_topics_listener_main(_arg: pg_sys::Datum) {
     BackgroundWorker::attach_signal_handlers(SignalWakeFlags::SIGTERM);
     let database = BackgroundWorker::get_extra();
-    BackgroundWorker::connect_worker_to_spi(Some(database), None);
+    connect_worker(database);
     let status = match in_transaction(|| listener_settings(database)) {
         Err(reason) => reason,
         Ok(None) => "no listener: pg_topics.port is 0".to_string(),

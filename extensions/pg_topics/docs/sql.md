@@ -243,6 +243,24 @@ SELECT topic.create_share_group('mailer',
 The role that creates the group owns it. A name cannot hold control
 characters.
 
+Change the settings of a group in place with `set_share_settings`. A setting
+that you leave out, or give as NULL, keeps its value. The rules are those of
+`create_share_group`:
+
+```sql
+SELECT topic.set_share_settings('mailer', lock_duration => '1 minute', delivery_limit => 3);
+```
+
+The new values apply from then on. A record that a member already holds keeps
+its `lock_until` until the member renews it. The group looks at
+`delivery_limit` when a delivery fails, so a lower limit moves nothing by
+itself:
+
+- A record that a member holds, at or over the new limit, becomes a dead letter
+  if this delivery fails. It is done if the member accepts it.
+- A record that waits for its next delivery, at or over the new limit, is given
+  once more. It becomes a dead letter if that delivery fails.
+
 ### Who can use a group
 
 To use a group on a topic (`share_acquire`, `share_ack`,
@@ -265,6 +283,24 @@ A role that may consume a topic can create a share group on it, and so can
 hold its retention. The topic owner limits how long with `max_share_hold`, see
 [Retention](#retention).
 
+The caller is `current_user` at the call, as for a table privilege. So a
+`SECURITY DEFINER` function that calls the share group functions acts with the
+rights of its owner, and you can give a role such a function in place of rights
+on the group. This holds for every share group function, also those that create,
+change and drop a group. A group that such a function creates belongs to the
+function's owner. The other functions of the schema `topic`, such as
+`set_retention`, judge the role that the session took with `SET ROLE` or
+logged in as.
+
+```sql
+CREATE FUNCTION shop.next_mail(member text) RETURNS TABLE (log_offset bigint, value jsonb)
+LANGUAGE sql SECURITY DEFINER SET search_path = ''
+AS $$ SELECT r.log_offset, r.value FROM topic.share_acquire('shop.orders_q', 'mailer', member, 1) r $$;
+ALTER FUNCTION shop.next_mail(text) OWNER TO shop_mail;
+```
+
+Warning: such a function must check for itself who may call it.
+
 ### Group names
 
 Each owner has its own names, so two roles can each have a group `mailer`.
@@ -275,13 +311,14 @@ the group name: `shop_mail.mailer`. An owner that needs quotes as an SQL
 identifier is quoted in it: `"Shop-Mail".mailer`. A qualified name wins over
 a bare name that reads the same.
 
-The owner of a topic can name the group of any role in `share_requeue`.
+The owner of a topic can name the group of any role in `share_requeue` and
+`share_dead_delete`.
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `lock_duration` | 30 seconds | How long a member holds a record |
-| `delivery_limit` | 5 | Deliveries before a record becomes a dead letter |
-| `backoff` | 10 seconds | The wait before a released record is given again |
+| `lock_duration` | 30 seconds | How long a member holds a record. Change it with `topic.set_share_settings`. |
+| `delivery_limit` | 5 | Deliveries before a record becomes a dead letter. Change it with `topic.set_share_settings`. |
+| `backoff` | 10 seconds | The wait before a released record is given again. Change it with `topic.set_share_settings`. |
 | `max_in_flight` | 2,000 | Unfinished records on each band, from 1 to 10,000. Change it with `topic.set_share_max_in_flight(group, n)`. |
 | `max_hold` | 7 days | How long an unfinished record holds retention. NULL sets no limit of the group's own. The topic's `max_share_hold` applies too. Change it with `topic.set_share_max_hold(group, max_hold)`. |
 
@@ -375,12 +412,38 @@ on the queue table applies to therefore reads no dead letters.
 ```sql
 SELECT * FROM topic.share_dead WHERE group_name = 'mailer';
 SELECT topic.share_requeue('shop.orders_q', 'mailer', 1, 7);
+SELECT topic.share_dead_delete('shop.orders_q', 'mailer', 1, ARRAY[8, 9]);
 ```
 
 `share_requeue` publishes the record again, as a new record with the same key,
 value, headers and band, and removes the dead letter. Every group on the topic
 reads the new record. Only the owner of the topic can requeue. A dead letter
 whose row was already gone has no payload, and `share_requeue` refuses it.
+
+`share_dead_delete` deletes dead letters of one band, and returns how many it
+deleted. An offset with no dead letter is passed over, and so is a group that
+has none on the topic. Only the owner of the topic can delete them.
+
+A dead letter is kept for the topic's `retention`, counted from
+`archived_at`, the time it became one. After that the partition worker deletes
+it. It looks about every 10 seconds, and deletes at most 10,000 of each topic
+at a time, in transactions of 1,000. Copy the dead letters that you want to
+keep for longer.
+
+### Drop a topic
+
+`topic.drop_topic`, or a `DROP TABLE` of the queue table, removes in the same
+transaction everything that share groups and delayed publish keep for the topic:
+
+| Rows | After the drop |
+|---|---|
+| `topic.share_dead` | Deleted, for every group. Copy or requeue the ones you want to keep first. |
+| `topic.scheduled`, `topic.scheduled_failed` | Deleted. A delayed publish that was not due yet is never published. |
+| `topic.share_positions`, `topic.share_records` | Deleted, so no group is bound to the topic. A member that still holds a record cannot acknowledge it. |
+| `topic.share_groups` | Kept, with its settings and its state on other topics. Drop a group that you no longer need with `topic.drop_share_group`. |
+
+A topic made again with the same name starts empty, at offset 0, and an old
+group binds to it like a new one.
 
 ### Delayed publish
 
@@ -488,5 +551,6 @@ same bytes.
 | `topic.describe_configs(topic)` | The Kafka configs of a topic |
 | `topic.describe_group(group_name)` | The members of a group |
 | `topic.create_share_group`, `topic.share_acquire`, `topic.share_ack`, `topic.share_lag` | A job queue on a topic, see [Share groups](#share-groups) |
-| `topic.set_share_max_in_flight`, `topic.set_share_max_hold`, `topic.unbind_share_group`, `topic.drop_share_group` | Manage a share group |
+| `topic.set_share_settings`, `topic.set_share_max_in_flight`, `topic.set_share_max_hold`, `topic.unbind_share_group`, `topic.drop_share_group` | Manage a share group |
+| `topic.share_requeue`, `topic.share_dead_delete` | Send dead letters again, or delete them |
 | `topic.health()` and the monitoring views | See [Operate](operations.md) |

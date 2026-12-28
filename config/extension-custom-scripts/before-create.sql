@@ -18,7 +18,7 @@ begin
     return;
   end if;
 
-  if not exists (select from pg_extension where extname = 'pg_tle') then
+  if not exists (select from pg_catalog.pg_extension where extname = 'pg_tle') then
     return;
   end if;
 
@@ -43,25 +43,25 @@ begin
   for _r in (
     with recursive available_extensions(name, default_version) as (
       select name, default_version
-      from pg_available_extensions
+      from pg_catalog.pg_available_extensions
       union
       select name, default_version
       from pgtle.available_extensions()
     )
     , available_extension_versions(name, version, requires) as (
       select name, version, requires
-      from pg_available_extension_versions
+      from pg_catalog.pg_available_extension_versions
       union
       select name, version, requires
       from pgtle.available_extension_versions()
     )
     , all_dependencies(name, dependency) as (
-      select e.name, unnest(ev.requires) as dependency
+      select e.name, pg_catalog.unnest(ev.requires) as dependency
       from available_extensions e
       join available_extension_versions ev on ev.name = e.name and ev.version = e.default_version
     )
     , dependencies(name) AS (
-        select unnest(requires)
+        select pg_catalog.unnest(requires)
         from available_extension_versions
         where name = _extname and version = _extversion
         union
@@ -73,12 +73,12 @@ begin
     from dependencies
     intersect
     select name
-    from regexp_split_to_table(current_setting('pg_guard.privileged_extensions', true), '\s*,\s*') as t(name)
+    from pg_catalog.regexp_split_to_table(pg_catalog.current_setting('pg_guard.privileged_extensions', true), '\s*,\s*') as t(name)
   ) loop
     if _extschema is null then
-      execute(format('create extension if not exists %I cascade', _r.name));
+      execute(pg_catalog.format('create extension if not exists %I cascade', _r.name));
     else
-      execute(format('create extension if not exists %I schema %I cascade', _r.name, _extschema));
+      execute(pg_catalog.format('create extension if not exists %I schema %I cascade', _r.name, _extschema));
     end if;
   end loop;
 end $$;

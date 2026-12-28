@@ -328,6 +328,8 @@ pub(crate) fn drain(
 /// What a stamper keeps between the ticks of its mover.
 #[derive(Default)]
 pub(crate) struct Mover {
+    /// When to look for due topics again after an error, as `guarded` tells the log.
+    list_after: Option<Instant>,
     retry_after: HashMap<Topic, Instant>,
     last: Option<Topic>,
 }
@@ -337,8 +339,13 @@ impl Mover {
     /// transaction of its own, so a failing one never aborts stamping. Returns the topics that got
     /// rows.
     pub(crate) fn tick(&mut self, worker: &str, filter: &str) -> Vec<Topic> {
-        let mut due = guarded(worker, || in_transaction(|| due_topics(filter))).unwrap_or_default();
         let now = Instant::now();
+        if self.list_after.is_some_and(|at| now < at) {
+            return Vec::new();
+        }
+        let listed = guarded(worker, || in_transaction(|| due_topics(filter)));
+        self.list_after = listed.is_none().then(|| now + Duration::from_secs(1));
+        let mut due = listed.unwrap_or_default();
         self.retry_after.retain(|_, at| now < *at);
         due.retain(|topic| !self.retry_after.contains_key(topic));
         let retry_after = &mut self.retry_after;
@@ -367,7 +374,7 @@ fn move_topic(topic: &Topic, limit: i32) -> spi::Result<i32> {
 
 #[cfg(any(test, feature = "pg_test"))]
 #[pg_schema]
-mod tests {
+pub(crate) mod tests {
     use crate::tests::{error_of, one, tenant};
     use pgrx::prelude::*;
 
@@ -405,7 +412,7 @@ mod tests {
             .unwrap();
     }
 
-    fn rows(table: &str) -> i64 {
+    pub(crate) fn rows(table: &str) -> i64 {
         one::<i64>(&format!("SELECT count(*) FROM topic.{table}")).unwrap()
     }
 
@@ -753,31 +760,52 @@ mod tests {
         assert!(held.is_some_and(|e| e.contains("GROUP_AUTHORIZATION_FAILED")));
     }
 
-    #[pg_test]
-    fn drop_topic_removes_share_state() {
+    /// `drop` removes the topic `sh_q`. What share groups and delayed publish kept for it goes in the
+    /// same transaction. The group stays, and starts again on a new topic of that name.
+    fn assert_drop_removes_share_state(drop: &str) {
         queue("sh_q", 2, 6);
         acquire("sh_q", "a", 6);
         ack("sh_q", "a", r#"[{"band":0,"offset":0,"kind":"reject"}]"#);
         Spi::run(
-            "SELECT topic.publish('public.sh_q', '{}', not_before => now() + interval '1 hour')",
+            "SELECT topic.publish('public.sh_q', '{}', not_before => now() + interval '1 hour');
+             INSERT INTO topic.scheduled_failed (id, schema_name, topic, band, not_before, published_by, error)
+             SELECT id, schema_name, topic, band, not_before, published_by, 'x' FROM topic.scheduled",
         )
         .unwrap();
-        assert!(rows("share_positions") > 0 && rows("share_dead") == 1 && rows("scheduled") == 1);
-        Spi::run("SELECT topic.drop_topic('public.sh_q')").unwrap();
-        assert_eq!(
+        let state = || {
             [
                 rows("share_positions"),
                 rows("share_records"),
                 rows("share_dead"),
                 rows("scheduled"),
-                rows("share_groups")
-            ],
-            [0, 0, 0, 0, 1]
-        );
+                rows("scheduled_failed"),
+                rows("share_groups"),
+            ]
+        };
+        assert_eq!(state(), [2, 5, 1, 1, 1, 1]);
+        Spi::run(drop).unwrap();
+        assert_eq!(state(), [0, 0, 0, 0, 0, 1]);
+        Spi::run(
+            "SELECT topic.create_topic('public.sh_q', 1);
+             SELECT topic.publish('public.sh_q', '{}');
+             SELECT topic.stamp_topic('public', 'sh_q')",
+        )
+        .unwrap();
+        assert_eq!(acquire("sh_q", "a", 6), ["0:0:1"]);
+    }
+
+    #[pg_test]
+    fn drop_topic_removes_share_state() {
+        assert_drop_removes_share_state("SELECT topic.drop_topic('public.sh_q')");
+    }
+
+    #[pg_test]
+    fn drop_table_removes_share_state() {
+        assert_drop_removes_share_state("DROP TABLE public.sh_q");
     }
 
     /// A tenant `pgt_g` with a one band topic, the group `jobs` and `records` stamped records.
-    fn tenant_queue(records: i32) {
+    pub(crate) fn tenant_queue(records: i32) {
         tenant("pgt_g");
         Spi::run(&format!(
             "SET LOCAL ROLE pgt_g;
@@ -1024,7 +1052,7 @@ mod tests {
 
     /// The topic `sh_q` with a partition of 3 records that is 10 minutes past a 1 minute retention,
     /// and the group `name` with one record acquired, one given back and one not yet taken.
-    fn held(name: &str) {
+    pub(crate) fn held(name: &str) {
         held_as("current_user", name);
     }
 
@@ -1058,7 +1086,7 @@ mod tests {
         .unwrap();
     }
 
-    fn retention() -> Option<String> {
+    pub(crate) fn retention() -> Option<String> {
         Spi::run("UPDATE topic.topic_config SET retention_hold_until = NULL").unwrap();
         one::<String>("SELECT topic.retention_next('public', 'sh_q')")
     }
@@ -1528,7 +1556,7 @@ mod tests {
 
     /// `tenant_queue`, the role `pgt_g_jobs`, which may consume the topic, owns no topic and owns the
     /// group `mail`, and its member `pgt_g_w`.
-    fn consumer_group(records: i32) {
+    pub(crate) fn consumer_group(records: i32) {
         tenant_queue(records);
         Spi::run(
             "CREATE ROLE pgt_g_jobs; CREATE ROLE pgt_g_w; GRANT pgt_g_jobs TO pgt_g_w;
@@ -1543,15 +1571,20 @@ mod tests {
         .unwrap();
     }
 
-    fn run_as(role: &str, sql: &str) {
+    pub(crate) fn run_as(role: &str, sql: &str) {
         Spi::run(&format!("SET LOCAL ROLE {role}; {sql}; RESET ROLE")).unwrap();
     }
 
-    fn count_as(role: &str, sql: &str) -> Option<i64> {
+    /// The first column of `sql` run as `role`.
+    pub(crate) fn one_as<T: FromDatum + IntoDatum>(role: &str, sql: &str) -> Option<T> {
         Spi::run(&format!("SET LOCAL ROLE {role}")).unwrap();
-        let n = one::<i64>(sql);
+        let got = one::<T>(sql);
         Spi::run("RESET ROLE").unwrap();
-        n
+        got
+    }
+
+    fn count_as(role: &str, sql: &str) -> Option<i64> {
+        one_as(role, sql)
     }
 
     fn taken(group: &str) -> String {
@@ -1573,7 +1606,7 @@ mod tests {
         .unwrap();
     }
 
-    fn record_states() -> Option<String> {
+    pub(crate) fn record_states() -> Option<String> {
         one::<String>(
             "SELECT string_agg(log_offset || ':' || state || ':' || delivery_count, ',' ORDER BY log_offset)
              FROM topic.share_records",
