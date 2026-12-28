@@ -2735,7 +2735,7 @@ pub extern "C-unwind" fn pg_keyspace_worker_main(arg: pg_sys::Datum) {
     // Connect SPI (always): needed to create/read the schema, run the
     // security self-check, load RESP AUTH credentials, and recover from tables.
     let dbname = ks_database();
-    BackgroundWorker::connect_worker_to_spi(Some(&dbname), None);
+    connect_worker_spi(&dbname);
 
     // The extension owns the supacache schema; only touch it once CREATE EXTENSION
     // has run (see extension_installed). Without it there is no SQL surface and no
@@ -3040,7 +3040,7 @@ pub extern "C-unwind" fn pg_keyspace_persist_main(arg: pg_sys::Datum) {
     BackgroundWorker::attach_signal_handlers(SignalWakeFlags::SIGTERM | SignalWakeFlags::SIGHUP);
     let idx = unsafe { i32::from_datum(arg, false) }.unwrap_or(0).max(0) as usize;
     let dbname = ks_database();
-    BackgroundWorker::connect_worker_to_spi(Some(&dbname), None);
+    connect_worker_spi(&dbname);
     // The RESP worker owns schema creation (once the extension is installed); all
     // persist workers wait for it. If the tables never appear (no CREATE EXTENSION),
     // exit cleanly and let the restart timer re-check, rather than erroring.
@@ -3444,6 +3444,21 @@ Run ALTER EXTENSION pg_keyspace UPDATE by hand to see the full error.', SQLERRM,
 /// `bench/check_spi_get_one.sh` enforces in CI.
 fn get_one_ro<T: FromDatum + IntoDatum>(sql: &str) -> Result<Option<T>, pgrx::spi::Error> {
     Spi::connect(|client| client.select(sql, Some(1), &[])?.first().get_one::<T>())
+}
+
+/// Connect a background worker's SPI session with a fixed search order.
+///
+/// Every worker connects through here. Two rules follow for the SQL a worker
+/// runs: an object outside pg_catalog is named with its schema, and so is an
+/// operator on a user's column (see `eq_operator`). A worker that cannot set the
+/// order does not run.
+fn connect_worker_spi(db: &str) {
+    use std::panic::AssertUnwindSafe;
+    BackgroundWorker::connect_worker_to_spi(Some(db), None);
+    BackgroundWorker::transaction(AssertUnwindSafe(|| {
+        Spi::run("SET search_path = pg_catalog, pg_temp")
+            .expect("pg_keyspace: could not set the worker's search order");
+    }));
 }
 
 /// `get_one_ro` for a statement with parameters.
@@ -4459,7 +4474,7 @@ fn resp_cmd(parts: &[&[u8]]) -> Vec<u8> {
 pub extern "C-unwind" fn pg_keyspace_relay_main(_arg: pg_sys::Datum) {
     BackgroundWorker::attach_signal_handlers(SignalWakeFlags::SIGTERM | SignalWakeFlags::SIGHUP);
     let dbname = ks_database();
-    BackgroundWorker::connect_worker_to_spi(Some(&dbname), None);
+    connect_worker_spi(&dbname);
 
     let patterns = relay_patterns();
     log!(
@@ -4782,15 +4797,27 @@ fn relay_install_fanout(dbname: &str, warned_dblink: &mut bool) -> bool {
         }
         Spi::run(
             "CREATE OR REPLACE FUNCTION supacache.relay_fanout(ch text, payload bytea) \
-             RETURNS bigint LANGUAGE plpgsql AS $ks_relay$ \
-             DECLARE p record; total bigint := 0; n bigint; \
+             RETURNS bigint LANGUAGE plpgsql \
+             SET search_path = pg_catalog, pg_temp AS $ks_relay$ \
+             DECLARE p record; total bigint := 0; n bigint; dblink_schema text; \
              BEGIN \
+               SELECT ns.nspname INTO dblink_schema \
+                 FROM pg_extension e JOIN pg_namespace ns ON ns.oid = e.extnamespace \
+                 WHERE e.extname = 'dblink'; \
                BEGIN \
                  FOR p IN SELECT conninfo FROM supacache.peer WHERE enabled LOOP \
                    BEGIN \
-                     SELECT t.n INTO n FROM dblink(p.conninfo || ' connect_timeout=2', \
-                       format('SELECT supacache.publish_relayed(%L, decode(%L, ''hex''))', \
-                              ch, encode(payload, 'hex'))) AS t(n bigint); \
+                     IF dblink_schema IS NULL THEN \
+                       RAISE EXCEPTION 'the dblink extension is not installed' \
+                         USING ERRCODE = 'undefined_function'; \
+                     END IF; \
+                     EXECUTE format( \
+                         'SELECT t.n FROM %I.dblink($1 || '' connect_timeout=2'', $2) AS t(n bigint)', \
+                         dblink_schema) \
+                       INTO n \
+                       USING p.conninfo, \
+                             format('SELECT supacache.publish_relayed(%L, pg_catalog.decode(%L, ''hex''))', \
+                                    ch, encode(payload, 'hex')); \
                      total := total + coalesce(n, 0); \
                    EXCEPTION WHEN OTHERS THEN \
                      IF coalesce(current_setting('ks_relay.warned_at', true), '0')::bigint \
@@ -4855,7 +4882,7 @@ fn relay_to_peers(channel: &[u8], payload: &[u8]) -> Result<u64, ()> {
 pub extern "C-unwind" fn pg_keyspace_expiry_main(_arg: pg_sys::Datum) {
     BackgroundWorker::attach_signal_handlers(SignalWakeFlags::SIGTERM | SignalWakeFlags::SIGHUP);
     let dbname = ks_database();
-    BackgroundWorker::connect_worker_to_spi(Some(&dbname), None);
+    connect_worker_spi(&dbname);
     let mut ready = false;
     for _ in 0..100 {
         if pg_table_ready() {
@@ -6122,7 +6149,7 @@ pub extern "C-unwind" fn pg_keyspace_invalidation_main(arg: pg_sys::Datum) {
         .as_ref()
         .map(|(_, n)| n.clone())
         .unwrap_or_else(|| fallback.clone());
-    BackgroundWorker::connect_worker_to_spi(Some(&dbname), None);
+    connect_worker_spi(&dbname);
 
     // Now that there is a connection, this database's own oid is authoritative
     // -- and for the fallback path it is the only way to learn it.
@@ -7313,11 +7340,13 @@ struct RegMeta {
     cols: Vec<String>,
     /// SQL-castable type name per column, positionally matching `cols`.
     typenames: Vec<String>,
+    /// Equality operator per column, positionally matching `cols`.
+    eq_ops: Vec<String>,
     rel_q: String,
 }
 
 impl RegMeta {
-    /// `c1 = $1::t1 AND c2 = $2::t2 ...`
+    /// `c1 OPERATOR(s1.=) $1::t1 AND c2 OPERATOR(s2.=) $2::t2 ...`
     ///
     /// Every part binds as text and casts in SQL, which is what lets one code
     /// path serve the decode worker (which only ever has canonical text), the
@@ -7326,9 +7355,9 @@ impl RegMeta {
     fn where_sql(&self) -> String {
         self.cols
             .iter()
-            .zip(self.typenames.iter())
+            .zip(self.typenames.iter().zip(self.eq_ops.iter()))
             .enumerate()
-            .map(|(i, (c, t))| format!("{} = ${}::{}", quote_ident(c), i + 1, t))
+            .map(|(i, (c, (t, eq)))| format!("{} {} ${}::{}", quote_ident(c), eq, i + 1, t))
             .collect::<Vec<_>>()
             .join(" AND ")
     }
@@ -7346,6 +7375,32 @@ fn reg_attnums(relid: u32) -> Option<Vec<i16>> {
                 .collect(),
         ),
         _ => None,
+    }
+}
+
+/// The equality operator of `typid`, written so that it resolves whatever the
+/// session's search order is.
+///
+/// A key column can have a type an extension installed in `public` (citext,
+/// ltree). A bare `=` finds that type's operator only when `public` is on the
+/// search order, and a worker's is fixed. This is the operator of the type's
+/// default btree operator class, which is the one the primary key index uses.
+unsafe fn eq_operator(typid: pg_sys::Oid) -> String {
+    let entry = pg_sys::lookup_type_cache(typid, pg_sys::TYPECACHE_EQ_OPR as i32);
+    if entry.is_null() || (*entry).eq_opr == pg_sys::InvalidOid {
+        return "=".to_string();
+    }
+    let mut names: *mut pg_sys::List = std::ptr::null_mut();
+    let mut args: *mut pg_sys::List = std::ptr::null_mut();
+    pg_sys::format_operator_parts((*entry).eq_opr, &mut names, &mut args, true);
+    let parts = pgrx::PgList::<std::ffi::c_char>::from_pg(names);
+    match (parts.get_ptr(0), parts.get_ptr(1)) {
+        (Some(schema), Some(name)) => format!(
+            "OPERATOR({}.{})",
+            quote_ident(&CStr::from_ptr(schema).to_string_lossy()),
+            CStr::from_ptr(name).to_string_lossy()
+        ),
+        _ => "=".to_string(),
     }
 }
 
@@ -7367,6 +7422,7 @@ unsafe fn rowcache_meta_for_attnums(relid: pg_sys::Oid, attnums: &[i16]) -> Opti
     }
     let mut cols = Vec::with_capacity(attnums.len());
     let mut typenames = Vec::with_capacity(attnums.len());
+    let mut eq_ops = Vec::with_capacity(attnums.len());
     for &attnum in attnums {
         let attname = pg_sys::get_attname(relid, attnum, false);
         if attname.is_null() {
@@ -7380,6 +7436,7 @@ unsafe fn rowcache_meta_for_attnums(relid: pg_sys::Oid, attnums: &[i16]) -> Opti
         let tn = pg_sys::format_type_be(coltypid);
         typenames.push(CStr::from_ptr(tn).to_string_lossy().into_owned());
         pg_sys::pfree(tn as *mut c_void);
+        eq_ops.push(eq_operator(coltypid));
     }
     let rel_q = get_one_ro_args::<String>(
         "SELECT $1::regclass::text",
@@ -7390,6 +7447,7 @@ unsafe fn rowcache_meta_for_attnums(relid: pg_sys::Oid, attnums: &[i16]) -> Opti
     Some(RegMeta {
         cols,
         typenames,
+        eq_ops,
         rel_q,
     })
 }
