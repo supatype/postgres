@@ -1,5 +1,12 @@
 # Changelog
 
+## [20.7.1](https://github.com/supatype/postgres/compare/v20.7.0...v20.7.1) (2026-12-28)
+
+
+### Bug Fixes
+
+* **queues:** let Studio's SQL editor read the queues ([#261](https://github.com/supatype/postgres/issues/261)) ([3479785](https://github.com/supatype/postgres/commit/3479785473bedd1d91768ce9ea74bd83cde35e3a))
+
 ## [20.7.0](https://github.com/supatype/postgres/compare/v20.6.2...v20.7.0) (2026-12-28)
 
 
