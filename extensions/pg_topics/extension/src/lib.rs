@@ -20,6 +20,7 @@ mod listener;
 mod retention;
 mod share;
 mod stamper;
+mod standby;
 mod sync;
 mod upgrade;
 
@@ -44,6 +45,7 @@ static TLS_USE_POSTGRES_CERT: GucSetting<bool> = GucSetting::<bool>::new(false);
 static SCHEDULED_BATCH_PER_TOPIC: GucSetting<i32> = GucSetting::<i32>::new(500);
 static SCHEDULED_BATCH_TOTAL: GucSetting<i32> = GucSetting::<i32>::new(2000);
 static SCHEDULED_DUE_LIMIT: GucSetting<i32> = GucSetting::<i32>::new(10_000);
+static STANDBY_RESTART_AFTER: GucSetting<i32> = GucSetting::<i32>::new(0);
 
 /// The most due delayed publishes one tick of a stamper moves, for one topic and for all.
 fn scheduled_batches() -> (i32, i32) {
@@ -596,6 +598,17 @@ pub extern "C-unwind" fn _PG_init() {
         GucContext::Suset,
         GucFlags::default(),
     );
+    GucRegistry::define_int_guc(
+        c"pg_topics.standby_restart_after",
+        c"A standby cut off from its primary for this long stops its server when the primary answers again.",
+        c"0 turns this off. Whatever runs the server must start it again.",
+        &STANDBY_RESTART_AFTER,
+        0,
+        86_400,
+        GucContext::Postmaster,
+        GucFlags::UNIT_S,
+    );
+    standby::register();
     let list = DATABASES
         .get()
         .map(|list| list.to_string_lossy().into_owned())
