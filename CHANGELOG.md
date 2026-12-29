@@ -1,5 +1,22 @@
 # Changelog
 
+## [20.8.0](https://github.com/supatype/postgres/compare/v20.7.1...v20.8.0) (2026-12-29)
+
+
+### Features
+
+* **pg_topics:** restart a standby that was cut off from its primary ([#264](https://github.com/supatype/postgres/issues/264)) ([0d0395c](https://github.com/supatype/postgres/commit/0d0395c61c2e0480d11e4669906a79c259b20533))
+
+
+### Bug Fixes
+
+* **pg_topics:** let the server stop while a worker waits for a lost standby ([#263](https://github.com/supatype/postgres/issues/263)) ([92b6dde](https://github.com/supatype/postgres/commit/92b6dde134c8932e6495bc1cc018034716186bcf))
+
+
+### Performance Improvements
+
+* **supatype_mask:** read a rule on another table once per query, not once per row ([#265](https://github.com/supatype/postgres/issues/265)) ([0bd8c67](https://github.com/supatype/postgres/commit/0bd8c675f78537a30d29458c910e00c6bf16d2f9))
+
 ## [20.7.1](https://github.com/supatype/postgres/compare/v20.7.0...v20.7.1) (2026-12-28)
 
 
