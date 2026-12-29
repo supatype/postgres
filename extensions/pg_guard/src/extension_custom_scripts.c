@@ -82,6 +82,22 @@ static void run_custom_script(const char *filename, const char *extname,
   running_custom_script = false;
 }
 
+// A per-extension custom script lives in a directory named after the extension,
+// so the extension name becomes a path component. Reject a name that could climb
+// out of the scripts directory before it is ever placed in a path: a real
+// extension name is a bare identifier and never needs a path separator or a
+// parent-directory reference.
+static void reject_unsafe_extname(const char *extname) {
+  if (extname == NULL) {
+    return;
+  }
+  if (strchr(extname, '/') != NULL || strchr(extname, '\\') != NULL ||
+      strstr(extname, "..") != NULL) {
+    ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                    errmsg("invalid extension name: \"%s\"", extname)));
+  }
+}
+
 void run_global_before_create_script(
     char *extname, List *options,
     const char *privileged_extensions_custom_scripts_path) {
@@ -139,6 +155,7 @@ void run_ext_before_create_script(
     }
   }
 
+  reject_unsafe_extname(extname);
   snprintf(filename, MAXPGPATH, "%s/%s/before-create.sql",
            privileged_extensions_custom_scripts_path, extname);
   run_custom_script(filename, extname, extschema, extversion, extcascade);
@@ -171,6 +188,7 @@ void run_ext_after_create_script(
     }
   }
 
+  reject_unsafe_extname(extname);
   snprintf(filename, MAXPGPATH, "%s/%s/after-create.sql",
            privileged_extensions_custom_scripts_path, extname);
   run_custom_script(filename, extname, extschema, extversion, extcascade);
