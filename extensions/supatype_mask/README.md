@@ -102,7 +102,8 @@ would pay for every team there is. So a statement is planned with calls first. O
 the planner puts above a small cost is planned again with companions, and the cheaper plan
 runs. The planner cannot see what a helper costs, so that is added from the size of the tables
 the helper reads. That size comes from the table's file, as the planner's own does, so a table
-never analyzed is weighed like any other. A view counts as too large.
+never analyzed is weighed like any other. A view
+counts as too large, and so does a table that is locked or in a schema the caller may not use.
 
 `<hash>` is the first 32 hex digits of the SHA-256 of the predicate's body (`prosrc`), so a
 predicate edited by hand no longer has a companion. The predicate in the label stays the
@@ -110,8 +111,8 @@ authority, and it is called whenever the companion may not be used: when it is m
 another owner, may not be executed by the caller, is `SECURITY DEFINER`, has a `SET` clause, is
 not `STABLE`, holds a volatile function, or reads a relation itself (row-level security would not
 be added to it). It is also called when it could not be replaced without losing something: a
-`SECURITY DEFINER`, a `SET` other than `supatype.in_rule = 'on'`, or a caller who may not
-execute it. A query that groups calls the predicate too, because the planner matches
+`SECURITY DEFINER`, a `SET` other than `supatype.in_rule = 'on'`, that `SET` when a helper does
+not carry it as well, or a caller who may not execute it. A query that groups calls the predicate too, because the planner matches
 grouped expressions by comparing them and would not match two copies of a sub-select.
 
 ## Install

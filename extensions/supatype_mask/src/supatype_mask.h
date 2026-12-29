@@ -130,6 +130,7 @@ extern MaskExpansion supatype_mask_expand_functions(Query *query, ParamListInfo 
 typedef struct MaskPredicates {
   bool   inline_companions; // in: read companions into the query (mask_inline.c)
   bool   has_companion;     // out: some predicate has one that may be used
+  double budget;            // in: the helper cost past which reading more is pointless
   double helper_cost;       // out: what running the inlined companions' helpers costs
   List  *depends_on;        // out: PlanInvalItems for the functions read into the query
 } MaskPredicates;

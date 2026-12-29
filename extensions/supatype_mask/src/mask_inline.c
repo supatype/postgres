@@ -18,6 +18,7 @@
 
 #include <access/htup_details.h>
 #include <access/relation.h>
+#include <access/transam.h>
 #include <catalog/pg_language.h>
 #include <catalog/pg_namespace.h>
 #include <common/cryptohash.h>
@@ -27,6 +28,7 @@
 #include <optimizer/plancat.h>
 #include <parser/analyze.h>
 #include <parser/parse_node.h>
+#include <storage/lmgr.h>
 #include <tcop/tcopprot.h>
 #include <utils/array.h>
 #include <utils/float.h>
@@ -74,28 +76,69 @@ function_body(HeapTuple proc) {
       SysCacheGetAttrNotNull(PROCOID, proc, Anum_pg_proc_prosrc));
 }
 
+/// The settings a function carries, as `name=value` texts.
+static int
+function_settings(HeapTuple proc, Datum **settings) {
+  bool  isnull;
+  int   count;
+  Datum config = SysCacheGetAttr(PROCOID, proc, Anum_pg_proc_proconfig, &isnull);
+
+  if (isnull) return 0;
+  deconstruct_array_builtin(DatumGetArrayTypeP(config), TEXTOID, settings, NULL, &count);
+  return count;
+}
+
+/// Whether the function carries the engine's mark that a rule is being read.
+static bool
+is_marked_in_rule(HeapTuple proc) {
+  Datum *settings;
+  int    count = function_settings(proc, &settings);
+
+  while (count-- > 0)
+    if (strcmp(TextDatumGetCString(settings[count]), IN_RULE_SETTING) == 0) return true;
+
+  return false;
+}
+
 /// Whether the predicate may be replaced by an expression at all. In the query a SECURITY
 /// DEFINER or a SET of its own would be lost, as would the refusal of a caller who may not
 /// execute it. The one SET allowed is the engine's mark that a rule is being read, which the
-/// companion's helpers carry themselves.
+/// companion's helpers have to carry themselves (`drops_rule_mark_walker`).
 static bool
 predicate_is_replaceable(HeapTuple predicate) {
   Form_pg_proc proc = (Form_pg_proc) GETSTRUCT(predicate);
-  bool         isnull;
-  Datum        config =
-      SysCacheGetAttr(PROCOID, predicate, Anum_pg_proc_proconfig, &isnull);
   Datum       *settings;
-  int          nsettings;
+  int          count;
 
   if (proc->prosecdef || proc->pronargs != 1 ||
       object_aclcheck(ProcedureRelationId, proc->oid, GetUserId(), ACL_EXECUTE) !=
           ACLCHECK_OK)
     return false;
-  if (isnull) return true;
 
-  deconstruct_array_builtin(DatumGetArrayTypeP(config), TEXTOID, &settings, NULL,
-                            &nsettings);
-  return nsettings == 1 && strcmp(TextDatumGetCString(settings[0]), IN_RULE_SETTING) == 0;
+  count = function_settings(predicate, &settings);
+  return count == 0 || (count == 1 && is_marked_in_rule(predicate));
+}
+
+/// Finds a set-returning helper that does not carry the engine's mark. The predicate set it for
+/// everything it called, so a helper without it would be answered by the policies a rule stands
+/// aside from, and more rows could count. Postgres's own functions read no table.
+static bool
+drops_rule_mark_walker(Node *node, void *context) {
+  if (node == NULL) return false;
+  if (IsA(node, Query))
+    return query_tree_walker((Query *) node, drops_rule_mark_walker, context, 0);
+
+  if (IsA(node, FuncExpr) && ((FuncExpr *) node)->funcretset &&
+      ((FuncExpr *) node)->funcid >= FirstNormalObjectId) {
+    HeapTuple proc =
+        SearchSysCache1(PROCOID, ObjectIdGetDatum(((FuncExpr *) node)->funcid));
+    bool      dropped = !HeapTupleIsValid(proc) || !is_marked_in_rule(proc);
+
+    if (HeapTupleIsValid(proc)) ReleaseSysCache(proc);
+    if (dropped) return true;
+  }
+
+  return expression_tree_walker(node, drops_rule_mark_walker, context);
 }
 
 /// Whether the companion may stand in for the predicate.
@@ -237,29 +280,44 @@ row_for_param_mutator(Node *node, void *context) {
   return expression_tree_mutator(node, row_for_param_mutator, context);
 }
 
-/// How many rows the named table holds, or infinity when nothing says: it is a view or does
-/// not resolve here.
+/// How many rows the named table holds, or infinity when nothing says: it is not a plain table
+/// or a materialized view, or it cannot be looked at here and now.
 ///
 /// Asked as the planner asks, from the size of the table's file and how full its pages were
 /// when last counted. The count in the catalog alone would not do: autovacuum counts a table
 /// only after some 50 changes, so a small lookup table may never have one.
+///
+/// Only a price depends on this, so nothing here may fail or hold up the statement: not a
+/// schema the caller may not use, which a helper of its owner's rights may read, and not a
+/// migration holding the table.
 static double
 table_rows(const RangeVar *name) {
-  Oid         relid = RangeVarGetRelid(name, AccessShareLock, true);
-  Relation    rel;
-  double      rows = -1;
+  double      rows = get_float8_infinity();
   double      visible;
   BlockNumber pages;
+  Relation    rel;
+  Oid         relid;
 
-  if (!OidIsValid(relid)) return get_float8_infinity();
+  if (name->schemaname != NULL) {
+    Oid schema = get_namespace_oid(name->schemaname, true);
 
-  rel = relation_open(relid, NoLock);
-  if (rel->rd_rel->relkind != RELKIND_VIEW)
-    estimate_rel_size(rel, NULL, &pages, &rows, &visible);
-  relation_close(rel, AccessShareLock);
+    if (!OidIsValid(schema) || object_aclcheck(NamespaceRelationId, schema, GetUserId(),
+                                               ACL_USAGE) != ACLCHECK_OK)
+      return rows;
+  }
 
-  // Still not known: a partitioned or foreign table never analyzed.
-  return rows < 0 ? get_float8_infinity() : rows;
+  relid = RangeVarGetRelid(name, NoLock, true);
+  if (!OidIsValid(relid) || !ConditionalLockRelationOid(relid, AccessShareLock)) return rows;
+
+  rel = try_relation_open(relid, NoLock);
+  if (rel != NULL) {
+    if (RELKIND_HAS_TABLE_AM(rel->rd_rel->relkind))
+      estimate_rel_size(rel, NULL, &pages, &rows, &visible);
+    relation_close(rel, NoLock);
+  }
+  UnlockRelationOid(relid, AccessShareLock);
+
+  return rows;
 }
 
 /// Adds up the rows of the tables a helper's body names.
@@ -275,28 +333,32 @@ table_rows_walker(Node *node, void *context) {
   return raw_expression_tree_walker(node, table_rows_walker, context);
 }
 
+/// The rows of every table a helper reads, or infinity for one whose body cannot be read.
+static double
+helper_rows(Oid funcid) {
+  HeapTuple proc = SearchSysCache1(PROCOID, ObjectIdGetDatum(funcid));
+  char     *body = HeapTupleIsValid(proc) ? function_body(proc) : NULL;
+  double    rows = body == NULL ? get_float8_infinity() : 0;
+  ListCell *lc;
+
+  if (HeapTupleIsValid(proc)) ReleaseSysCache(proc);
+  if (body != NULL)
+    foreach (lc, pg_parse_query(body))
+      table_rows_walker(lfirst_node(RawStmt, lc)->stmt, &rows);
+
+  return rows;
+}
+
 /// Adds the cost of every set-returning helper the expression runs. Each reference to a
 /// masked column runs its own.
 static bool
 helper_cost_walker(Node *node, void *context) {
-  double *cost = (double *) context;
-
   if (node == NULL) return false;
-  if (IsA(node, Query)) return query_tree_walker((Query *) node, helper_cost_walker, context, 0);
+  if (IsA(node, Query))
+    return query_tree_walker((Query *) node, helper_cost_walker, context, 0);
 
-  if (IsA(node, FuncExpr) && ((FuncExpr *) node)->funcretset) {
-    HeapTuple proc =
-        SearchSysCache1(PROCOID, ObjectIdGetDatum(((FuncExpr *) node)->funcid));
-    char     *body = HeapTupleIsValid(proc) ? function_body(proc) : NULL;
-    double    rows = body == NULL ? get_float8_infinity() : 0;
-    ListCell *lc;
-
-    if (body != NULL)
-      foreach (lc, pg_parse_query(body))
-        table_rows_walker(lfirst_node(RawStmt, lc)->stmt, &rows);
-    if (HeapTupleIsValid(proc)) ReleaseSysCache(proc);
-    *cost += rows * HELPER_ROW_COST;
-  }
+  if (IsA(node, FuncExpr) && ((FuncExpr *) node)->funcretset)
+    *(double *) context += helper_rows(((FuncExpr *) node)->funcid) * HELPER_ROW_COST;
 
   return expression_tree_walker(node, helper_cost_walker, context);
 }
@@ -314,21 +376,32 @@ depend_on_function(MaskPredicates *predicates, Oid funcid) {
 }
 
 /// The predicate `funcid` over the row `row` as an expression, or NULL when it has to be
-/// called. When companions are not asked for, only notes that there is one.
+/// called. When companions are not asked for, only notes that there is one. Once the helpers
+/// cost more than the companions could save, the plan is lost and no more are read.
 Node *
 supatype_mask_inline_predicate(Oid funcid, const Var *row, MaskPredicates *predicates) {
-  HeapTuple   predicate = SearchSysCache1(PROCOID, ObjectIdGetDatum(funcid));
+  HeapTuple   predicate;
   HeapTuple   companion;
   Node       *expr = NULL;
   RowForParam ctx  = {row, 0};
 
+  if (predicates->inline_companions ? predicates->helper_cost >= predicates->budget
+                                    : predicates->has_companion)
+    return NULL;
+
+  predicate = SearchSysCache1(PROCOID, ObjectIdGetDatum(funcid));
   if (!HeapTupleIsValid(predicate)) return NULL;
   companion = find_companion(predicate);
-  ReleaseSysCache(predicate);
-  if (companion == NULL) return NULL;
+  if (companion == NULL) {
+    ReleaseSysCache(predicate);
+    return NULL;
+  }
 
   predicates->has_companion = true;
   if (predicates->inline_companions) expr = parse_companion(companion);
+  if (expr != NULL && is_marked_in_rule(predicate) && drops_rule_mark_walker(expr, NULL))
+    expr = NULL;
+  ReleaseSysCache(predicate);
   if (expr != NULL) {
     depend_on_function(predicates, funcid);
     depend_on_function(predicates, ((Form_pg_proc) GETSTRUCT(companion))->oid);

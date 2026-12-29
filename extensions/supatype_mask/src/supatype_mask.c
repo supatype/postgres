@@ -99,8 +99,9 @@ plan_masked(Query *parse, const char *query_string, int cursorOptions,
   budget  = by_call->planTree->total_cost;
   if (!called.has_companion || budget <= CHEAP_STATEMENT_COST) return by_call;
 
-  original = supatype_mask_rewrite(original, &inlined);
-  if (budget <= inlined.helper_cost + CHEAP_STATEMENT_COST) return by_call;
+  inlined.budget = budget - CHEAP_STATEMENT_COST;
+  original       = supatype_mask_rewrite(original, &inlined);
+  if (inlined.helper_cost >= inlined.budget) return by_call;
 
   by_companion = plan_next(original, query_string, cursorOptions, boundParams);
   if (by_companion->planTree->total_cost + inlined.helper_cost >= budget) return by_call;

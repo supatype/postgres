@@ -94,6 +94,9 @@ SELECT id, pay FROM staff UNION SELECT 0, 0 ORDER BY 1;
 SELECT DISTINCT pay FROM staff ORDER BY 1;
 SELECT id, rank() OVER (ORDER BY pay) FROM staff ORDER BY 1;
 
+-- Grouped above the masked read, in a query the planner pulls up.
+SELECT p, count(*) FROM (SELECT pay AS p FROM staff) q GROUP BY GROUPING SETS ((p), ()) ORDER BY 1, 2;
+
 -- An aggregate is refused for an unreadable row, and right for readable ones.
 SELECT sum(pay) FROM staff;
 SELECT sum(pay) FROM staff WHERE id = 1;
@@ -212,6 +215,9 @@ BEGIN
   RESET ROLE;
   RETURN decided;
 END $$;
+-- The mark reached the helper too, so a helper without it would be asked under other policies.
+SELECT how_with('SET supatype.in_rule = ''on''') AS marked_and_the_helper_not;
+ALTER FUNCTION _supatype.rule_set_teams() SET supatype.in_rule = 'on';
 SELECT how_with('SET supatype.in_rule = ''on''') AS marked_as_a_rule;
 SELECT how_with('SET search_path = ''public''') AS with_another_setting;
 SELECT how_with('RESET ALL') AS with_none;
@@ -271,6 +277,13 @@ SELECT from_fresh() AS from_a_table_grown_since;
 DROP TABLE fresh;
 CREATE VIEW fresh AS SELECT 1 AS id;
 SELECT from_fresh() AS from_a_view;
+-- A helper of its owner's rights may read a schema its caller may not use. Its price cannot be
+-- found then, and the statement goes on with calls.
+CREATE SCHEMA hidden;
+CREATE TABLE hidden.fresh (id int);
+CREATE OR REPLACE FUNCTION _supatype.rule_set_teams() RETURNS SETOF int
+  LANGUAGE sql STABLE SECURITY DEFINER SET search_path = '' AS $$ SELECT fresh.id FROM hidden.fresh $$;
+SELECT from_fresh() AS from_a_schema_out_of_reach;
 ROLLBACK;
 
 DROP TABLE staff, teams CASCADE;
