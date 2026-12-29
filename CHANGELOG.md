@@ -1,5 +1,12 @@
 # Changelog
 
+## [20.8.1](https://github.com/supatype/postgres/compare/v20.8.0...v20.8.1) (2026-12-29)
+
+
+### Bug Fixes
+
+* **db:** tidy input handling in admin SQL and extension-script helpers ([578d59b](https://github.com/supatype/postgres/commit/578d59bf28970deaaeb08b6fbc193f2fe1d5ebeb))
+
 ## [20.8.0](https://github.com/supatype/postgres/compare/v20.7.1...v20.8.0) (2026-12-29)
 
 
