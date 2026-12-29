@@ -1016,6 +1016,12 @@ jobs:
       - name: pg_topics keeps its events and offsets across a restart and a crash
         run: sh tests/pg-topics-durability/check.sh supatype-postgres:test pg_topics_durability
 
+      # A stamper's commit waits for the synchronous standby. With that standby gone, a fast shutdown
+      # waited for the stamper for good, so a failed-over primary never came back as the standby. The
+      # script names a standby that never connects, sees a stamper wait for it, then stops the server.
+      - name: The server stops while pg_topics waits for a standby that is gone
+        run: sh tests/pg-topics-shutdown/check.sh supatype-postgres:test pg_topics_shutdown
+
       # SUPATYPE_TOPICS_PORT with a certificate pair opens the Kafka listener. The Java client the
       # extension's client matrix tests produces and consumes over SASL_SSL as a role with its
       # password; a wrong password and a client without TLS are refused; loopback asks for a
