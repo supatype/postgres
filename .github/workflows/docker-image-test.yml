@@ -1022,6 +1022,12 @@ jobs:
       - name: The server stops while pg_topics waits for a standby that is gone
         run: sh tests/pg-topics-shutdown/check.sh supatype-postgres:test pg_topics_shutdown
 
+      # A standby that comes back after a cut can be promoted before it has caught up. With
+      # pg_topics.standby_restart_after it stops at the first contact, so that whatever starts it checks
+      # it first. The script cuts a real standby off for a short and a long time, and promotes it.
+      - name: A standby that was cut off stops when its primary answers again
+        run: sh tests/pg-topics-standby-restart/check.sh supatype-postgres:test pg_topics_standby
+
       # SUPATYPE_TOPICS_PORT with a certificate pair opens the Kafka listener. The Java client the
       # extension's client matrix tests produces and consumes over SASL_SSL as a role with its
       # password; a wrong password and a client without TLS are refused; loopback asks for a

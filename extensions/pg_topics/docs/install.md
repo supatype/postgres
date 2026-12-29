@@ -234,6 +234,8 @@ Warning: a `SECURITY DEFINER` function that calls a share group function used th
 
 Version 0.2.2 lets the server stop while a stamper or the sync worker waits for a synchronous standby that is gone. Before it, that wait held the whole shutdown until the standby came back. The SQL catalogue is unchanged. An install at 0.2.1 moves to it through the no-op upgrade script `pg_topics--0.2.1--0.2.2.sql`, which the stamper runs itself after the restart.
 
+It also adds `pg_topics.standby_restart_after`, which is off by default. See [A standby that was away](configuration.md#a-standby-that-was-away).
+
 ## Remove pg_topics
 
 Warning: removing the extension deletes every offset, consumer group and topic setting. Export any data that you need first.

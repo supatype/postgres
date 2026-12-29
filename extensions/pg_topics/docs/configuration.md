@@ -21,6 +21,7 @@ Only a superuser can change these settings.
 | `pg_topics.databases` | empty | Restart | A comma list of the databases that get the 5 workers. |
 | `pg_topics.auto_upgrade` | `on` | Reload | The stamper runs `ALTER EXTENSION pg_topics UPDATE` when a restart loads a newer build. See [Upgrade](install.md#upgrade-or-reinstall). |
 | `pg_topics.failover_is_fenced` | `off` | Reload | Your promise that the old primary is stopped before a standby takes over. pg_topics does not check it. A topic cannot use the `durable` or `replicated` tier while this is `off`. |
+| `pg_topics.standby_restart_after` | `0` | Restart | On a standby: seconds. A standby cut off from its primary for this long stops its server when the primary answers again. `0` turns this off. See [A standby that was away](#a-standby-that-was-away). |
 | `pg_topics.port` | `9092` | Listener restart | The TCP port of the Kafka listener. `0` means no listener. Set it per database with `ALTER DATABASE`. |
 | `pg_topics.advertised_host` | `localhost` | Listener restart | The host name that `Metadata` gives to Kafka clients. Clients reconnect to this name. |
 | `pg_topics.max_clients` | `100` | Listener restart | The most Kafka clients that one listener accepts at once. Allowed range: 1 to 100000. |
@@ -369,6 +370,18 @@ For failover:
 Kafka clients reconnect to the advertised host. Consumer groups rebalance.
 
 Warning: if the old primary still takes writes after the promotion, both nodes give out the same offsets to different records. pg_topics cannot repair this. The promoted node logs a `WARNING` that `stamped_by` changed, for example `topic.stamp_topic: shop.orders_q band 0 was stamped by 7412345678901234567/1, now by 7412345678901234567/2`. A normal promotion logs this too. The old primary logs nothing. To find the split point, compare the rows of the two nodes by `published_at`.
+
+### A standby that was away
+
+While a standby is away, the primary can carry on alone. What it confirms then is on the primary only. If the standby comes back and is promoted before it has caught up, those events are lost.
+
+A failover manager must keep such a standby out until it has caught up. Some managers check this only when a standby starts. CloudNativePG does so with a `streaming` startup probe. For such a manager, set `pg_topics.standby_restart_after` on both servers. The standby then stops its server when it reaches the primary again, and the manager checks it as it starts.
+
+- Set it below the time after which your manager drops a standby that does not answer. For CloudNativePG, `15` is a good value.
+- Set `wal_receiver_timeout` below it, so the standby sees a cut in time.
+- Something must start the server again. Without that, the standby stays down.
+- A primary that stays away never stops the standby, so it is there to be promoted.
+- The watcher uses one more of `max_worker_processes`.
 
 ## More than one database
 
