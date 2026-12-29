@@ -566,15 +566,56 @@ SELECT how('SELECT pay FROM staff') AS from_a_large_table;
 (1 row)
 
 ROLLBACK;
--- Nothing is known of a table never analyzed.
+-- A table never analyzed is judged by the size of its file, so a small lookup table is read once.
+CREATE FUNCTION from_fresh() RETURNS text LANGUAGE plpgsql AS $$
+DECLARE decided text;
+BEGIN
+  SET LOCAL ROLE mask_app;
+  decided := how('SELECT pay FROM staff');
+  RESET ROLE;
+  RETURN decided;
+END $$;
 BEGIN;
 CREATE TABLE fresh (id int);
+INSERT INTO fresh SELECT generate_series(1, 20);
 CREATE OR REPLACE FUNCTION _supatype.rule_set_teams() RETURNS SETOF int
   LANGUAGE sql STABLE SET search_path = '' AS $$ SELECT fresh.id FROM public.fresh $$;
-SET LOCAL ROLE mask_app;
-SELECT how('SELECT pay FROM staff') AS from_an_unknown_table;
- from_an_unknown_table 
------------------------
+SELECT from_fresh() AS from_a_small_table_never_analyzed;
+ from_a_small_table_never_analyzed 
+-----------------------------------
+ inlined
+(1 row)
+
+INSERT INTO fresh SELECT generate_series(21, 200000);
+SELECT reltuples FROM pg_class WHERE oid = 'fresh'::regclass;
+ reltuples 
+-----------
+        -1
+(1 row)
+
+SELECT from_fresh() AS from_a_large_table_never_analyzed;
+ from_a_large_table_never_analyzed 
+-----------------------------------
+ called
+(1 row)
+
+-- Counted while it was small, and grown since.
+TRUNCATE fresh;
+INSERT INTO fresh SELECT generate_series(1, 2000);
+ANALYZE fresh;
+INSERT INTO fresh SELECT generate_series(2001, 200000);
+SELECT from_fresh() AS from_a_table_grown_since;
+ from_a_table_grown_since 
+--------------------------
+ called
+(1 row)
+
+-- Nothing is known of a view.
+DROP TABLE fresh;
+CREATE VIEW fresh AS SELECT 1 AS id;
+SELECT from_fresh() AS from_a_view;
+ from_a_view 
+-------------
  called
 (1 row)
 
@@ -584,7 +625,7 @@ NOTICE:  drop cascades to 2 other objects
 DETAIL:  drop cascades to function can_read_staff__pay(staff)
 drop cascades to function _supatype.mask_inline_d1bf71e3fb19ec9b4a74dd6e75e9e887(staff)
 DROP PROCEDURE make_companion(text, text), drop_companion(), refused(text, text, text);
-DROP FUNCTION companion_of(regprocedure), how(text), how_with(text);
+DROP FUNCTION companion_of(regprocedure), how(text), how_with(text), from_fresh();
 DROP SCHEMA _supatype CASCADE;
 NOTICE:  drop cascades to function _supatype.rule_set_teams()
 DROP ROLE mask_app, mask_other;

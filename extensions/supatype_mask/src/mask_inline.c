@@ -17,12 +17,14 @@
 #include "supatype_mask.h"
 
 #include <access/htup_details.h>
+#include <access/relation.h>
 #include <catalog/pg_language.h>
 #include <catalog/pg_namespace.h>
 #include <common/cryptohash.h>
 #include <common/sha2.h>
 #include <executor/functions.h>
 #include <nodes/plannodes.h>
+#include <optimizer/plancat.h>
 #include <parser/analyze.h>
 #include <parser/parse_node.h>
 #include <tcop/tcopprot.h>
@@ -235,21 +237,29 @@ row_for_param_mutator(Node *node, void *context) {
   return expression_tree_mutator(node, row_for_param_mutator, context);
 }
 
-/// How many rows the named table holds, or infinity when nothing says: it is a view, was
-/// never analyzed, or does not resolve here.
+/// How many rows the named table holds, or infinity when nothing says: it is a view or does
+/// not resolve here.
+///
+/// Asked as the planner asks, from the size of the table's file and how full its pages were
+/// when last counted. The count in the catalog alone would not do: autovacuum counts a table
+/// only after some 50 changes, so a small lookup table may never have one.
 static double
 table_rows(const RangeVar *name) {
-  Oid       relid = RangeVarGetRelid(name, NoLock, true);
-  HeapTuple tuple = SearchSysCache1(RELOID, ObjectIdGetDatum(relid));
-  double    rows  = get_float8_infinity();
+  Oid         relid = RangeVarGetRelid(name, AccessShareLock, true);
+  Relation    rel;
+  double      rows = -1;
+  double      visible;
+  BlockNumber pages;
 
-  if (!HeapTupleIsValid(tuple)) return rows;
+  if (!OidIsValid(relid)) return get_float8_infinity();
 
-  Form_pg_class rel = (Form_pg_class) GETSTRUCT(tuple);
-  if (rel->relkind != RELKIND_VIEW && rel->reltuples >= 0) rows = rel->reltuples;
-  ReleaseSysCache(tuple);
+  rel = relation_open(relid, NoLock);
+  if (rel->rd_rel->relkind != RELKIND_VIEW)
+    estimate_rel_size(rel, NULL, &pages, &rows, &visible);
+  relation_close(rel, AccessShareLock);
 
-  return rows;
+  // Still not known: a partitioned or foreign table never analyzed.
+  return rows < 0 ? get_float8_infinity() : rows;
 }
 
 /// Adds up the rows of the tables a helper's body names.

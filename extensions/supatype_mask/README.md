@@ -101,7 +101,8 @@ It is not always the cheaper way. A helper reads its whole table, so fetching on
 would pay for every team there is. So a statement is planned with calls first. Only one that
 the planner puts above a small cost is planned again with companions, and the cheaper plan
 runs. The planner cannot see what a helper costs, so that is added from the size of the tables
-the helper reads. A table never analyzed counts as too large.
+the helper reads. That size comes from the table's file, as the planner's own does, so a table
+never analyzed is weighed like any other. A view counts as too large.
 
 `<hash>` is the first 32 hex digits of the SHA-256 of the predicate's body (`prosrc`), so a
 predicate edited by hand no longer has a companion. The predicate in the label stays the

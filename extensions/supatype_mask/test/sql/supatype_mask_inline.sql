@@ -243,17 +243,38 @@ ANALYZE teams;
 SET LOCAL ROLE mask_app;
 SELECT how('SELECT pay FROM staff') AS from_a_large_table;
 ROLLBACK;
--- Nothing is known of a table never analyzed.
+-- A table never analyzed is judged by the size of its file, so a small lookup table is read once.
+CREATE FUNCTION from_fresh() RETURNS text LANGUAGE plpgsql AS $$
+DECLARE decided text;
+BEGIN
+  SET LOCAL ROLE mask_app;
+  decided := how('SELECT pay FROM staff');
+  RESET ROLE;
+  RETURN decided;
+END $$;
 BEGIN;
 CREATE TABLE fresh (id int);
+INSERT INTO fresh SELECT generate_series(1, 20);
 CREATE OR REPLACE FUNCTION _supatype.rule_set_teams() RETURNS SETOF int
   LANGUAGE sql STABLE SET search_path = '' AS $$ SELECT fresh.id FROM public.fresh $$;
-SET LOCAL ROLE mask_app;
-SELECT how('SELECT pay FROM staff') AS from_an_unknown_table;
+SELECT from_fresh() AS from_a_small_table_never_analyzed;
+INSERT INTO fresh SELECT generate_series(21, 200000);
+SELECT reltuples FROM pg_class WHERE oid = 'fresh'::regclass;
+SELECT from_fresh() AS from_a_large_table_never_analyzed;
+-- Counted while it was small, and grown since.
+TRUNCATE fresh;
+INSERT INTO fresh SELECT generate_series(1, 2000);
+ANALYZE fresh;
+INSERT INTO fresh SELECT generate_series(2001, 200000);
+SELECT from_fresh() AS from_a_table_grown_since;
+-- Nothing is known of a view.
+DROP TABLE fresh;
+CREATE VIEW fresh AS SELECT 1 AS id;
+SELECT from_fresh() AS from_a_view;
 ROLLBACK;
 
 DROP TABLE staff, teams CASCADE;
 DROP PROCEDURE make_companion(text, text), drop_companion(), refused(text, text, text);
-DROP FUNCTION companion_of(regprocedure), how(text), how_with(text);
+DROP FUNCTION companion_of(regprocedure), how(text), how_with(text), from_fresh();
 DROP SCHEMA _supatype CASCADE;
 DROP ROLE mask_app, mask_other;
