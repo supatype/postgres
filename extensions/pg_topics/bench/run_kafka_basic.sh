@@ -108,15 +108,22 @@ chk "a record that the stamper does not stamp within the request timeout gets RE
   "err REQUEST_TIMED_OUT" "$(grep '^err' <<<"$out" || true)"
 chk "the timed-out record is committed, and the stamper gives it offset 0 later" 0 \
   "$(wait_for "[ \"\$(unstamped alice.late_q)\" = 0 ]"; psql_as postgres "SELECT log_offset FROM alice.late_q")"
-healthy() {
-  psql_as postgres "SELECT ok FROM topic.health() WHERE topic = 'stall_q'"
+# health() is ok only while the last stamp is under 1 s old (half the backlog limit), so a slow machine can
+# answer t and then f. The check judges the answer that ended the wait, not a second one.
+healthy_becomes() {
+  local i got
+  for i in $(seq 1 60); do
+    got=$(psql_as postgres "SELECT ok FROM topic.health() WHERE topic = 'stall_q'")
+    [ "$got" = "$1" ] && break
+    sleep 1
+  done
+  echo "$got"
 }
-wait_for "[ \"\$(healthy)\" = t ]" || true
+healthy_becomes t >/dev/null
 hold_stamp_lock alice.stall_q
-chk "while the stamper cannot stamp a topic, health() reports ok = false for it" f \
-  "$(wait_for "[ \"\$(healthy)\" = f ]" || true; healthy)"
+chk "while the stamper cannot stamp a topic, health() reports ok = false for it" f "$(healthy_becomes f)"
 release_stamp_lock
-chk "when the stamper runs again, health() reports ok = true" t "$(wait_for "[ \"\$(healthy)\" = t ]" || true; healthy)"
+chk "when the stamper runs again, health() reports ok = true" t "$(healthy_becomes t)"
 out=$(kafka_py alice alice-pw produce alice.drop_q 3)
 chk "when a tenant trigger drops the rows, librdkafka still gets 3 acks and no error" "3 0" \
   "$(grep -c '^ok ' <<<"$out" || true) $(grep -c '^err' <<<"$out" || true)"
