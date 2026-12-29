@@ -55,7 +55,8 @@ typedef struct MaskLevel {
 typedef struct MaskCtx {
   List  *levels;
   Query *curquery; // the Query being masked now; carries hasSubLinks when a
-                   // row-independent predicate is emitted as a `(SELECT pred())`
+                   // predicate is emitted as, or with, a sub-select
+  MaskPredicates *predicates;
 } MaskCtx;
 
 static Node *mask_mutator(Node *node, void *context);
@@ -187,6 +188,37 @@ build_norow_predicate(Oid funcid) {
   return (Node *) sublink;
 }
 
+/// Whether a reference `levelsup` levels out sits in, or reaches out to, a grouped query.
+///
+/// The planner matches a grouped expression by comparing trees, and each copy of a
+/// sub-select is planned apart, so two copies of one mask would not match. A function call
+/// does.
+static bool
+reference_is_grouped(MaskCtx *ctx, Index levelsup) {
+  Index i;
+
+  for (i = 0; i <= levelsup; i++) {
+    Query *query = ((MaskLevel *) list_nth(ctx->levels, i))->query;
+
+    if (query->groupClause != NIL || query->groupingSets != NIL) return true;
+  }
+
+  return false;
+}
+
+/// The predicate over `row` as an expression, or NULL when it has to be called.
+static Node *
+inline_predicate(MaskCtx *ctx, Oid funcid, const Var *row) {
+  Node *expr;
+
+  if (reference_is_grouped(ctx, row->varlevelsup)) return NULL;
+
+  expr = supatype_mask_inline_predicate(funcid, row, ctx->predicates);
+  if (expr != NULL && checkExprHasSubLink(expr)) ctx->curquery->hasSubLinks = true;
+
+  return expr;
+}
+
 /// Makes a fresh `Var` read the same version of the same row as the one it stands beside.
 ///
 /// On the nullable side of an outer join it needs the same varnullingrels, or the planner
@@ -214,11 +246,12 @@ row_may_be_absent(const Var *rowvar) {
 /// `can_read_<table>__<column>(<table>)` over a whole-row reference: the row `beside`
 /// reads, or the statement's target row when it is NULL.
 ///
-/// A bare `FuncExpr` rather than `(SELECT ...)`: the argument is a `Var`, so the
-/// planner cannot constant-fold the call at plan time whatever the caller's identity,
-/// and a `STABLE` function with a non-constant argument is evaluated per execution.
-/// That is what keeps a plan cached for one role from answering for another, which is
-/// the whole risk in this design.
+/// The expression the engine wrote for the predicate when that is asked for and there is
+/// one (mask_inline.c), otherwise the call. A bare `FuncExpr` rather than `(SELECT ...)`:
+/// the argument is a `Var`, so the planner cannot constant-fold the call at plan time
+/// whatever the caller's identity, and a `STABLE` function with a non-constant argument is
+/// evaluated per execution. That is what keeps a plan cached for one caller from answering
+/// for another, which is the whole risk in this design.
 ///
 /// When `norow` is set the label named a zero-argument predicate: its answer does
 /// not depend on the row, so emit the once-per-scan InitPlan form instead and flag
@@ -226,7 +259,8 @@ row_may_be_absent(const Var *rowvar) {
 static Node *
 build_predicate_call(MaskCtx *ctx, RelMask *rm, Oid funcid, bool norow,
                      const Var *beside) {
-  Var *rowvar;
+  Var  *rowvar;
+  Node *inlined;
 
   if (norow) {
     ctx->curquery->hasSubLinks = true;
@@ -242,6 +276,9 @@ build_predicate_call(MaskCtx *ctx, RelMask *rm, Oid funcid, bool norow,
                    rm->rte->eref ? rm->rte->eref->aliasname : "?"));
 
   if (beside != NULL) read_same_row(rowvar, beside);
+
+  inlined = inline_predicate(ctx, funcid, rowvar);
+  if (inlined != NULL) return inlined;
 
   return (Node *) makeFuncExpr(funcid, BOOLOID, list_make1(rowvar), InvalidOid,
                                InvalidOid, COERCE_EXPLICIT_CALL);
@@ -1106,12 +1143,10 @@ mask_mutator(Node *node, void *context) {
   return expression_tree_mutator(node, mask_mutator, context);
 }
 
+/// Masks `query`, writing its predicates as `predicates` asks.
 Query *
-supatype_mask_rewrite(Query *query) {
-  MaskCtx ctx;
-
-  ctx.levels   = NIL;
-  ctx.curquery = NULL;
+supatype_mask_rewrite(Query *query, MaskPredicates *predicates) {
+  MaskCtx ctx = {NIL, NULL, predicates};
 
   return mask_query(query, &ctx);
 }
