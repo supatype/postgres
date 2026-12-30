@@ -184,10 +184,12 @@ fn produced_offset(
     })
 }
 
-/// Runs `f` as `role` in a security-restricted operation.
+/// Runs `f` as `role` in a security-restricted operation. A setting that `f` changes, such as a SET in
+/// a trigger function, is put back afterwards: a worker's session outlives the topic it works on.
 fn as_role<R>(role: pg_sys::Oid, f: impl FnOnce() -> R) -> R {
     let mut saved_uid = pg_sys::InvalidOid;
     let mut saved_ctx = 0;
+    let settings = unsafe { pg_sys::NewGUCNestLevel() };
     unsafe {
         pg_sys::GetUserIdAndSecContext(&mut saved_uid, &mut saved_ctx);
         pg_sys::SetUserIdAndSecContext(
@@ -197,9 +199,12 @@ fn as_role<R>(role: pg_sys::Oid, f: impl FnOnce() -> R) -> R {
                     as i32,
         );
     }
-    PgTryBuilder::new(AssertUnwindSafe(f))
+    let result = PgTryBuilder::new(AssertUnwindSafe(f))
         .finally(|| unsafe { pg_sys::SetUserIdAndSecContext(saved_uid, saved_ctx) })
-        .execute()
+        .execute();
+    // An error skips this: ending the transaction or subtransaction puts the settings back then.
+    unsafe { pg_sys::AtEOXact_GUC(false, settings) };
+    result
 }
 
 fn text_arg(value: &str) -> DatumWithOid<'static> {
