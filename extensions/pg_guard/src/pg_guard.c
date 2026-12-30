@@ -5,6 +5,7 @@
 #include "event_triggers.h"
 #include "extension_custom_scripts.h"
 #include "extensions_parameter_overrides.h"
+#include "fdw_validator.h"
 #include "policy_grants.h"
 #include "privileged_extensions.h"
 
@@ -479,29 +480,43 @@ static void pg_guard_hook(PROCESS_UTILITY_PARAMS) {
 
     switch_to_superuser(pg_guard_superuser, &already_switched_to_superuser);
 
-    run_global_before_create_script(stmt->extname, stmt->options,
-                                    extension_custom_scripts_path);
+    // A script or the statement may raise: the role is restored then too.
+    const bool switched_here = !already_switched_to_superuser;
 
-    run_ext_before_create_script(stmt->extname, stmt->options,
-                                 extension_custom_scripts_path);
+    PG_TRY(create_ext);
+    {
+      run_global_before_create_script(stmt->extname, stmt->options,
+                                      extension_custom_scripts_path);
 
-    override_create_ext_statement(stmt, total_epos, epos);
+      run_ext_before_create_script(stmt->extname, stmt->options,
+                                   extension_custom_scripts_path);
 
-    if (is_extension_privileged(stmt->extname, privileged_extensions)) {
-      run_process_utility_hook_with_cleanup(
-          prev_hook, already_switched_to_superuser, switch_to_original_role);
-    } else {
-      if (!already_switched_to_superuser) {
-        switch_to_original_role();
+      override_create_ext_statement(stmt, total_epos, epos);
+
+      if (is_extension_privileged(stmt->extname, privileged_extensions)) {
+        run_process_utility_hook_with_cleanup(
+            prev_hook, already_switched_to_superuser, switch_to_original_role);
+      } else {
+        if (!already_switched_to_superuser) {
+          switch_to_original_role();
+        }
+
+        run_process_utility_hook(prev_hook);
+
+        switch_to_superuser(pg_guard_superuser, &already_switched_to_superuser);
       }
 
-      run_process_utility_hook(prev_hook);
-
-      switch_to_superuser(pg_guard_superuser, &already_switched_to_superuser);
+      run_ext_after_create_script(stmt->extname, stmt->options,
+                                  extension_custom_scripts_path);
     }
-
-    run_ext_after_create_script(stmt->extname, stmt->options,
-                                extension_custom_scripts_path);
+    PG_CATCH(create_ext);
+    {
+      if (switched_here) {
+        switch_to_original_role();
+      }
+      PG_RE_THROW();
+    }
+    PG_END_TRY(create_ext);
 
     if (!already_switched_to_superuser) {
       switch_to_original_role();
@@ -593,8 +608,21 @@ static void pg_guard_hook(PROCESS_UTILITY_PARAMS) {
 
     CreateFdwStmt *stmt = (CreateFdwStmt *)utility_stmt;
 
-    // Change FDW owner to the current role (which is a privileged role)
-    alter_owner(stmt->fdwname, current_user_id, ALT_FDW);
+    PG_TRY();
+    {
+      require_postgres_fdw_validator(stmt->fdwname);
+
+      // Change FDW owner to the current role (which is a privileged role)
+      alter_owner(stmt->fdwname, current_user_id, ALT_FDW);
+    }
+    PG_CATCH();
+    {
+      if (!already_switched_to_superuser) {
+        switch_to_original_role();
+      }
+      PG_RE_THROW();
+    }
+    PG_END_TRY();
 
     if (!already_switched_to_superuser) {
       switch_to_original_role();

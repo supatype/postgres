@@ -7,7 +7,7 @@ pg_guard is an extension that unlocks advanced Postgres features without grantin
 
 It's a loadable library that securely allows creating event triggers, publications, extensions to non-superusers. Built for cloud deployments where giving SUPERUSER rights to end users isn’t an option.
 
-Completely managed by configuration — no tables, functions, or security labels are added to your database. This makes upgrades effortless and lets you apply settings cluster-wide solely via `postgresql.conf`.
+Completely managed by configuration: no tables, functions, or security labels are added to your database. This makes upgrades effortless and lets you apply settings cluster-wide solely via `postgresql.conf`.
 
 ## Installation
 
@@ -77,6 +77,8 @@ DROP PUBLICATION
 ### Non-Superuser Foreign Data Wrappers
 
 The privileged role can create FDWs.
+
+A wrapper that uses `postgres_fdw_handler` must also use `postgres_fdw_validator`, which keeps the `password_required` user mapping option to superusers.
 
 
 ```sql
@@ -175,6 +177,8 @@ If you don't want to enable this functionality, simply leave `pg_guard.privilege
 ### Extension Custom Scripts
 
 pg_guard also lets you set custom scripts per extension that gets run at certain events. Currently supported scripts are `before-create` and `after-create`.
+
+Scripts name the values of the statement as `@extname@`, `@extschema@`, `@extversion@` and `@extcascade@`. They are filled in one pass. An extension name or version may hold letters, digits and `_ . - +`, and a schema may also hold spaces and letters outside ASCII. `CREATE EXTENSION` refuses anything else.
 
 To make this work, configure the setting below:
 

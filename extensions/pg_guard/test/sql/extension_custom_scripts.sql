@@ -65,3 +65,24 @@ drop function public.cs_hit();
 drop table public.cs_hits;
 set role extensions_role;
 \echo
+
+-- a name, schema or version with a character that none of them uses is refused before any script
+create extension "@extversion@";
+create extension citext schema "@extcascade@";
+create extension citext version '@extschema@';
+create extension citext version 'a$$b';
+\echo
+
+-- names that extensions and schemas do use are accepted
+create extension "uuid-ossp";
+drop extension "uuid-ossp";
+create schema "Tenant 1";
+create extension citext schema "Tenant 1";
+drop extension citext;
+drop schema "Tenant 1";
+\echo
+
+-- a refusal leaves the session able to create the next extension
+create extension sslinfo;
+drop extension sslinfo;
+\echo
