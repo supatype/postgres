@@ -85,9 +85,13 @@ jobs:
 
       - name: Verify pg_guard loaded
         run: |
-          docker exec -e PGPASSWORD=testpassword pg_test psql -U supatype_admin -d postgres -c "
-            SHOW session_preload_libraries;
-          "
+          libs=$(docker exec -e PGPASSWORD=testpassword pg_test \
+            psql -U supatype_admin -d postgres -tAc "SHOW shared_preload_libraries")
+          echo "shared_preload_libraries=$libs"
+          case "$libs" in
+            *pg_guard*) ;;
+            *) echo "FAIL: pg_guard is not in shared_preload_libraries"; exit 1 ;;
+          esac
           docker exec -e PGPASSWORD=testpassword pg_test psql -U supatype_admin -d postgres -c "
             SHOW pg_guard.privileged_role;
           "
@@ -454,23 +458,23 @@ jobs:
           echo "doctor is clean on a healthy container"
 
           # Now reproduce the failure #138 actually causes: the migration was
-          # marked applied, but its effect is not in the database. This is the
-          # pg_guard case -- without it privilege enforcement is off for every
-          # PostgREST session.
-          psql_in "ALTER ROLE authenticator RESET session_preload_libraries" > /dev/null
+          # marked applied, but its effect is not in the database. Here that is a
+          # per-role session_preload_libraries still naming pg_guard, left over
+          # from a cluster that ran the older migration.
+          psql_in "ALTER ROLE authenticator SET session_preload_libraries = pg_guard, safeupdate" > /dev/null
           preload=$(psql_in "SELECT coalesce(array_to_string(rolconfig, ','), '') FROM pg_roles WHERE rolname='authenticator'")
-          echo "after RESET, authenticator rolconfig: [$preload]"
-          case "$preload" in *pg_guard*) echo "FAIL: could not stage the broken state"; exit 1 ;; esac
+          echo "with stale per-role preload, authenticator rolconfig: [$preload]"
+          case "$preload" in *pg_guard*) ;; *) echo "FAIL: could not stage the broken state"; exit 1 ;; esac
 
           rc=0; out=$(exec_migrate doctor 2>&1) || rc=$?
           echo "$out"
-          test "$rc" -ne 0 || { echo "FAIL: doctor exited 0 with pg_guard missing"; exit 1; }
+          test "$rc" -ne 0 || { echo "FAIL: doctor exited 0 with per-role pg_guard still set"; exit 1; }
           case "$out" in
-            *"MISSING  pg_guard preloaded for authenticator"*) ;;
+            *"MISSING  authenticator keeps safeupdate and pg_guard is not set per role"*) ;;
             *) echo "FAIL: doctor did not name the missing check"; exit 1 ;;
           esac
           case "$out" in
-            *20260810150000_authenticator_session_preload.sql*) ;;
+            *20261230120000_pg_guard_shared_preload.sql*) ;;
             *) echo "FAIL: doctor did not name the migration to replay"; exit 1 ;;
           esac
 
@@ -479,8 +483,11 @@ jobs:
           fixed=$(psql_in "SELECT array_to_string(rolconfig, ',') FROM pg_roles WHERE rolname='authenticator'")
           echo "after --fix, authenticator rolconfig: [$fixed]"
           case "$fixed" in
-            *pg_guard*) ;;
-            *) echo "FAIL: doctor --fix did not restore pg_guard"; exit 1 ;;
+            *safeupdate*) ;;
+            *) echo "FAIL: doctor --fix did not restore safeupdate"; exit 1 ;;
+          esac
+          case "$fixed" in
+            *pg_guard*) echo "FAIL: doctor --fix left pg_guard in the per-role list"; exit 1 ;;
           esac
           exec_migrate doctor
           echo "doctor is clean again"
@@ -590,6 +597,13 @@ jobs:
         env:
           POSTGRES_PASSWORD: testpassword
         run: sh tests/extension-function-grants/check.sh pg_test supatype_admin
+
+      # pg_guard must be in shared_preload_libraries so background workers load it too, and no
+      # role should keep a stale per-role pg_guard entry now that it loads cluster-wide.
+      - name: pg_guard is preloaded cluster-wide and in background workers
+        env:
+          POSTGRES_PASSWORD: testpassword
+        run: sh tests/pg-guard-preload/check.sh pg_test supatype_admin
 
       # The app MCP's data pool logs in as supatype_mcp_data, which can become authenticated and
       # nothing else (not service_role, which authenticator is a member of).

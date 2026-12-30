@@ -181,6 +181,7 @@ probe() {
 		expect_error "pg_safeupdate refuses DELETE without WHERE" "DELETE FROM safeupdate_probe" "requires a WHERE clause"
 		;;
 	plan_filter) expect_true "pg_plan_filter loaded" "SELECT current_setting('plan_filter.statement_cost_limit') IS NOT NULL" ;;
+	pg_guard) expect_true "pg_guard loaded from shared_preload_libraries" "SELECT current_setting('pg_guard.log_skipped_evtrigs') = 'off'" ;;
 	esac
 }
 
