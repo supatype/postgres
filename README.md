@@ -102,9 +102,10 @@ scripts/package-extension.sh pg_keyspace 17 amd64 dist
 ### Auto-loaded libraries
 
 ```
-shared_preload_libraries = 'pg_stat_statements, pg_cron, pg_net, plan_filter, safeupdate, pg_topics, supatype_mask'
-session_preload_libraries = 'pg_guard'
+shared_preload_libraries = 'pg_stat_statements, pg_cron, pg_net, plan_filter, safeupdate, pg_guard, pg_topics, supatype_mask'
 ```
+
+`pg_guard` is in `shared_preload_libraries` with the others, not in `session_preload_libraries`. PostgreSQL applies `session_preload_libraries` only to client backends, so background workers such as pg_cron jobs would not load it, and event triggers they fire would run without its hooks. The shared list is read by the postmaster, so every process inherits it, and it is `PGC_POSTMASTER`: it cannot be overridden per role or per database. No role sets `pg_guard` in `session_preload_libraries`; `authenticator` sets only `safeupdate`.
 
 `pg_keyspace` is bundled and creatable but deliberately **not** auto-loaded: it
 registers background workers and requests shared memory at postmaster start, so
@@ -209,7 +210,7 @@ docker exec -e POSTGRES_PASSWORD=... -e POSTGRES_DB=supatype_admin \
   MISSING  supatype_mask extension present
            migration: 20260809214500_supatype_mask.sql (ledger: assumed applied, never run here)
            fix: supatype migrate replay 20260809214500_supatype_mask.sql
-  OK       pg_guard preloaded for authenticator
+  OK       authenticator keeps safeupdate and pg_guard is not set per role
   OK       new tables in public are not granted to anon or authenticated
 supatype migrate: doctor: 4 checks, 1 need attention.
 ```
@@ -233,7 +234,7 @@ This applies **only** the migrations whose check failed, in filename order, and 
 |---|---|---|
 | `an ordinary postgres role is not a superuser` | `10000000000000_demote-postgres.sql` | **`postgres` keeps SUPERUSER.** Anything that can log in as it, including the Studio SQL editor if it were ever made a member, has every privilege in the cluster |
 | `a bootstrap superuser postgres has no usable password` | none: `(operator)` | **A superuser login with a known password.** Under an operator such as CloudNativePG, `postgres` is the bootstrap superuser and cannot be demoted. The image leaves it alone and reports it here if it also has a usable password. Only the operator can change that (for CloudNativePG, `enableSuperuserAccess: false`). Printed as `NOTE`, it does not fail `doctor`, and `doctor --fix` leaves it alone. A migration role that cannot read `pg_authid` cannot check this; the row then says `not checked` and is a `NOTE` too |
-| `pg_guard preloaded for authenticator` | `20260810150000_authenticator_session_preload.sql` | **`pg_guard` does not load for PostgREST sessions.** The `authenticator` role keeps an inherited `session_preload_libraries` naming only `safeupdate`, so privilege enforcement is off across the whole API surface, silently and with no error |
+| `authenticator keeps safeupdate and pg_guard is not set per role` | `20261230120000_pg_guard_shared_preload.sql` | **A per-role list still names `pg_guard`, or `authenticator` lost `safeupdate`.** `pg_guard` itself loads from `shared_preload_libraries` either way, including in background workers. Replaying clears the stale per-role `pg_guard` entries and restores `safeupdate` on `authenticator` |
 | `supatype_mask extension present` | `20260809214500_supatype_mask.sql` | A masked-write rejection raises `supatype_mask.deny() is not available` instead of a permission error |
 | `supatype_privileged_role exists` | `20260211120934_supabase_privileged_role.sql` | The `supatype_privileged_role` role does not exist |
 | `new tables in public are not granted to anon or authenticated` | `20261012210000_private_table_defaults.sql` | **A table made by hand in `public` is readable and writable with the anon key.** The open default privileges described below are still in place |
@@ -333,7 +334,7 @@ tests/
 |---|---|---|
 | `release.yml` | Push to `develop` | Opens the release PR from the conventional commits since the last release, and when it merges creates the tag, the GitHub Release, and runs the two publishing workflows below in the same run |
 | `build-release.yml` | The tag `release.yml` creates, or a tag pushed by hand; push to `main`/`develop`/`release/*` | Builds the multi-arch image per PostgreSQL major and publishes `<major>-<version>`, `<major>-latest` and `latest` |
-| `docker-image-test.yml` | PRs, push to `develop` | Builds every PostgreSQL leg's image, verifies extensions load, that migrations apply on both a fresh volume and an existing one, and that `doctor --fix` repairs a migration that never took effect |
+| `docker-image-test.yml` | PRs, push to `develop` | Builds every PostgreSQL leg's image, verifies extensions load, that `pg_guard` is preloaded cluster-wide and in background workers, that migrations apply on both a fresh volume and an existing one, and that `doctor --fix` repairs a migration that never took effect |
 | `native-archives.yml` | The tag `release.yml` creates, or a tag pushed by hand | Builds native archives for all platforms and majors, the standalone extension packages, uploads the archives plus `latest.json` to the CDN, and attaches everything to the GitHub Release |
 | `test-pg-guard.yml` | PRs touching `extensions/pg_guard/**` | Runs pg_guard regression suite |
 | `test-pg-keyspace.yml` | All PRs, push to `main`/`develop` | Unit tests, RESP conformance against a real redis, macOS/kqueue build, and durability + fault injection inside PostgreSQL, plus the extension version checks. No `paths:` filter: two of its checks are required on `develop`, and GitHub never queues a workflow whose path filter misses, so the filtering lives in a `changes` job every other job keys off |
@@ -405,7 +406,7 @@ pg_guard is a PostgreSQL extension bundled in `extensions/pg_guard/` that provid
 - Prevents privilege escalation via `CREATE ROLE ... SUPERUSER`
 - Enforces a designated privileged role (`pg_guard.privileged_role`)
 - Enables safe creation of publications and event triggers without granting superuser
-- Loaded via `session_preload_libraries`, so it is active on every connection; can be overridden per-role via `ALTER ROLE ... SET session_preload_libraries`
+- Loaded via `shared_preload_libraries`, so it is active in every backend and background worker; the shared list is `PGC_POSTMASTER` and cannot be overridden per role or per database
 
 Regression tests run on every PR that touches the extension source:
 

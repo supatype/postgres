@@ -307,11 +307,6 @@ health_checks_sql() {
 		  ('20260809214500_supatype_mask.sql',
 		   'supatype_mask extension present',
 		   EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'supatype_mask')),
-		  ('20260810150000_authenticator_session_preload.sql',
-		   'pg_guard preloaded for authenticator',
-		   EXISTS (SELECT 1 FROM pg_roles
-		            WHERE rolname = 'authenticator'
-		              AND array_to_string(rolconfig, ',') LIKE '%pg_guard%')),
 		  ('20261012210000_private_table_defaults.sql',
 		   'new tables in public are not granted to anon or authenticated',
 		   NOT EXISTS (SELECT 1 FROM pg_default_acl d, aclexplode(d.defaclacl) a
@@ -342,7 +337,15 @@ health_checks_sql() {
 		              AND (SELECT array_agg(g.rolname::text ORDER BY g.rolname)
 		                     FROM pg_auth_members m JOIN pg_roles g ON g.oid = m.roleid
 		                    WHERE m.member = r.oid) = ARRAY['authenticated'])
-		  )
+		  ),
+		  ('20261230120000_pg_guard_shared_preload.sql',
+		   'authenticator keeps safeupdate and pg_guard is not set per role',
+		   EXISTS (SELECT 1 FROM pg_roles
+		            WHERE rolname = 'authenticator'
+		              AND array_to_string(rolconfig, ',') LIKE '%safeupdate%')
+		   AND NOT EXISTS (SELECT 1 FROM pg_roles
+		                    WHERE rolname IN ('authenticator', 'supatype_mcp_data')
+		                      AND array_to_string(rolconfig, ',') LIKE '%pg_guard%'))
 		) AS t(migration, description, ok)
 	SQL
 }

@@ -53,7 +53,7 @@ rm -f "$pwfile"
 
 start_server "$preload" || exit 1
 
-run_sql_checks "${extensions[@]}" -- plan_filter safeupdate || exit 1
+run_sql_checks "${extensions[@]}" -- plan_filter safeupdate pg_guard || exit 1
 
 if [ "$failed" -ne 0 ]; then
 	echo "$failed check(s) failed for $root"

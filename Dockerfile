@@ -128,7 +128,8 @@ RUN ARCH=$(dpkg --print-architecture) \
 # requires that to run). See /etc/postgresql-custom/pg_keyspace.conf to enable it.
 COPY --from=pgks-builder /out/usr/ /usr/
 
-# pg_guard: role/extension privilege enforcement (bundled in extensions/)
+# pg_guard: role/extension privilege enforcement (bundled in extensions/; preloaded from
+# shared_preload_libraries so background workers load it too)
 COPY extensions/pg_guard/ /tmp/pg_guard/
 RUN cd /tmp/pg_guard && make clean && make && make install && rm -rf /tmp/pg_guard
 
