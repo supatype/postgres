@@ -638,6 +638,11 @@ jobs:
           POSTGRES_PASSWORD: testpassword
         run: sh tests/pg-net-update/check.sh pg_test supatype_admin
 
+      - name: Only their owner adds triggers to the tables of pg_net and pg_cron
+        env:
+          POSTGRES_PASSWORD: testpassword
+        run: sh tests/extension-table-triggers/check.sh pg_test supatype_admin
+
       # A cluster made before the editor could use pg_cron; the migration grants it on the next
       # start. Take the grant away, forget the migration ran, and restart.
       - name: An existing cluster's SQL editor can schedule pg_cron jobs after its next start
