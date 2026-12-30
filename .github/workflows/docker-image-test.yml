@@ -632,6 +632,12 @@ jobs:
           POSTGRES_PASSWORD: testpassword
         run: sh tests/pg-net-database/check.sh pg_test supatype_admin
 
+      # A database keeps the SQL of the pg_net it was created with, and the library in the image is newer.
+      - name: An older pg_net is updated, keeps its grants and sends what waited
+        env:
+          POSTGRES_PASSWORD: testpassword
+        run: sh tests/pg-net-update/check.sh pg_test supatype_admin
+
       # A cluster made before the editor could use pg_cron; the migration grants it on the next
       # start. Take the grant away, forget the migration ran, and restart.
       - name: An existing cluster's SQL editor can schedule pg_cron jobs after its next start
