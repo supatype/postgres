@@ -357,11 +357,19 @@ echo "BEGIN; INSERT INTO public.crash_q (band, value, published_at) VALUES (0, '
 wait_for "[ \"\$(psql_as postgres \"SELECT count(*) FROM pg_locks WHERE relation = 'public.crash_q'::regclass AND mode = 'RowExclusiveLock'\")\" = 1 ]"
 set_retention crash_q
 chk "the crash test sees the detach line" yes "$(logged "retention detaches public.$CRASH_P from public.crash_q")"
-# The log line is written before the tick that names the partition has committed, so wait for the row.
+# The partition is named for only as long as the detach tries, so one session looks and kills.
+killed=$(psql_as postgres "DO \$\$ BEGIN
+    FOR i IN 1..12000 LOOP
+      IF (SELECT detaching = 'public.$CRASH_P'::regclass FROM topic.topic_config WHERE topic = 'crash_q') THEN
+        RAISE NOTICE 'detaching is set';
+        COPY (SELECT 1) TO PROGRAM 'kill -9 $(worker_pid)';
+        RETURN;
+      END IF;
+      PERFORM pg_sleep(0.005);
+    END LOOP;
+  END \$\$" 2>&1 || true)
 chk "detaching names the partition when the worker is killed" yes \
-  "$(wait_for "[ \"\$(psql_as postgres \"SELECT detaching = 'public.$CRASH_P'::regclass FROM topic.topic_config WHERE topic = 'crash_q'\")\" = t ]" && echo yes || echo no)"
-
-kill -9 "$(worker_pid)"
+  "$(grep -q 'detaching is set' <<<"$killed" && echo yes || echo no)"
 exec 4>&-
 wait_for "psql_as postgres 'SELECT 1' >/dev/null"
 chk "after the restart, the table named in detaching is checked and dropped" yes \
