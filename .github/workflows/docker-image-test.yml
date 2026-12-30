@@ -586,6 +586,11 @@ jobs:
           POSTGRES_PASSWORD: testpassword
         run: sh tests/editor-queues/check.sh pg_test supatype_admin
 
+      - name: A function its extension keeps from PUBLIC gets no default grants
+        env:
+          POSTGRES_PASSWORD: testpassword
+        run: sh tests/extension-function-grants/check.sh pg_test supatype_admin
+
       # The app MCP's data pool logs in as supatype_mcp_data, which can become authenticated and
       # nothing else (not service_role, which authenticator is a member of).
       - name: The app MCP data login can only become authenticated
