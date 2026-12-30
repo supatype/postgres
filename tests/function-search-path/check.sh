@@ -42,6 +42,11 @@ expect "each definer or event trigger function searches temporary objects last" 
 	"SELECT string_agg(p.oid::regprocedure::text, ', ' ORDER BY p.oid::regprocedure::text) $image_functions
 	   AND NOT EXISTS (SELECT FROM unnest(p.proconfig) c WHERE c LIKE 'search\_path=%, pg_temp')" ""
 
+# That list leaves out what an extension owns. pg_graphql 1.5.9 made this one without a path.
+expect "pg_graphql: its event trigger function has a fixed path" \
+	"SELECT 'search_path=pg_catalog, pg_temp' = ANY (proconfig) FROM pg_proc
+	  WHERE oid = to_regprocedure('graphql.increment_schema_version()')" "t"
+
 # The event triggers, with the path they have now. Each block takes back what it made.
 expect "pg_graphql: the wrapper calls it, and is a placeholder while it is dropped" \
 	"BEGIN; DROP EXTENSION pg_graphql;
