@@ -24,7 +24,7 @@ shared_preload_libraries = 'pg_guard'
 pg_guard.privileged_role = 'your_privileged_role'
 ```
 
-Or to make it available only on some PostgreSQL roles use `session_preload_libraries`.
+Loading it through `shared_preload_libraries` also makes it available in background workers, which do not apply `session_preload_libraries`. To make it available only on some PostgreSQL roles instead, use `session_preload_libraries`.
 
 ```
 ALTER ROLE role1 SET session_preload_libraries TO 'pg_guard';

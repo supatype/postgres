@@ -56,7 +56,7 @@ start_server "$preload" -c pg_keyspace.port="$keyspace_port" -c pg_keyspace.dura
 	-c pg_keyspace.keys=50000 -c pg_keyspace.ring_mb=8 -c pg_keyspace.rowcache_mb=1 \
 	-c pg_topics.databases=postgres -c pg_topics.port=0 || exit 1
 
-run_sql_checks "${extensions[@]}" -- plan_filter safeupdate || exit 1
+run_sql_checks "${extensions[@]}" -- plan_filter safeupdate pg_guard || exit 1
 
 # A topic's events are only numbered while pg_topics' stamper runs in the database, so the library
 # loading is not enough: the worker the CLI's settings ask for has to be up.

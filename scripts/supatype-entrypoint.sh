@@ -7,8 +7,8 @@
 # `docker_process_init_files /docker-entrypoint-initdb.d/*` runs only when the
 # data directory is empty. The bootstrap script is installed there, so on any cluster that
 # already exists it never runs, and every migration added since that volume was
-# created is silently absent -- including the one that keeps pg_guard in
-# `authenticator`'s session_preload_libraries (#138).
+# created is silently absent -- including the one that repairs role preload
+# settings (#138).
 #
 # So before handing over: if the data directory already holds a cluster, start
 # the same socket-only temporary server the stock entrypoint uses for first-boot
@@ -273,9 +273,10 @@ supatype_keyspace_enabled() {
 # temporary server that has already read its configuration.
 #
 # The whole preload list is restated because shared_preload_libraries is a single string, and this
-# include is read *after* the one in postgresql.conf, so the last assignment wins. Order matters:
-# pg_keyspace goes BEFORE supatype_mask so the mask stays outermost and pg_keyspace.require_mask
-# is satisfied rather than refusing to serve.
+# include is read *after* the one in postgresql.conf, so the last assignment wins. It keeps
+# pg_guard, which must load in background workers too. Order matters: pg_keyspace goes BEFORE
+# supatype_mask so the mask stays outermost and pg_keyspace.require_mask is satisfied rather than
+# refusing to serve.
 #
 # With SUPATYPE_KEYSPACE_ENABLED unset the file is left alone, and the image behaves exactly as it
 # did before this existed: the extension ships built but not loaded.
@@ -307,7 +308,7 @@ supatype_write_keyspace_conf() {
 	local slot_wal_keep="${SUPATYPE_KEYSPACE_SLOT_WAL_KEEP:-512MB}"
 	local output_plugins="${SUPATYPE_KEYSPACE_OUTPUT_PLUGIN_LIBRARIES:-supacache_keys}"
 	local require_mask="${SUPATYPE_KEYSPACE_REQUIRE_MASK:-on}"
-	local preload="${SUPATYPE_SHARED_PRELOAD_LIBRARIES:-pg_stat_statements, pg_cron, pg_net, plan_filter, safeupdate, pg_topics, pg_keyspace, supatype_mask}"
+	local preload="${SUPATYPE_SHARED_PRELOAD_LIBRARIES:-pg_stat_statements, pg_cron, pg_net, plan_filter, safeupdate, pg_guard, pg_topics, pg_keyspace, supatype_mask}"
 
 	# Read-through without the decoder is the one combination that serves wrong answers rather than
 	# merely wasting memory: it warms a row on a primary-key miss, and with no invalidation worker
