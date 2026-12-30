@@ -342,7 +342,18 @@ health_checks_sql() {
 		              AND (SELECT array_agg(g.rolname::text ORDER BY g.rolname)
 		                     FROM pg_auth_members m JOIN pg_roles g ON g.oid = m.roleid
 		                    WHERE m.member = r.oid) = ARRAY['authenticated'])
-		  )
+		  ),
+		  ('20261230120000_supatype_slow_query_reader.sql',
+		   'the SQL editor can read slow query statistics',
+		   CASE WHEN NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'supatype_sql_editor')
+		          OR to_regprocedure('public.supatype_slow_query_statements(double precision, integer)') IS NULL
+		        THEN false
+		        ELSE has_function_privilege('supatype_sql_editor',
+		               to_regprocedure('public.supatype_slow_query_statements(double precision, integer)'), 'EXECUTE')
+		             AND EXISTS (SELECT 1 FROM pg_roles
+		                          WHERE rolname = 'supatype_slow_query_reader'
+		                            AND pg_has_role('supatype_slow_query_reader', 'pg_read_all_stats', 'USAGE'))
+		   END)
 		) AS t(migration, description, ok)
 	SQL
 }
