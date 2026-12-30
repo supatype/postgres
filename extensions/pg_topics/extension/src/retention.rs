@@ -43,6 +43,22 @@ fn retention_check(detached: pg_sys::Oid) -> spi::Result<i64> {
     .map(Option::unwrap_or_default)
 }
 
+/// Runs one statement of partition DDL as the owner of the queue table, in a security-restricted
+/// operation: PostgreSQL evaluates the table's CHECK constraints and index expressions while it
+/// attaches or detaches a partition.
+#[pg_extern]
+#[search_path(pg_catalog, pg_temp)]
+fn owner_ddl(queue: pg_sys::Oid, command: &str) -> spi::Result<()> {
+    let owner = read_one::<pg_sys::Oid>(
+        "SELECT relowner FROM pg_catalog.pg_class WHERE oid = $1",
+        vec![arg(queue, PgBuiltInOids::OIDOID.oid())],
+    )?;
+    let Some(owner) = owner else {
+        error!("topic.owner_ddl: table {} does not exist", queue.to_u32());
+    };
+    as_role(owner, || Spi::run(command))
+}
+
 #[pg_extern]
 #[search_path(pg_catalog, pg_temp)]
 fn retention_floor(

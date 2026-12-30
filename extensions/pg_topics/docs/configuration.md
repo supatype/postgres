@@ -130,7 +130,9 @@ Retention also keeps a partition while a share group has an unfinished record in
 
 The partition worker also deletes the dead letters of the topic's share groups that are older than `retention`. See [Dead letters](sql.md#dead-letters).
 
-A detach must wait for every older snapshot in the database to end. So one long query anywhere in the database stops retention on every topic until the query ends. `topic.oldest_xact` shows the oldest open transaction.
+The worker attaches and detaches partitions as the owner of the queue table, so the table's `CHECK` constraints and index expressions run with the owner's rights.
+
+A detach locks the queue table for the length of a catalogue change. A transaction that holds a lock on the topic, such as a long read of it, makes the detach give up after 100 ms and try again at the next tick. Publishes to the topic can wait behind it for those 100 ms. `topic.oldest_xact` shows the oldest open transaction.
 
 Retention applies only to the queue table. The sync base table and the error table keep every row until you delete it. The sync clears its tombstone table itself (see [How a record becomes a row](#how-a-record-becomes-a-row)).
 

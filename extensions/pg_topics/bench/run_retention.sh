@@ -216,8 +216,7 @@ chk "the detach of the partition that A writes starts" yes \
   "$(logged "retention detaches public.$WAIT_P from public.wait_q")"
 chk "the detach waits for A and times out, so the worker tries again" yes \
   "$(wait_for "[ \"\$(grep -c 'public.wait_q retention: canceling statement due to lock timeout' '$PGDATA/log')\" -ge 2 ]" && echo yes || echo no)"
-chk "the detach does not complete while A is open" t \
-  "$(psql_as postgres "SELECT inhdetachpending FROM pg_inherits WHERE inhrelid = to_regclass('public.$WAIT_P')")"
+chk "the partition stays attached while A is open" true "$(attached public.wait_q "$WAIT_P")"
 publishes=""
 for i in 1 2 3; do
   publishes="$publishes$(PGOPTIONS='-c statement_timeout=2s' psql_as postgres "SELECT topic.publish('public.wait_q', '{\"b\": $i}')" >/dev/null && echo ok || echo fail) "
@@ -242,17 +241,13 @@ chk "no publish waits for a lock while the worker makes partitions" "" "$(sort -
 chk "partition creation never times out behind A" 0 "$(grep -c 'public.wait_q partition creation' "$PGDATA/log" || true)"
 echo "COMMIT;" >&3
 exec 3>&-
-chk "after A commits, retention finds A's unstamped row and attaches the partition again" yes \
-  "$(logged "public.$WAIT_P has rows with no log_offset, so retention attached it again to public.wait_q")"
-chk "A's row gets an offset before the drop" yes \
-  "$(wait_for "[ -n \"\$(psql_as postgres \"SELECT log_offset FROM public.wait_q WHERE value->>'a' = '1'\")\" ]" && echo yes || echo no)"
-chk "retention holds the topic after it attaches a partition again" t "$(held wait_q)"
-start=$(ticks)
-wait_for "[ \"\$(ticks)\" -ge $((start + 2)) ]"
-chk "the attached partition survives the next 2 ticks" "true:t" "$(attached public.wait_q "$WAIT_P"):$(held wait_q)"
-psql_as postgres "UPDATE topic.topic_config SET retention_hold_until = NULL WHERE topic = 'wait_q'" >/dev/null
-chk "the partition is dropped after the hold ends" yes \
-  "$(wait_for "[ \"\$(exists public.wait_q "$WAIT_P")\" = f ]" && echo yes || echo no)"
+# Retention detaches after A commits. It drops the partition if A's row has an offset by then, and
+# otherwise attaches it again and holds, so the hold is cleared until the drop.
+dropped() {
+  psql_as postgres "UPDATE topic.topic_config SET retention_hold_until = NULL WHERE topic = 'wait_q'" >/dev/null
+  [ "$(exists public.wait_q "$WAIT_P")" = f ]
+}
+chk "the partition is dropped after A commits" yes "$(wait_for dropped && echo yes || echo no)"
 chk "oldest_offset of wait_q equals the lowest surviving offset" t "$(floor_ok public.wait_q)"
 
 PROBE_OLD=$(part tenant_a.probe_q 4)
@@ -362,8 +357,10 @@ echo "BEGIN; INSERT INTO public.crash_q (band, value, published_at) VALUES (0, '
 wait_for "[ \"\$(psql_as postgres \"SELECT count(*) FROM pg_locks WHERE relation = 'public.crash_q'::regclass AND mode = 'RowExclusiveLock'\")\" = 1 ]"
 set_retention crash_q
 chk "the crash test sees the detach line" yes "$(logged "retention detaches public.$CRASH_P from public.crash_q")"
-chk "detaching names the partition when the worker is killed" t \
-  "$(psql_as postgres "SELECT detaching = 'public.$CRASH_P'::regclass FROM topic.topic_config WHERE topic = 'crash_q'")"
+# The log line is written before the tick that names the partition has committed, so wait for the row.
+chk "detaching names the partition when the worker is killed" yes \
+  "$(wait_for "[ \"\$(psql_as postgres \"SELECT detaching = 'public.$CRASH_P'::regclass FROM topic.topic_config WHERE topic = 'crash_q'\")\" = t ]" && echo yes || echo no)"
+
 kill -9 "$(worker_pid)"
 exec 4>&-
 wait_for "psql_as postgres 'SELECT 1' >/dev/null"

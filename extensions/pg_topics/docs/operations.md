@@ -167,8 +167,8 @@ four earlier runs that figure was between 14 ms and 1.0 s. With the default
 
 ### Retention does not drop old partitions
 
-1. Check `topic.oldest_xact`. A detach waits for every older snapshot. End
-   the long transaction.
+1. Check `topic.oldest_xact`. A detach waits for each transaction that holds
+   a lock on the topic. End the long transaction.
 2. Check `topic.detach_waiting`. `worker_waiting = true` means that the
    detach waits on a lock.
 3. Check the log for `has rows with no log_offset, so retention attached it

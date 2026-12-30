@@ -236,6 +236,8 @@ Version 0.2.2 lets the server stop while a stamper or the sync worker waits for 
 
 It also adds `pg_topics.standby_restart_after`, which is off by default. See [A standby that was away](configuration.md#a-standby-that-was-away).
 
+Version 0.2.3 attaches and detaches partitions as the owner of the queue table. The detach of retention is no longer `CONCURRENTLY`, see [Retention](configuration.md#retention). An install at 0.2.2 moves to it through `pg_topics--0.2.2--0.2.3.sql`, which the stamper runs itself after the restart.
+
 ## Remove pg_topics
 
 Warning: removing the extension deletes every offset, consumer group and topic setting. Export any data that you need first.
