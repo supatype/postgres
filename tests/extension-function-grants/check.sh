@@ -80,16 +80,24 @@ psql_in "CREATE EXTENSION dblink SCHEMA public;
          CREATE EXTENSION postgres_fdw SCHEMA public;
          CREATE FOREIGN DATA WRAPPER cw_wrapper HANDLER public.postgres_fdw_handler;
          CREATE SERVER cw_self FOREIGN DATA WRAPPER cw_wrapper;
-         CREATE USER MAPPING FOR cw_member SERVER cw_self OPTIONS (password_required 'false');" > /dev/null
+         CREATE USER MAPPING FOR cw_member SERVER cw_self OPTIONS (password_required 'false');
+         CREATE USER MAPPING FOR anon SERVER cw_self OPTIONS (password_required 'false', unknown_option 'x');" > /dev/null
 docker exec -e PGPASSWORD="${POSTGRES_PASSWORD:-}" -e POSTGRES_PASSWORD="${POSTGRES_PASSWORD:-}" \
-	-e POSTGRES_DB="$db" "$container" supatype migrate replay "$migration" > /dev/null 2>&1 ||
+	-e POSTGRES_DB="$db" "$container" supatype migrate replay "$migration" > /dev/null 2>&1 || {
 	echo "FAIL    the migration does not replay"
+	failed=$((failed + 1))
+}
 expect "the migration closes dblink_connect_u" "" "$(runners dblink_connect_u)"
 expect "the migration gives the wrapper its validator" postgres_fdw_validator \
 	"SELECT fdwvalidator::regproc::text FROM pg_foreign_data_wrapper WHERE fdwname = 'cw_wrapper'"
 expect "the migration takes password_required off the mapping" t \
 	"SELECT coalesce(umoptions::text, '') NOT LIKE '%password_required%' FROM pg_user_mappings
-	  WHERE srvname = 'cw_self'"
+	  WHERE srvname = 'cw_self' AND usename = 'cw_member'"
+expect "a mapping that the validator refuses is dropped" 0 \
+	"SELECT count(*) FROM pg_user_mappings WHERE srvname = 'cw_self' AND usename = 'anon'"
+expect "the trigger's helper is in a schema of its owner" t \
+	"SELECT bool_and(n.nspowner = p.proowner) FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+	  WHERE p.proname = 'revoke_restricted_extension_functions'"
 
 expect "no API role runs Studio's building blocks" "" \
 	"$(runners supatype_studio_write_policy_body | tr ',' '\n' | grep -Ex 'anon|authenticated|service_role|postgres' || true)"

@@ -10,7 +10,10 @@
 --
 -- Left alone: pg_cron and pg_net, whose grants the image writes on purpose, and postgres's grants on
 -- pg_stat_statements, so that it can still reset the statistics.
-CREATE OR REPLACE FUNCTION extensions.revoke_restricted_extension_functions(only_extensions oid[] DEFAULT NULL)
+--
+-- The function is in supatype_migrations because the event trigger below calls it with its owner's
+-- rights, and that schema belongs to the same role. The schema extensions belongs to postgres.
+CREATE OR REPLACE FUNCTION supatype_migrations.revoke_restricted_extension_functions(only_extensions oid[] DEFAULT NULL)
     RETURNS void
     LANGUAGE plpgsql
     SET search_path TO 'pg_catalog', 'pg_temp'
@@ -56,7 +59,7 @@ BEGIN
   WHERE classid = 'pg_extension'::regclass AND refclassid = 'pg_extension'::regclass
     AND objid = ANY (touched);
 
-  PERFORM extensions.revoke_restricted_extension_functions(touched);
+  PERFORM supatype_migrations.revoke_restricted_extension_functions(touched);
 END;
 $$;
 
@@ -68,7 +71,7 @@ CREATE EVENT TRIGGER close_restricted_extension_functions ON ddl_command_end
   WHEN TAG IN ('CREATE EXTENSION', 'ALTER EXTENSION')
   EXECUTE FUNCTION extensions.close_restricted_extension_functions();
 
-SELECT extensions.revoke_restricted_extension_functions();
+SELECT supatype_migrations.revoke_restricted_extension_functions();
 
 -- dblink_connect_u is for a superuser alone, whoever granted it.
 DO $$
@@ -90,7 +93,8 @@ END $$;
 
 -- A wrapper that uses postgres_fdw's handler uses its validator, which keeps password_required for
 -- superusers. pg_guard asks this of new wrappers; the loop below brings the existing ones into line.
--- Mappings on such a wrapper were never checked, so password_required is taken off them.
+-- The new validator then has to accept their user mappings: password_required is taken off, and a
+-- mapping that still holds an option postgres_fdw does not know is dropped.
 DO $$
 DECLARE
   wrapper record;
@@ -105,19 +109,25 @@ BEGIN
       AND v.pronamespace = h.pronamespace
     WHERE w.fdwvalidator IS DISTINCT FROM v.oid
   LOOP
+    EXECUTE format('ALTER FOREIGN DATA WRAPPER %I VALIDATOR %s.postgres_fdw_validator',
+      wrapper.fdwname, wrapper.validator_schema);
     FOR mapping IN
       SELECT m.srvname, CASE WHEN m.umuser = 0 THEN 'public' ELSE m.umuser::regrole::text END AS grantee
       FROM pg_user_mappings m
       JOIN pg_foreign_server s ON s.oid = m.srvid AND s.srvfdw = wrapper.oid
       WHERE EXISTS (SELECT FROM unnest(m.umoptions) o WHERE o LIKE 'password_required=%')
     LOOP
-      EXECUTE format('ALTER USER MAPPING FOR %s SERVER %I OPTIONS (DROP password_required)',
-        mapping.grantee, mapping.srvname);
-      RAISE WARNING 'removed password_required from the user mapping of % on server %',
-        mapping.grantee, mapping.srvname;
+      BEGIN
+        EXECUTE format('ALTER USER MAPPING FOR %s SERVER %I OPTIONS (DROP password_required)',
+          mapping.grantee, mapping.srvname);
+        RAISE WARNING 'removed password_required from the user mapping of % on server %',
+          mapping.grantee, mapping.srvname;
+      EXCEPTION WHEN OTHERS THEN
+        EXECUTE format('DROP USER MAPPING FOR %s SERVER %I', mapping.grantee, mapping.srvname);
+        RAISE WARNING 'dropped the user mapping of % on server %: %',
+          mapping.grantee, mapping.srvname, SQLERRM;
+      END;
     END LOOP;
-    EXECUTE format('ALTER FOREIGN DATA WRAPPER %I VALIDATOR %s.postgres_fdw_validator',
-      wrapper.fdwname, wrapper.validator_schema);
   END LOOP;
 END $$;
 
