@@ -44,11 +44,11 @@ got=$(as_admin "SELECT string_agg(g.rolname, ',' ORDER BY g.rolname)
                  WHERE r.rolname = 'supatype_mcp_data'" 2>&1) || true
 if [ "$got" = "authenticated" ]; then pass "a member of authenticated and nothing else"; else fail "memberships (got [$got])"; fi
 
-got=$(as_admin "SELECT array_to_string(rolconfig, ',') FROM pg_roles WHERE rolname = 'supatype_mcp_data'" 2>&1) || true
-case "$got" in
-	*pg_guard*) pass "pg_guard preloaded for the login" ;;
-	*) fail "pg_guard preloaded for the login (got [$got])" ;;
-esac
+got=$(as_admin "SELECT count(*) FROM regexp_split_to_table(current_setting('shared_preload_libraries'), ',\s*') l WHERE l = 'pg_guard'" 2>&1) || true
+if [ "$got" = "1" ]; then pass "pg_guard in shared_preload_libraries"; else fail "pg_guard in shared_preload_libraries (got [$got])"; fi
+
+got=$(as_mcp "SELECT current_setting('pg_guard.log_skipped_evtrigs')" 2>&1) || true
+if [ "$got" = "off" ]; then pass "pg_guard loaded for the login"; else fail "pg_guard loaded for the login (got [$got])"; fi
 
 # The login can only connect when it has a password or the loopback is trusted; the image trusts it.
 if got=$(as_mcp "BEGIN; SET LOCAL ROLE authenticated; SELECT current_user; COMMIT" 2>&1) && echo "$got" | grep -q authenticated; then
