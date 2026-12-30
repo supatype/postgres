@@ -601,12 +601,14 @@ static void pg_guard_hook(PROCESS_UTILITY_PARAMS) {
       break;
     }
 
+    CreateFdwStmt *stmt = (CreateFdwStmt *)utility_stmt;
+
+    require_c_validator(stmt->func_options);
+
     switch_to_superuser(pg_guard_superuser, &already_switched_to_superuser);
 
     run_process_utility_hook_with_cleanup(
         prev_hook, already_switched_to_superuser, switch_to_original_role);
-
-    CreateFdwStmt *stmt = (CreateFdwStmt *)utility_stmt;
 
     PG_TRY();
     {

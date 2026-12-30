@@ -78,7 +78,7 @@ DROP PUBLICATION
 
 The privileged role can create FDWs.
 
-A wrapper that uses `postgres_fdw_handler` must also use `postgres_fdw_validator`, which keeps the `password_required` user mapping option to superusers.
+The validator of a wrapper must be a C function. A wrapper that uses `postgres_fdw_handler` must also use `postgres_fdw_validator`, which keeps the `password_required` user mapping option to superusers.
 
 
 ```sql
