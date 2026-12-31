@@ -9780,7 +9780,7 @@ mod tests {
 
     /// A worker with two tenant credentials and one exempt service credential.
     fn tenant_worker(tag: &str) -> (Worker, u16) {
-        let seg = format!("pgks_t_tenant_{tag}_{}", std::process::id());
+        let seg = format!("pgks_{tag}_{:x}", std::process::id());
         let cfg = Config::for_capacity(1, 512, 64);
         let store = Arc::new(Store::create(&seg, &cfg).expect("shmem"));
         let mut worker =
