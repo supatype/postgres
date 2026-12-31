@@ -37,7 +37,7 @@ runners() {
 	         AND has_function_privilege(r.oid, p.oid, 'EXECUTE')"
 }
 
-cleanup="DROP EXTENSION IF EXISTS dblink, pg_walinspect, pgstattuple, pg_stat_statements CASCADE;
+cleanup="DROP EXTENSION IF EXISTS dblink, pg_walinspect, pgstattuple CASCADE;
          DROP SERVER IF EXISTS cw_self CASCADE;
          DROP FOREIGN DATA WRAPPER IF EXISTS cw_wrapper CASCADE;
          DROP EXTENSION IF EXISTS postgres_fdw CASCADE;
