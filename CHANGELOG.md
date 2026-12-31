@@ -1,5 +1,12 @@
 # Changelog
 
+## [20.9.1](https://github.com/supatype/postgres/compare/v20.9.0...v20.9.1) (2026-12-31)
+
+
+### Bug Fixes
+
+* **pg_keyspace:** scope tenant commands and guard row-cache stores ([#273](https://github.com/supatype/postgres/issues/273)) ([3da0189](https://github.com/supatype/postgres/commit/3da0189f1879738e69aa3e29d0e5c46a81842ddc))
+
 ## [20.9.0](https://github.com/supatype/postgres/compare/v20.8.1...v20.9.0) (2026-12-31)
 
 
