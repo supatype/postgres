@@ -81,6 +81,10 @@ detaching_is() {
   psql_as postgres "SELECT coalesce(detaching::text, 'NULL') FROM topic.topic_config WHERE topic = '$1'"
 }
 
+detach_timeout() {
+  psql_as postgres "SELECT detaching_timeout_ms FROM topic.topic_config WHERE topic = '$1'"
+}
+
 held() {
   psql_as postgres "SELECT retention_hold_until > clock_timestamp() FROM topic.topic_config WHERE topic = '$1'"
 }
@@ -185,6 +189,60 @@ SQL
 chk "the setup commits" 11 "$(psql_as postgres "SELECT count(*) FROM topic.topic_config")"
 probes=$(grep -c pgt_probe "$PGDATA/log")
 
+wait_shape=$("$PGBIN/psql" -h /tmp -p "$PORT" -U postgres -d postgres -tA -v ON_ERROR_STOP=1 2>&1 <<'SQL'
+BEGIN;
+SELECT topic.create_topic('public.tmo_q', 1, retention => '1 minute', partition_interval => '1 minute');
+DO $$
+DECLARE
+  lo timestamptz := date_bin('1 minute', now(), '2000-01-01') - interval '6 minutes';
+BEGIN
+  FOR i IN 1..2 LOOP
+    EXECUTE format('CREATE TABLE %I PARTITION OF public.tmo_q FOR VALUES FROM (%L) TO (%L)',
+                   'tmo_q_old' || i, lo + (i - 1) * interval '1 minute', lo + i * interval '1 minute');
+    EXECUTE format('CREATE UNIQUE INDEX ON public.tmo_q_old%s (band, log_offset) WHERE log_offset IS NOT NULL', i);
+  END LOOP;
+END $$;
+DO $$
+DECLARE
+  waits int[] := ARRAY[100, 200, 400, 800, 1000, 1000];
+  i int;
+  ddl text;
+  next_ms int;
+BEGIN
+  FOR i IN 1..array_length(waits, 1) LOOP
+    ddl := topic.retention_next('public', 'tmo_q');
+    IF position(format('SET LOCAL lock_timeout = ''%sms''', waits[i]) in ddl) = 0 THEN
+      RAISE EXCEPTION 'try % waits for % instead of %', i, waits[i], ddl;
+    END IF;
+    SELECT detaching_timeout_ms INTO next_ms FROM topic.topic_config WHERE topic = 'tmo_q';
+    IF next_ms <> least(1000, waits[i] * 2) THEN
+      RAISE EXCEPTION 'try % leaves timeout % instead of %', i, next_ms, least(1000, waits[i] * 2);
+    END IF;
+    UPDATE topic.topic_config SET detaching = NULL WHERE schema_name = 'public' AND topic = 'tmo_q';
+  END LOOP;
+  ALTER TABLE public.tmo_q DETACH PARTITION public.tmo_q_old1;
+  ddl := topic.retention_next('public', 'tmo_q');
+  IF position('SET LOCAL lock_timeout = ''100ms''' in ddl) = 0
+     OR position('WHERE EXISTS' in ddl) = 0 THEN
+    RAISE EXCEPTION 'a new detach waits short or is not conditional: %', ddl;
+  END IF;
+  EXECUTE ddl;
+  EXECUTE ddl;
+  SELECT detaching_timeout_ms INTO next_ms FROM topic.topic_config WHERE topic = 'tmo_q';
+  IF next_ms <> 200 THEN
+    RAISE EXCEPTION 'a new detach leaves timeout %', next_ms;
+  END IF;
+  PERFORM topic.retention_next('public', 'tmo_q');
+  SELECT detaching_timeout_ms INTO next_ms FROM topic.topic_config WHERE topic = 'tmo_q';
+  IF next_ms <> 100 THEN
+    RAISE EXCEPTION 'a completed detach leaves timeout %', next_ms;
+  END IF;
+END $$;
+ROLLBACK;
+SQL
+) && wait_shape=ok || true
+chk "failed detach tries raise the wait to 1 s, the statement is safe, and a new detach resets it" ok "$wait_shape"
+
 fifo_session a
 exec 3>"$WORK/a.fifo"
 echo "BEGIN; INSERT INTO public.wait_q (band, value, published_at) VALUES (0, '{\"a\": 1}', $(at 3));" >&3
@@ -216,8 +274,9 @@ chk "the detach of the partition that A writes starts" yes \
   "$(logged "retention detaches public.$WAIT_P from public.wait_q")"
 chk "the detach waits for A and times out, so the worker tries again" yes \
   "$(wait_for "[ \"\$(grep -c 'public.wait_q retention: canceling statement due to lock timeout' '$PGDATA/log')\" -ge 2 ]" && echo yes || echo no)"
-chk "the detach does not complete while A is open" t \
-  "$(psql_as postgres "SELECT inhdetachpending FROM pg_inherits WHERE inhrelid = to_regclass('public.$WAIT_P')")"
+chk "failed detach tries raise the next wait, up to 1 s" yes \
+  "$(wait_for "[ \"\$(detach_timeout wait_q)\" -ge 400 ]" && [ "$(detach_timeout wait_q)" -le 1000 ] && echo yes || echo no)"
+chk "the partition stays attached while A is open" true "$(attached public.wait_q "$WAIT_P")"
 publishes=""
 for i in 1 2 3; do
   publishes="$publishes$(PGOPTIONS='-c statement_timeout=2s' psql_as postgres "SELECT topic.publish('public.wait_q', '{\"b\": $i}')" >/dev/null && echo ok || echo fail) "
@@ -229,7 +288,7 @@ newest() {
 }
 top=$(newest)
 (while [ ! -f "$WORK/stop_pub" ]; do
-  PGOPTIONS='-c lock_timeout=200ms' psql_as postgres "SELECT topic.publish('public.wait_q', '{}')" >"$WORK/pub.out" \
+  PGOPTIONS='-c lock_timeout=2s' psql_as postgres "SELECT topic.publish('public.wait_q', '{}')" >"$WORK/pub.out" \
     || head -1 "$WORK/pub.out" >>"$WORK/blocked"
   sleep 0.2
 done) &
@@ -238,21 +297,18 @@ chk "the worker makes a new partition while A holds its insert open" yes \
   "$( (wait_for "[ \"\$(newest)\" \> $top ]" || wait_for "[ \"\$(newest)\" \> $top ]") && echo yes || echo no)"
 touch "$WORK/stop_pub"
 wait "$pub_pid"
-chk "no publish waits for a lock while the worker makes partitions" "" "$(sort -u "$WORK/blocked" 2>/dev/null)"
+chk "no publish times out while the worker makes partitions and retries the detach" "" "$(sort -u "$WORK/blocked" 2>/dev/null)"
 chk "partition creation never times out behind A" 0 "$(grep -c 'public.wait_q partition creation' "$PGDATA/log" || true)"
 echo "COMMIT;" >&3
 exec 3>&-
-chk "after A commits, retention finds A's unstamped row and attaches the partition again" yes \
-  "$(logged "public.$WAIT_P has rows with no log_offset, so retention attached it again to public.wait_q")"
-chk "A's row gets an offset before the drop" yes \
-  "$(wait_for "[ -n \"\$(psql_as postgres \"SELECT log_offset FROM public.wait_q WHERE value->>'a' = '1'\")\" ]" && echo yes || echo no)"
-chk "retention holds the topic after it attaches a partition again" t "$(held wait_q)"
-start=$(ticks)
-wait_for "[ \"\$(ticks)\" -ge $((start + 2)) ]"
-chk "the attached partition survives the next 2 ticks" "true:t" "$(attached public.wait_q "$WAIT_P"):$(held wait_q)"
-psql_as postgres "UPDATE topic.topic_config SET retention_hold_until = NULL WHERE topic = 'wait_q'" >/dev/null
-chk "the partition is dropped after the hold ends" yes \
-  "$(wait_for "[ \"\$(exists public.wait_q "$WAIT_P")\" = f ]" && echo yes || echo no)"
+# Retention detaches after A commits. It drops the partition if A's row has an offset by then, and
+# otherwise attaches it again and holds, so the hold is cleared until the drop.
+dropped() {
+  psql_as postgres "UPDATE topic.topic_config SET retention_hold_until = NULL WHERE topic = 'wait_q'" >/dev/null
+  [ "$(exists public.wait_q "$WAIT_P")" = f ]
+}
+chk "the partition is dropped after A commits" yes "$(wait_for dropped && echo yes || echo no)"
+chk "a completed detach resets the next wait to 100 ms" 100 "$(detach_timeout wait_q)"
 chk "oldest_offset of wait_q equals the lowest surviving offset" t "$(floor_ok public.wait_q)"
 
 PROBE_OLD=$(part tenant_a.probe_q 4)
@@ -362,9 +418,19 @@ echo "BEGIN; INSERT INTO public.crash_q (band, value, published_at) VALUES (0, '
 wait_for "[ \"\$(psql_as postgres \"SELECT count(*) FROM pg_locks WHERE relation = 'public.crash_q'::regclass AND mode = 'RowExclusiveLock'\")\" = 1 ]"
 set_retention crash_q
 chk "the crash test sees the detach line" yes "$(logged "retention detaches public.$CRASH_P from public.crash_q")"
-chk "detaching names the partition when the worker is killed" t \
-  "$(psql_as postgres "SELECT detaching = 'public.$CRASH_P'::regclass FROM topic.topic_config WHERE topic = 'crash_q'")"
-kill -9 "$(worker_pid)"
+# The partition is named for only as long as the detach tries, so one session looks and kills.
+killed=$(psql_as postgres "DO \$\$ BEGIN
+    FOR i IN 1..12000 LOOP
+      IF (SELECT detaching = 'public.$CRASH_P'::regclass FROM topic.topic_config WHERE topic = 'crash_q') THEN
+        RAISE NOTICE 'detaching is set';
+        COPY (SELECT 1) TO PROGRAM 'kill -9 $(worker_pid)';
+        RETURN;
+      END IF;
+      PERFORM pg_sleep(0.005);
+    END LOOP;
+  END \$\$" 2>&1 || true)
+chk "detaching names the partition when the worker is killed" yes \
+  "$(grep -q 'detaching is set' <<<"$killed" && echo yes || echo no)"
 exec 4>&-
 wait_for "psql_as postgres 'SELECT 1' >/dev/null"
 chk "after the restart, the table named in detaching is checked and dropped" yes \

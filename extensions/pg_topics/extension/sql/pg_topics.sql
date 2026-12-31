@@ -40,6 +40,8 @@ CREATE TABLE topic.topic_config (
     retention_held text,
     -- The longest that a share group holds retention on the topic. NULL sets no limit.
     max_share_hold interval DEFAULT '7 days' CHECK (max_share_hold BETWEEN interval '0' AND interval '100 years'),
+    -- Milliseconds that the next detach try waits for a lock. Each failed try doubles it, up to 1 s.
+    detaching_timeout_ms integer NOT NULL DEFAULT 100 CHECK (detaching_timeout_ms BETWEEN 100 AND 1000),
     PRIMARY KEY (schema_name, topic),
     CHECK ((sync_table IS NULL) = (sync_key IS NULL)),
     CHECK (NOT sync_enabled OR sync_table IS NOT NULL),
@@ -426,8 +428,9 @@ BEGIN
         EXECUTE format('CREATE TABLE %I.%I (LIKE %s INCLUDING DEFAULTS INCLUDING CONSTRAINTS)', c.schema_name, p, parent);
         EXECUTE format('ALTER TABLE %I.%I OWNER TO %I', c.schema_name, p, owner_name);
         EXECUTE format('CREATE UNIQUE INDEX ON %I.%I (band, log_offset) WHERE log_offset IS NOT NULL', c.schema_name, p);
-        EXECUTE format('ALTER TABLE %s ATTACH PARTITION %I.%I FOR VALUES FROM (%L) TO (%L)',
-            parent, c.schema_name, p, lo, lo + c.partition_interval);
+        -- ATTACH evaluates the table's CHECK constraints and index expressions, so the owner runs it.
+        PERFORM topic.owner_ddl(parent, format('ALTER TABLE %s ATTACH PARTITION %I.%I FOR VALUES FROM (%L) TO (%L)',
+            parent, c.schema_name, p, lo, lo + c.partition_interval));
     END LOOP;
 END
 $$;
@@ -575,18 +578,27 @@ BEGIN
         WHERE h.inhparent = parent AND NOT h.inhdetachpending AND b.upper < now() - c.retention_interval
         ORDER BY b.upper LIMIT 1;
         IF c.detaching IS NULL THEN
-            UPDATE topic.topic_config t SET retention_held = NULL
-            WHERE t.schema_name = c.schema_name AND t.topic = c.topic AND t.retention_held IS NOT NULL;
+            UPDATE topic.topic_config t SET retention_held = NULL, detaching_timeout_ms = 100
+            WHERE t.schema_name = c.schema_name AND t.topic = c.topic
+              AND (t.retention_held IS NOT NULL OR t.detaching_timeout_ms > 100);
             RETURN NULL;
         END IF;
         since := topic.partition_upper(c.detaching_bound) + c.retention_interval;
         -- Only while the partition is attached: a dead letter is read from the topic.
         PERFORM topic.share_give_up(c.schema_name, c.topic, c.detaching, since);
         IF topic.share_hold(c.schema_name, c.topic, c.detaching, since) THEN
+            UPDATE topic.topic_config t SET detaching_timeout_ms = 100
+            WHERE t.schema_name = c.schema_name AND t.topic = c.topic AND t.detaching_timeout_ms > 100;
             RETURN NULL;
         END IF;
+        -- A previous failed try cleared detaching but kept detaching_name. Reuse its raised wait;
+        -- a different partition starts again at 100 ms.
+        IF c.detaching::text IS DISTINCT FROM c.detaching_name THEN
+            c.detaching_timeout_ms := 100;
+        END IF;
         UPDATE topic.topic_config t
-        SET detaching = c.detaching, detaching_name = c.detaching::text, detaching_bound = c.detaching_bound
+        SET detaching = c.detaching, detaching_name = c.detaching::text, detaching_bound = c.detaching_bound,
+            detaching_timeout_ms = c.detaching_timeout_ms
         WHERE t.schema_name = c.schema_name AND t.topic = c.topic;
         c.detaching_name := c.detaching::text;
     END IF;
@@ -594,9 +606,24 @@ BEGIN
     SELECT h.inhdetachpending INTO pending FROM pg_inherits h WHERE h.inhrelid = c.detaching AND h.inhparent = parent;
     IF FOUND THEN
         RAISE LOG 'topic: retention detaches % from %', c.detaching, parent;
-        RETURN format('ALTER TABLE %s DETACH PARTITION %s %s', parent, c.detaching,
-                      CASE WHEN pending THEN 'FINALIZE' ELSE 'CONCURRENTLY' END);
+        -- The statement evaluates the table's CHECK constraints, so the owner runs it. DETACH
+        -- CONCURRENTLY cannot run inside a function, which is why this detach is not concurrent:
+        -- it locks the topic for the length of a catalogue change. Publishes queue behind that lock
+        -- request, so the first try gives up after 100 ms. Failed tries double the wait, up to 1 s,
+        -- and the next tick tries again. A completed detach puts the wait back to 100 ms.
+        UPDATE topic.topic_config t
+        SET detaching_timeout_ms = least(1000, c.detaching_timeout_ms * 2)
+        WHERE t.schema_name = c.schema_name AND t.topic = c.topic;
+        RETURN format('SET LOCAL lock_timeout = %L; SELECT topic.owner_ddl(%s, %L) WHERE EXISTS (
+                           SELECT FROM pg_catalog.pg_inherits h
+                           WHERE h.inhrelid = %s AND h.inhparent = %s)',
+                      c.detaching_timeout_ms::text || 'ms', parent::oid,
+                      format('ALTER TABLE %s DETACH PARTITION %s %s', parent, c.detaching,
+                             CASE WHEN pending THEN 'FINALIZE' ELSE '' END),
+                      c.detaching::oid, parent::oid);
     END IF;
+    UPDATE topic.topic_config t SET detaching_timeout_ms = 100
+    WHERE t.schema_name = c.schema_name AND t.topic = c.topic AND t.detaching_timeout_ms > 100;
     IF c.detaching::text IS DISTINCT FROM c.detaching_name
        OR EXISTS (SELECT FROM pg_inherits h WHERE h.inhrelid = c.detaching) THEN
         UPDATE topic.topic_config t SET detaching = NULL
@@ -608,8 +635,10 @@ BEGIN
 
     EXECUTE format('LOCK TABLE %s IN ACCESS EXCLUSIVE MODE', c.detaching);
     IF topic.retention_check(c.detaching) > 0 THEN
-        EXECUTE format('ALTER TABLE %s ATTACH PARTITION %s %s', parent, c.detaching, c.detaching_bound);
-        UPDATE topic.topic_config t SET detaching = NULL, retention_hold_until = clock_timestamp() + c.retention_interval
+        PERFORM topic.owner_ddl(parent,
+            format('ALTER TABLE %s ATTACH PARTITION %s %s', parent, c.detaching, c.detaching_bound));
+        UPDATE topic.topic_config t SET detaching = NULL, detaching_timeout_ms = 100,
+               retention_hold_until = clock_timestamp() + c.retention_interval
         WHERE t.schema_name = c.schema_name AND t.topic = c.topic;
         RAISE WARNING 'topic: % has rows with no log_offset, so retention attached it again to %', c.detaching, parent;
         RETURN NULL;
@@ -620,7 +649,8 @@ BEGIN
     WHERE p.schema_name = c.schema_name AND p.topic = c.topic ORDER BY p.band FOR UPDATE;
     since := topic.partition_upper(c.detaching_bound) + c.retention_interval;
     IF topic.share_hold(c.schema_name, c.topic, c.detaching, since) THEN
-        EXECUTE format('ALTER TABLE %s ATTACH PARTITION %s %s', parent, c.detaching, c.detaching_bound);
+        PERFORM topic.owner_ddl(parent,
+            format('ALTER TABLE %s ATTACH PARTITION %s %s', parent, c.detaching, c.detaching_bound));
         RETURN NULL;
     END IF;
     UPDATE topic.topic_band_position p SET oldest_offset = f.floor
@@ -628,7 +658,7 @@ BEGIN
     WHERE p.schema_name = c.schema_name AND p.topic = c.topic AND p.band = f.band;
     RAISE LOG 'topic: retention drops %', c.detaching;
     EXECUTE format('DROP TABLE %s', c.detaching);
-    UPDATE topic.topic_config t SET detaching = NULL
+    UPDATE topic.topic_config t SET detaching = NULL, detaching_timeout_ms = 100
     WHERE t.schema_name = c.schema_name AND t.topic = c.topic;
     RETURN NULL;
 END
@@ -3080,6 +3110,7 @@ REVOKE EXECUTE ON FUNCTION topic.stamp_topic(text, text, int) FROM PUBLIC;
 REVOKE EXECUTE ON FUNCTION topic.raise_synchronous_commit(text) FROM PUBLIC;
 REVOKE EXECUTE ON FUNCTION topic.retention_check(oid) FROM PUBLIC;
 REVOKE EXECUTE ON FUNCTION topic.retention_floor(text, text) FROM PUBLIC;
+REVOKE EXECUTE ON FUNCTION topic.owner_ddl(oid, text) FROM PUBLIC;
 REVOKE EXECUTE ON FUNCTION topic.ensure_partitions(text, text, int) FROM PUBLIC;
 REVOKE EXECUTE ON FUNCTION topic.retention_next(text, text) FROM PUBLIC;
 REVOKE EXECUTE ON FUNCTION topic.reap() FROM PUBLIC;

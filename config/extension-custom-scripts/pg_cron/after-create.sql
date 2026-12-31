@@ -11,6 +11,8 @@ alter default privileges for user supatype_admin in schema cron grant all
 grant all privileges on all tables in schema cron to postgres with grant option;
 revoke all on table cron.job from postgres;
 grant select on table cron.job to postgres with grant option;
+-- Only their owner adds triggers to the tables that pg_cron writes.
+revoke trigger on table cron.job_run_details from postgres cascade;
 
 -- Studio's SQL editor schedules jobs too. See 20261130150000_sql_editor_pg_cron.sql.
 do $$

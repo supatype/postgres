@@ -406,6 +406,7 @@ jobs:
           # Stand in for a volume created before the ledger existed: drop it and
           # restart. Nothing may be replayed, and everything must be flagged as
           # assumed so `supatype migrate status` can tell an operator the truth.
+          psql_in pg_v2 "DROP FUNCTION IF EXISTS extensions.close_restricted_extension_functions() CASCADE" > /dev/null
           psql_in pg_v2 "DROP SCHEMA supatype_migrations CASCADE" > /dev/null
           before=$(psql_in pg_v2 "SELECT count(*) FROM ci_upgrade_probe")
           docker restart pg_v2 > /dev/null
@@ -593,6 +594,11 @@ jobs:
           POSTGRES_PASSWORD: testpassword
         run: sh tests/editor-queues/check.sh pg_test supatype_admin
 
+      - name: A function its extension keeps from PUBLIC gets no default grants
+        env:
+          POSTGRES_PASSWORD: testpassword
+        run: sh tests/extension-function-grants/check.sh pg_test supatype_admin
+
       # Studio's slow query log reads other logins' statement text through the narrow reader
       # function, which only the SQL editor may call.
       - name: The SQL editor reads slow query statistics
@@ -647,6 +653,17 @@ jobs:
         env:
           POSTGRES_PASSWORD: testpassword
         run: sh tests/pg-net-database/check.sh pg_test supatype_admin
+
+      # A database keeps the SQL of the pg_net it was created with, and the library in the image is newer.
+      - name: An older pg_net is updated, keeps its grants and sends what waited
+        env:
+          POSTGRES_PASSWORD: testpassword
+        run: sh tests/pg-net-update/check.sh pg_test supatype_admin
+
+      - name: Only their owner adds triggers to the tables of pg_net and pg_cron
+        env:
+          POSTGRES_PASSWORD: testpassword
+        run: sh tests/extension-table-triggers/check.sh pg_test supatype_admin
 
       # A cluster made before the editor could use pg_cron; the migration grants it on the next
       # start. Take the grant away, forget the migration ran, and restart.

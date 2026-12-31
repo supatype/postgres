@@ -74,7 +74,9 @@ chk "the librdkafka retries wrote no duplicate" "10000|10000" "$(rows py_kill_q)
 chk "the DUPLICATE answer to the librdkafka retry gives the original offsets, as every other ack does" 0 \
   "$(wrong_offsets alice.py_kill_q "$(py_offsets "$(cat "$WORK/py_kill.out")")")"
 
-out=$( (for v in 1 2 3 notjson 4 5 6 7 8; do echo "$v"; sleep 1; done) | kafka_java kafka-console-producer \
+# The first records are stored before the bad one is sent, or a producer that starts slowly puts them all in one batch.
+out=$( (printf '%s\n' 1 2 3; wait_for "[ \"\$(rows epoch_q)\" = '3|3' ]" || true
+  for v in notjson 4 5 6 7 8; do echo "$v"; sleep 1; done) | kafka_java kafka-console-producer \
   --bootstrap-server "$BOOTSTRAP_HOST:$KPORT" --topic alice.epoch_q --producer.config /w/alice.properties --producer-property linger.ms=0 || true)
 chk "only the record that is not JSON fails" 1 "$(grep -c 'Error when sending message' <<<"$out" || true)"
 chk "after INVALID_RECORD the Java producer bumps its epoch, keeps working, and every acked record is in the table" \

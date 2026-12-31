@@ -46,6 +46,9 @@ rf() {
 
 on "$P1" postgres "CREATE ROLE alice LOGIN PASSWORD 'alice-pw'; CREATE SCHEMA alice AUTHORIZATION alice" >/dev/null
 start_listener
+# A standby that starts late still finds the WAL that it needs.
+on "$P1" postgres "ALTER SYSTEM SET wal_keep_size = '256MB'" >/dev/null
+on "$P1" postgres "SELECT pg_reload_conf()" >/dev/null
 for s in s1 s2; do
   "$PGBIN/pg_basebackup" -h /tmp -p "$P1" -U postgres -D "$WORK/$s" -R -X stream -c fast
   echo "cluster_name = '$s'" >>"$WORK/$s/postgresql.conf"

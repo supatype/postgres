@@ -94,6 +94,25 @@ create extension postgres_fdw;
 create foreign data wrapper new_fdw
   handler postgres_fdw_handler
   validator postgres_fdw_validator;
+-- a wrapper on postgres_fdw's handler has to use its validator
+create foreign data wrapper unchecked_fdw handler postgres_fdw_handler;
+ERROR:  foreign-data wrapper "unchecked_fdw" must use the validator postgres_fdw_validator
+DETAIL:  It uses the handler postgres_fdw_handler.
+create function accept_options(text[], oid) returns void language plpgsql as 'begin end';
+create foreign data wrapper unchecked_fdw handler postgres_fdw_handler validator accept_options;
+ERROR:  the validator of a foreign-data wrapper must be a C function
+DETAIL:  The function "accept_options" is not.
+-- and so has the validator of a wrapper with no handler
+create foreign data wrapper unchecked_fdw validator accept_options;
+ERROR:  the validator of a foreign-data wrapper must be a C function
+DETAIL:  The function "accept_options" is not.
+select count(*) from pg_foreign_data_wrapper where fdwname = 'unchecked_fdw';
+ count 
+-------
+     0
+(1 row)
+
+drop function accept_options(text[], oid);
 drop extension postgres_fdw cascade;
 NOTICE:  drop cascades to foreign-data wrapper new_fdw
 \echo
