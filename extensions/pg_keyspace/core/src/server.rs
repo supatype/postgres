@@ -2265,10 +2265,16 @@ impl Worker {
                 }
             }
             b"DBSIZE" => {
-                let mut total = 0i64;
-                for p in 0..store.num_partitions() {
-                    total += store.stats(p).entries as i64;
-                }
+                let total = match &scan_prefix {
+                    Some(pfx) => count_keys_with_prefix(&store, pfx),
+                    None => {
+                        let mut total = 0i64;
+                        for p in 0..store.num_partitions() {
+                            total += store.stats(p).entries as i64;
+                        }
+                        total
+                    }
+                };
                 resp::integer(out, total);
             }
             b"GET" => {
@@ -6137,7 +6143,7 @@ impl Worker {
         let mut fds: Vec<(u64, RawFd)> = self
             .conns
             .iter()
-            .filter(|(_, c)| keep.matches(c))
+            .filter(|(_, c)| keep.matches(c) && self.client_in_scope(fd, c))
             .map(|(&f, c)| (c.id, f))
             .collect();
         fds.sort_unstable();
@@ -6205,7 +6211,11 @@ impl Worker {
         };
         let victims: Vec<RawFd> = candidates
             .into_iter()
-            .filter(|v| self.conns.get(v).is_some_and(|c| filter.matches(*v == fd, c)))
+            .filter(|v| {
+                self.conns.get(v).is_some_and(|c| {
+                    self.client_in_scope(fd, c) && filter.matches(*v == fd, c)
+                })
+            })
             .collect();
         let c = self.conns.get_mut(&fd).unwrap();
         resp::integer(&mut c.wbuf, victims.len() as i64);
@@ -6301,8 +6311,15 @@ impl Worker {
                             let id: i64 = resp::arg_int(&args[i + 1])
                                 .unwrap_or(-1);
                             // 0 means "no redirect"; otherwise the id must be a live
-                            // client. The id is what is kept, not its fd: see `redirect`.
-                            let live = id == 0 || (id > 0 && self.fd_of_client(id as u64).is_some());
+                            // client in the caller's tenant scope. The id is what is
+                            // kept, not its fd: see `redirect`.
+                            let live = id == 0
+                                || (id > 0
+                                    && self.fd_of_client(id as u64).is_some_and(|target| {
+                                        self.conns
+                                            .get(&target)
+                                            .is_some_and(|c| self.client_in_scope(fd, c))
+                                    }));
                             if !live {
                                 let out = &mut self.conns.get_mut(&fd).unwrap().wbuf;
                                 resp::error(
@@ -7163,6 +7180,21 @@ impl Worker {
         }
     }
 
+    /// Whether `target` is visible to `caller` under its tenant scope. A
+    /// scoped caller sees only authenticated, non-exempt connections of its own
+    /// tenant; no auth or an exempt caller sees every connection.
+    fn client_in_scope(&self, caller: RawFd, target: &Conn) -> bool {
+        if self.auth.is_none() {
+            return true;
+        }
+        match self.conns.get(&caller) {
+            Some(c) if c.authed && !c.exempt => {
+                target.authed && !target.exempt && target.tenant == c.tenant
+            }
+            _ => true,
+        }
+    }
+
     /// Enforce the keyspace ACL and rewrite each key to `{tenant}:{key}` for a
     /// non-exempt authenticated role. Exempt roles (service_role,
     /// per `supatype_mask.exempt_roles`) bypass both. Returns the denial kind on
@@ -7424,6 +7456,21 @@ fn strip_scope<'a>(name: &'a [u8], prefix: &Option<Vec<u8>>) -> &'a [u8] {
     match prefix {
         Some(p) if name.starts_with(p) => &name[p.len()..],
         _ => name,
+    }
+}
+
+/// Number of keys under a tenant scope prefix. Used by DBSIZE for a scoped
+/// connection, which must not count keys outside its own namespace.
+fn count_keys_with_prefix(store: &Store, prefix: &[u8]) -> i64 {
+    let mut total = 0i64;
+    let mut cursor = 0u64;
+    loop {
+        let (next, keys) = store.scan(cursor, 512);
+        total += keys.iter().filter(|k| k.starts_with(prefix)).count() as i64;
+        if next == 0 {
+            return total;
+        }
+        cursor = next;
     }
 }
 
@@ -8013,9 +8060,24 @@ fn key_indices(cmd: &[u8], args: &[Vec<u8>]) -> Vec<usize> {
         b"SUNION" | b"SINTER" | b"SDIFF" | b"SUNIONSTORE" | b"SINTERSTORE" | b"SDIFFSTORE" => {
             (1..nargs).collect()
         }
-        // OBJECT <SUBCOMMAND> key: the key is the third argument.
+        // OBJECT <SUBCOMMAND> key, MEMORY USAGE key and DEBUG OBJECT key: the
+        // key is the third argument when the subcommand takes one.
         b"OBJECT" => {
             if nargs > 2 {
+                vec![2]
+            } else {
+                vec![]
+            }
+        }
+        b"MEMORY" => {
+            if args.get(1).is_some_and(|a| a.eq_ignore_ascii_case(b"USAGE")) && nargs > 2 {
+                vec![2]
+            } else {
+                vec![]
+            }
+        }
+        b"DEBUG" => {
+            if args.get(1).is_some_and(|a| a.eq_ignore_ascii_case(b"OBJECT")) && nargs > 2 {
                 vec![2]
             } else {
                 vec![]
@@ -9714,6 +9776,100 @@ mod tests {
         });
         assert_eq!(replies, ["+OK", &format!("${}", 5 * READ_BUDGET)]);
         assert!(ok, "the value came back changed");
+    }
+
+    /// A worker with two tenant credentials and one exempt service credential.
+    fn tenant_worker(tag: &str) -> (Worker, u16) {
+        let seg = format!("pgks_{tag}_{:x}", std::process::id());
+        let cfg = Config::for_capacity(1, 512, 64);
+        let store = Arc::new(Store::create(&seg, &cfg).expect("shmem"));
+        let mut worker =
+            Worker::new(store, None, Tier::Ephemeral, "127.0.0.1", 0).expect("listen");
+        let port = bound_port(worker.listen_fd);
+        let mut creds = HashMap::new();
+        for (user, secret, role, tenant) in [
+            ("alice", "alice-pw", "role_a", "tenant_a"),
+            ("bob", "bob-pw", "role_b", "tenant_b"),
+            ("svc", "s3cret", "service_role", ""),
+        ] {
+            creds.insert(
+                user.to_string(),
+                Cred { secret: secret.into(), role: role.into(), tenant: tenant.into() },
+            );
+        }
+        let allow = || vec![AclRule { prefix: Vec::new(), can_read: true, can_write: true }];
+        let mut acl = HashMap::new();
+        acl.insert("role_a".to_string(), allow());
+        acl.insert("role_b".to_string(), allow());
+        worker.set_auth_config(AuthConfig {
+            creds,
+            acl,
+            exempt: ["service_role".to_string()].into_iter().collect(),
+        });
+        (worker, port)
+    }
+
+    #[test]
+    fn memory_and_debug_scope_their_key_to_the_caller_tenant() {
+        let (worker, port) = tenant_worker("memdebug");
+        let got = serve(worker, port, |p| {
+            let mut a = Client::open(p);
+            assert_eq!(a.ask("AUTH alice alice-pw"), "+OK");
+            let mut b = Client::open(p);
+            assert_eq!(b.ask("AUTH bob bob-pw"), "+OK");
+            assert_eq!(b.ask("SET secret val"), "+OK");
+            assert_eq!(a.ask("SET own val"), "+OK");
+            (
+                a.ask("MEMORY USAGE secret"),
+                a.ask("DEBUG OBJECT secret"),
+                a.ask("MEMORY USAGE own"),
+                a.ask("DEBUG OBJECT own"),
+            )
+        });
+        assert_eq!(got.0, "$-1", "another tenant's key was measured");
+        assert_eq!(got.1, "-ERR no such key", "another tenant's key was described");
+        assert!(got.2.starts_with(':') && got.2 != ":0", "own key size: {}", got.2);
+        assert!(got.3.starts_with("+Value at"), "own key object: {}", got.3);
+    }
+
+    #[test]
+    fn client_list_kill_redirect_and_dbsize_stay_in_the_caller_tenant() {
+        let (worker, port) = tenant_worker("tenantclient");
+        let got = serve(worker, port, |p| {
+            let mut a = Client::open(p);
+            assert_eq!(a.ask("AUTH alice alice-pw"), "+OK");
+            let mut a2 = Client::open(p);
+            assert_eq!(a2.ask("AUTH alice alice-pw"), "+OK");
+            let mut b = Client::open(p);
+            assert_eq!(b.ask("AUTH bob bob-pw"), "+OK");
+            assert_eq!(b.ask("SET secret val"), "+OK");
+            assert_eq!(a.ask("SET own one"), "+OK");
+            let bid = b.id();
+            let aid2 = a2.id();
+            let redir_b = a.ask(&format!("CLIENT TRACKING ON REDIRECT {}", &bid[1..]));
+            let kill_b = a.ask(&format!("CLIENT KILL ID {}", &bid[1..]));
+            let alive_b = if b.closed() { "closed".to_string() } else { b.ask("PING") };
+            let redir_a = a.ask(&format!("CLIENT TRACKING ON REDIRECT {}", &aid2[1..]));
+            let list = a.ask_bulk("CLIENT LIST");
+            let db = a.ask("DBSIZE");
+            let mut svc = Client::open(p);
+            assert_eq!(svc.ask("AUTH svc s3cret"), "+OK");
+            let all = svc.ask_bulk("CLIENT LIST");
+            let all_db = svc.ask("DBSIZE");
+            (redir_b, kill_b, alive_b, redir_a, list, db, all, all_db)
+        });
+        assert_eq!(
+            got.0, "-ERR The client ID you want redirect to does not exist",
+            "redirect to another tenant's client was accepted"
+        );
+        assert_eq!(got.1, ":0", "another tenant's client was killed");
+        assert_eq!(got.2, "+PONG", "another tenant's client did not survive");
+        assert_eq!(got.3, "+OK", "redirect within the tenant was refused");
+        assert!(got.4.contains("user=alice"), "alice missing from own list: {}", got.4);
+        assert!(!got.4.contains("user=bob"), "bob shown to alice: {}", got.4);
+        assert_eq!(got.5, ":1", "DBSIZE counted another tenant's key");
+        assert!(got.6.contains("user=alice") && got.6.contains("user=bob"), "exempt list: {}", got.6);
+        assert_eq!(got.7, ":2", "exempt DBSIZE should count every key");
     }
 
     /// Complete commands, so the parser never objects. What has to stop is the

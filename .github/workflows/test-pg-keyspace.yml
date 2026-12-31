@@ -628,6 +628,16 @@ jobs:
           sudo -E env "PATH=$PATH" "PGRX_HOME=$HOME/.pgrx" \
             bash extensions/pg_keyspace/bench/run_rowcache_idle_xid.sh
 
+      # A row-cache miss must not store a row the reading session alone can
+      # see: an uncommitted row from a transaction with an xid, a row read
+      # under a transaction-scoped snapshot, or a row rewritten by supatype_mask.
+      - name: Row-cache store guards
+        env:
+          PGKS_BUILD_PROFILE: debug
+        run: |
+          sudo -E env "PATH=$PATH" "PGRX_HOME=$HOME/.pgrx" \
+            bash extensions/pg_keyspace/bench/run_rowcache_store_guard.sh
+
       # The table-change feed and TRUNCATE invalidation. The decode plugin had no
       # truncate callback (a TRUNCATE left cached rows served), and the REST
       # response cache needs to hear which tables each committed write touched:

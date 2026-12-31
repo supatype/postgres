@@ -7078,8 +7078,14 @@ unsafe extern "C-unwind" fn rc_access(ss: *mut pg_sys::ScanState) -> *mut pg_sys
                     // Read-through: the miss that just cost a fetch is exactly the
                     // moment the cache should learn the row. Off by default, since
                     // repopulating on every miss would let one scan over evicted
-                    // rows churn a cache that is doing its job.
-                    if rowcache_readthrough_active() {
+                    // rows churn a cache that is doing its job. A row read inside
+                    // a transaction with an xid, under a transaction-scoped
+                    // snapshot, or through the mask is not the committed raw row
+                    // other sessions expect, so it is served but not stored.
+                    if rowcache_readthrough_active()
+                        && rowcache_store_safe()
+                        && !relation_masked_for_caller((*rel).rd_id)
+                    {
                         // THE #127 CRASH SITE. This runs in an ordinary backend,
                         // and every backend that misses reaches it, so without
                         // the lock this is N concurrent writers into one arena.
@@ -7170,6 +7176,55 @@ extern "C" {
         tup: pg_sys::HeapTuple,
         tuple_desc: pg_sys::TupleDesc,
     ) -> pg_sys::HeapTuple;
+}
+
+/// Whether the current transaction and snapshot make a fetched row safe to keep
+/// for other sessions.
+///
+/// A transaction with an xid can read its own uncommitted rows, which rollback
+/// never invalidates, and a transaction-scoped snapshot (REPEATABLE READ or
+/// SERIALIZABLE) can read a row version older than one whose invalidation has
+/// already been applied. Neither may be stored.
+unsafe fn rowcache_store_safe() -> bool {
+    pg_sys::GetCurrentTransactionIdIfAny() == pg_sys::InvalidTransactionId
+        && pg_sys::XactIsoLevel < pg_sys::XACT_REPEATABLE_READ as i32
+}
+
+/// Whether the current role reads this relation through the mask.
+///
+/// The mask rewrites the columns of a SELECT, so a row fetched by a masked role
+/// is not the raw heap tuple the cache stores. This mirrors the mask's own
+/// decision: a relation with a `supatype` column label, masking enabled, and a
+/// caller that is neither a superuser nor in `supatype_mask.exempt_roles`.
+/// Any failure to answer is treated as masked, so the row is not stored.
+fn relation_masked_for_caller(relid: pg_sys::Oid) -> bool {
+    if unsafe { pg_sys::superuser() } {
+        return false;
+    }
+    let role = unsafe {
+        let name = pg_sys::GetUserNameFromId(pg_sys::GetUserId(), true);
+        if name.is_null() {
+            return true;
+        }
+        let role = CStr::from_ptr(name).to_string_lossy().into_owned();
+        pg_sys::pfree(name as *mut c_void);
+        role
+    };
+    if exempt_roles().contains(&role) {
+        return false;
+    }
+    if pg_setting(c"supatype_mask.enabled").as_deref() == Some("off") {
+        return false;
+    }
+    get_one_ro_args::<bool>(
+        "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_seclabel \
+         WHERE classoid = 'pg_catalog.pg_class'::pg_catalog.regclass \
+           AND objoid = $1 AND objsubid > 0 AND provider = 'supatype')",
+        vec![arg(relid, PgBuiltInOids::OIDOID.oid())],
+    )
+    .ok()
+    .flatten()
+    .unwrap_or(true)
 }
 
 /// Fetch the row matching `where_sql` (a predicate over the pk column using
@@ -7311,6 +7366,9 @@ unsafe fn rowcache_refill_locked(relid: pg_sys::Oid, pk_lookup: &[u8]) -> Refill
         Some(m) => m,
         None => return Refill::Skipped,
     };
+    if relation_masked_for_caller(relid) {
+        return Refill::Skipped;
+    }
     // The WAL decode emits each pk part in canonical text form, joined by
     // `compose_pk`; split it back into one argument per pk column.
     let parts = split_pk(pk_lookup);
@@ -8671,6 +8729,9 @@ mod supacache {
             if meta.cols.len() != 1 {
                 return false; // composite key: use rowcache_put_pk
             }
+            if relation_masked_for_caller(relid) {
+                return false;
+            }
             let canon = canon_pk(pk.oid(), pk.datum());
             match fetch_row_and_pk(&meta, std::slice::from_ref(&canon), false) {
                 Some((raw, canon)) if !canon.is_empty() => {
@@ -8715,7 +8776,7 @@ mod supacache {
                 Some(m) => m,
                 None => return false,
             };
-            if parts.len() != meta.cols.len() {
+            if parts.len() != meta.cols.len() || relation_masked_for_caller(relid) {
                 return false;
             }
             match fetch_row_and_pk(&meta, &parts, false) {
