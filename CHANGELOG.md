@@ -1,5 +1,17 @@
 # Changelog
 
+## [20.9.0](https://github.com/supatype/postgres/compare/v20.8.1...v20.9.0) (2026-12-31)
+
+
+### Features
+
+* **db:** add slow query statistics reader ([#270](https://github.com/supatype/postgres/issues/270)) ([948cea6](https://github.com/supatype/postgres/commit/948cea622e8f71a31284753ce80e515f19f9cb5a))
+
+
+### Bug Fixes
+
+* **pg_guard:** load pg_guard from shared_preload_libraries ([#269](https://github.com/supatype/postgres/issues/269)) ([d21013a](https://github.com/supatype/postgres/commit/d21013ac542925660c7b5aa32db51e81f77c6475))
+
 ## [20.8.1](https://github.com/supatype/postgres/compare/v20.8.0...v20.8.1) (2026-12-29)
 
 
